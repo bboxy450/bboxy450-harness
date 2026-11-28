@@ -832,6 +832,18 @@ additional_checks = ["make test-dream-c1"]
 
 
 [[contract]]
+name = "HarnessDreamC1QuantumDebtCumulativeRest"
+title = "C1 cumulative settlement credits an observed sleep overshoot once"
+models = ["HarnessDreamC1QuantumDebtCumulativeRest", "BrokenHarnessDreamC1QuantumDebtDoubleCredit"]
+controls = [{name="BrokenHarnessDreamC1QuantumDebtDoubleCredit",expected="safety"}]
+sources = ["src/dream/c1.rs", "tests/formal/dream_c1.rs", "tests/formal/models.rs"]
+implementation_tests = ["src/dream/c1.rs", "tests/dream_c1.rs"]
+assumptions = "A finite projection of HarnessDreamC1QuantumDebt separates three one- or two-unit charges (9 ms per unit) from the native-effect trajectory. A single payer hands off at settlement. A payment returns with its exact requested duration or three times that duration. Only elapsed sleep is credited on InspectC1. ReadPrepare retains its fresh post-span helper settlement boundary. The double-credit control spends the last sleep overshoot again and fails settlement coverage. Rust injects the monotonic clock and sleeper to check requested durations, no credit for intervening idle, and controlled overshoot. OS wake time and real inspection latency remain implementation witnesses."
+property = "At each settlement observed rest covers charged debt. Any excess is bounded by the most recent payment overshoot."
+checks = ["make test-formal", "make test"]
+additional_checks = ["make test-dream-c1"]
+
+[[contract]]
 name = "HarnessDreamC1BootstrapHandoff"
 title = "Private pre-argv bootstrap permit transfers paid per-run ownership"
 models = ["HarnessDreamC1BootstrapHandoff", "BrokenHarnessDreamC1BootstrapHandoffEarliestGate", "BrokenHarnessDreamC1BootstrapHandoffParentOverlap", "BrokenHarnessDreamC1BootstrapHandoffUnpaidGrant", "BrokenHarnessDreamC1BootstrapHandoffUnknownCostGrant", "BrokenHarnessDreamC1BootstrapHandoffDebtReset", "BrokenHarnessDreamC1BootstrapHandoffStaleGrantABA", "BrokenHarnessDreamC1BootstrapHandoffDuplicateGrant", "BrokenHarnessDreamC1BootstrapHandoffRevokedLease", "BrokenHarnessDreamC1BootstrapHandoffUnknownBirthRelease", "BrokenHarnessDreamC1BootstrapHandoffUnknownBirthRetry", "BrokenHarnessDreamC1BootstrapHandoffUnpaidHello", "BrokenHarnessDreamC1BootstrapHandoffUnpaidStart", "BrokenHarnessDreamC1BootstrapHandoffProbeStart", "BrokenHarnessDreamC1BootstrapHandoffNullWork", "BrokenHarnessDreamC1BootstrapHandoffControlCost", "BrokenHarnessDreamC1BootstrapHandoffControlPayload", "BrokenHarnessDreamC1BootstrapHandoffAdmissionRetry"]

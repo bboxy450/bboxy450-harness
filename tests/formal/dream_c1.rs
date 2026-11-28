@@ -533,6 +533,85 @@ pub fn returned_owner(control: u8) -> Model {
     m
 }
 
+/// Isolate the cumulative payment ledger from the native-effect trajectory.
+/// One modeled debt unit is the existing nine-millisecond minimum charge.
+/// The payer hands off at a settlement, after each of three 1- or 2-unit charges.
+pub fn cumulative_rest(double_credit: bool) -> Model {
+    let mut m = base(
+        if double_credit {
+            "DreamC1QuantumDebtDoubleCredit"
+        } else {
+            "DreamC1QuantumDebtCumulativeRest"
+        },
+        double_credit,
+        &[
+            ("bills", 3, 0),
+            ("pending", 1, 0),
+            ("debt", 6, 0),
+            ("rest", 10, 0),
+            ("lastOvershoot", 4, 0),
+        ],
+    );
+    for charge in 1..=2 {
+        act(
+            &mut m,
+            &format!("PostDebt{charge}"),
+            all([Var(0).lt(Int(3)), eq(1, 0)]),
+            &[
+                (0, Var(0).plus(Int(1))),
+                (1, Int(1)),
+                (2, Var(2).plus(Int(charge))),
+            ],
+        );
+    }
+    let shortfall = Var(2).minus(Var(3));
+    for overshot in [false, true] {
+        let overshoot = if overshot {
+            shortfall.clone().plus(shortfall.clone())
+        } else {
+            Int(0)
+        };
+        act(
+            &mut m,
+            if overshot {
+                "PayOvershootingSleep"
+            } else {
+                "PayExactSleep"
+            },
+            all([eq(1, 1), Var(3).lt(Var(2))]),
+            &[
+                (1, Int(0)),
+                (3, Var(2).plus(overshoot.clone())),
+                (4, overshoot),
+            ],
+        );
+    }
+    act(
+        &mut m,
+        "SettleFromRestAlreadyObserved",
+        all([
+            eq(1, 1),
+            Var(2).le(if double_credit {
+                Var(3).plus(Var(4))
+            } else {
+                Var(3)
+            }),
+        ]),
+        &[(1, Int(0))],
+    );
+    safe(
+        &mut m,
+        "SettlementCoversAllCumulativeDebt",
+        eq(1, 1).or(Var(2).le(Var(3))),
+    );
+    safe(
+        &mut m,
+        "RestExcessBoundedByOnePaymentOvershoot",
+        Var(3).le(Var(2).plus(Var(4))),
+    );
+    m
+}
+
 /// Two named jobs/owners, projected onto one two-call run and a peer whose native
 /// completion may be withheld forever. CPU buckets are abstract milliseconds:
 /// app 0..2, native 0..3, inclusive 0..3, and post-end debt 0..27. The projection

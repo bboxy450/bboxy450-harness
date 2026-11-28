@@ -1203,6 +1203,16 @@ expected = "safety"
 frontend = "project"
 
 [[model]]
+name = "HarnessDreamC1QuantumDebtCumulativeRest"
+expected = "pass"
+frontend = "project"
+
+[[model]]
+name = "BrokenHarnessDreamC1QuantumDebtDoubleCredit"
+expected = "safety"
+frontend = "project"
+
+[[model]]
 name = "HarnessDreamC1BootstrapHandoff"
 expected = "pass"
 frontend = "project"

@@ -118,7 +118,7 @@ mod process_create_wall_tests {
     #[test]
     fn existing_thread_and_publish_native_classes_still_refuse_34ms() {
         for kind in [NativeKind::ComputeOwnerCreate, NativeKind::PublishNoreplace] {
-            let accounting = Accounting::new();
+            let accounting = Accounting::new(bootstrap::Purpose::InspectC1);
             let start = Instant::now();
             let mut clocks = [start, start + Duration::from_millis(34)].into_iter();
             let out = native_call_clock(
@@ -185,7 +185,7 @@ struct Accounting {
     origin: Instant,
     clock_failed: AtomicBool,
     resource_failed: AtomicBool,
-    rest_until: AtomicU64,
+    read_rest_until: Option<AtomicU64>,
     debt_total: AtomicU64,
     rest_total: AtomicU64,
     inclusive_max: AtomicU64,
@@ -204,12 +204,13 @@ struct Accounting {
     native: [NativeStats; 2],
 }
 impl Accounting {
-    fn new() -> Self {
+    fn new(purpose: bootstrap::Purpose) -> Self {
         Self {
             origin: Instant::now(),
             clock_failed: AtomicBool::new(false),
             resource_failed: AtomicBool::new(false),
-            rest_until: AtomicU64::new(0),
+            read_rest_until: (purpose == bootstrap::Purpose::ReadPrepare)
+                .then(|| AtomicU64::new(0)),
             debt_total: AtomicU64::new(0),
             rest_total: AtomicU64::new(0),
             inclusive_max: AtomicU64::new(0),
@@ -231,17 +232,56 @@ impl Accounting {
     fn now(&self) -> u64 {
         self.origin.elapsed().as_nanos().min(u64::MAX as u128) as u64
     }
+    fn remaining_debt(&self) -> u64 {
+        self.debt_total
+            .load(Ordering::Acquire)
+            .saturating_sub(self.rest_total.load(Ordering::Acquire))
+    }
+
     fn pay(&self) {
+        // ReadPrepare's helper requires fresh post-span rest before releasing
+        // its pipe, reaping or reusing an external effect.
+        let Some(until) = &self.read_rest_until else {
+            self.pay_clock(|| self.now(), thread::sleep);
+            return;
+        };
         let at = self.now();
         loop {
             let now = self.now();
-            let until = self.rest_until.load(Ordering::Acquire);
-            if now >= until {
+            let due = until.load(Ordering::Acquire);
+            if now >= due {
                 break;
             }
-            thread::sleep(Duration::from_nanos(until - now));
+            thread::sleep(Duration::from_nanos(due - now));
         }
         self.rest_total.fetch_add(self.now() - at, Ordering::AcqRel);
+    }
+
+    fn pay_clock(&self, now: impl Fn() -> u64, mut sleep: impl FnMut(Duration)) {
+        // Bootstrap, compute and joined settlement hand off this payer. The
+        // helper controller can post charges without paying on this ledger.
+        loop {
+            let remaining = self.remaining_debt();
+            if remaining == 0 {
+                return;
+            }
+            let start = now();
+            sleep(Duration::from_nanos(remaining));
+            self.rest_total
+                .fetch_add(now().saturating_sub(start), Ordering::AcqRel);
+        }
+    }
+
+    fn post_debt(&self, debt: u64) {
+        if self
+            .debt_total
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |total| {
+                total.checked_add(debt)
+            })
+            .is_err()
+        {
+            self.resource_failed.store(true, Ordering::Release);
+        }
     }
     fn charge(&self, cpu: u64, app: u64) {
         // Debt starts at the end, never at admission or before blocking IO.
@@ -250,9 +290,10 @@ impl Accounting {
         } else {
             cpu.max(UNIT_NS).saturating_mul(9)
         };
-        self.rest_until
-            .fetch_max(self.now().saturating_add(debt), Ordering::AcqRel);
-        self.debt_total.fetch_add(debt, Ordering::AcqRel);
+        if let Some(until) = &self.read_rest_until {
+            until.fetch_max(self.now().saturating_add(debt), Ordering::AcqRel);
+        }
+        self.post_debt(debt);
         if cpu == u64::MAX {
             // Unknown cost is a sticky failed measurement, never a zero sample
             // or wrapping total. Only bounded mandatory settlement remains.
@@ -523,7 +564,10 @@ impl Drop for TerminalMetrics {
             a.now(),
             load(&a.debt_total),
             load(&a.rest_total),
-            load(&a.rest_until).saturating_sub(a.now())
+            a.read_rest_until.as_ref().map_or_else(
+                || a.remaining_debt(),
+                |until| load(until).saturating_sub(a.now())
+            )
         );
     }
 }
@@ -835,7 +879,7 @@ impl Control {
             deadline,
             reactor: Arc::new(AtomicU64::new(0)),
             memory: storage::Ledger::new(),
-            accounting: Arc::new(Accounting::new()),
+            accounting: Arc::new(Accounting::new(bootstrap::Purpose::ReadPrepare)),
             publication: PublicationCustody::default(),
             cleanup_uncertain: AtomicBool::new(false),
             cleanup_cpu: AtomicU64::new(0),
@@ -2774,19 +2818,18 @@ impl Control {
                 9 * SPAN_NS
             });
         let now = self.accounting.now();
-        if self
-            .accounting
-            .rest_until
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |prior| {
-                prior.max(now).checked_add(debt)
-            })
-            .is_err()
+        if let Some(until) = &self.accounting.read_rest_until
+            && until
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |prior| {
+                    prior.max(now).checked_add(debt)
+                })
+                .is_err()
         {
             self.accounting
                 .resource_failed
                 .store(true, Ordering::Release);
         }
-        self.accounting.debt_total.fetch_add(debt, Ordering::AcqRel);
+        self.accounting.post_debt(debt);
         debt
     }
     pub(crate) fn helper_controller_rest(&self) {
@@ -4927,7 +4970,7 @@ pub(crate) fn run<J: Job>(
         return 2;
     }
     let bootstrap_at = cpu_ns();
-    let accounting = Arc::new(Accounting::new());
+    let accounting = Arc::new(Accounting::new(J::purpose()));
     let _terminal = TerminalMetrics {
         accounting: accounting.clone(),
         control: reactor.clone(),
@@ -5334,7 +5377,7 @@ mod tests {
                 deadline: Instant::now() + Duration::from_secs(2),
                 reactor: Arc::new(AtomicU64::new(0)),
                 memory: storage::Ledger::new(),
-                accounting: Arc::new(Accounting::new()),
+                accounting: Arc::new(Accounting::new(bootstrap::Purpose::InspectC1)),
                 publication: PublicationCustody::default(),
                 cleanup_uncertain: AtomicBool::new(false),
                 cleanup_cpu: AtomicU64::new(0),
@@ -5360,7 +5403,7 @@ mod tests {
     #[test]
     fn native_verdict_retains_real_owner_on_cpu_wall_clock_cancel_and_repeated_admission() {
         for failure in 0..4 {
-            let accounting = Arc::new(Accounting::new());
+            let accounting = Arc::new(Accounting::new(bootstrap::Purpose::InspectC1));
             let (tx, rx) = std::sync::mpsc::channel();
             let ended = Arc::new(AtomicBool::new(false));
             let end_flag = ended.clone();
@@ -5431,7 +5474,7 @@ mod tests {
             handle.join().unwrap();
             assert!(ended.load(Ordering::Acquire));
             accounting.pay();
-            assert!(accounting.now() >= accounting.rest_until.load(Ordering::Acquire));
+            assert_eq!(accounting.remaining_debt(), 0);
             assert_eq!(accounting.native[0].count.load(Ordering::Acquire), 1);
             assert_eq!(accounting.native[0].effects.load(Ordering::Acquire), 1);
             eprintln!(
@@ -5440,9 +5483,44 @@ mod tests {
         }
     }
     #[test]
+    fn cumulative_rest_credits_only_the_actual_payment_overshoot() {
+        let accounting = Accounting::new(bootstrap::Purpose::InspectC1);
+        let now = std::cell::Cell::new(0);
+        let mut requests = Vec::new();
+        let mut last_overshoot = 0;
+
+        for cost in [UNIT_NS, UNIT_NS, UNIT_NS, 2 * UNIT_NS, UNIT_NS, UNIT_NS] {
+            let debt_before = accounting.debt_total.load(Ordering::Acquire);
+            // Time outside an actual payment cannot settle any debt.
+            now.set(now.get() + 500 * UNIT_NS);
+            accounting.charge(cost, cost);
+            assert_eq!(
+                accounting.debt_total.load(Ordering::Acquire),
+                debt_before + 9 * cost
+            );
+            accounting.pay_clock(
+                || now.get(),
+                |duration| {
+                    let requested = duration.as_nanos() as u64;
+                    assert_eq!(requested, accounting.remaining_debt());
+                    requests.push(requested);
+                    last_overshoot = 2 * requested;
+                    now.set(now.get() + 3 * requested);
+                },
+            );
+            let debt = accounting.debt_total.load(Ordering::Acquire);
+            let rest = accounting.rest_total.load(Ordering::Acquire);
+            assert_eq!(accounting.remaining_debt(), 0);
+            assert!((debt..=debt + last_overshoot).contains(&rest));
+        }
+        assert_eq!(requests, [9 * UNIT_NS, 18 * UNIT_NS]);
+        assert_eq!(accounting.rest_total.load(Ordering::Acquire), 81 * UNIT_NS);
+    }
+
+    #[test]
     fn fallback_parked_join_is_measured_and_paid_after_actual_exit_even_on_bad_clocks() {
         for end in [200, 1_000_101, u64::MAX, 99] {
-            let accounting = Arc::new(Accounting::new());
+            let accounting = Arc::new(Accounting::new(bootstrap::Purpose::InspectC1));
             let reactor = Arc::new(AtomicU64::new(0));
             let (sender, receiver) = std::sync::mpsc::sync_channel(1);
             let exited = Arc::new(AtomicBool::new(false));
@@ -5479,7 +5557,7 @@ mod tests {
                 accounting.clock_failed.load(Ordering::Acquire),
                 used == u64::MAX
             );
-            assert!(accounting.now() >= accounting.rest_until.load(Ordering::Acquire));
+            assert_eq!(accounting.remaining_debt(), 0);
             assert!(accounting.rest_total.load(Ordering::Acquire) >= 9 * UNIT_NS);
             let charged = accounting.debt_total.load(Ordering::Acquire);
             drop(owner);
@@ -5498,7 +5576,7 @@ mod tests {
             [20, 10, 50, 100],
             [0, 10, 50, 49],
         ] {
-            let a = Accounting::new();
+            let a = Accounting::new(bootstrap::Purpose::InspectC1);
             let (tx, rx) = std::sync::mpsc::channel();
             let mut samples = samples.into_iter();
             let out = native_call_clock(
@@ -5561,7 +5639,7 @@ mod tests {
         assert_eq!(control.cleanup_max.load(Ordering::Acquire), 100);
         assert!(control.accounting.clock_failed.load(Ordering::Acquire));
         assert_eq!(control.error(), Some(w::Code::ResourceLimit));
-        let a = Accounting::new();
+        let a = Accounting::new(bootstrap::Purpose::InspectC1);
         assert_eq!(observed_interval(&a, 100, u64::MAX), u64::MAX);
         assert!(a.clock_failed.load(Ordering::Acquire)); // final post-drop sample
     }
@@ -5573,7 +5651,7 @@ mod tests {
             let published = home.path().join("page-000000.json");
             std::fs::write(&staged, b"retained immutable effect").unwrap();
             let before = std::fs::metadata(&staged).unwrap();
-            let a = Accounting::new();
+            let a = Accounting::new(bootstrap::Purpose::InspectC1);
             let base = Instant::now();
             let mut c = [
                 0,
@@ -5615,7 +5693,7 @@ mod tests {
             );
             assert_eq!(a.native[1].failures_with_effect.load(Ordering::Acquire), 1);
         }
-        let a = Accounting::new();
+        let a = Accounting::new(bootstrap::Purpose::InspectC1);
         assert!(
             native_call_clock(
                 &a,
@@ -5637,7 +5715,7 @@ mod tests {
         std::fs::write(&stage, b"unknown-effect-evidence").unwrap();
         let metadata = std::fs::metadata(&stage).unwrap();
         let custody = PublicationCustody::default();
-        let a = Accounting::new();
+        let a = Accounting::new(bootstrap::Purpose::InspectC1);
         let mut reads = 0;
         let out = native_call_clock(
             &a,
@@ -5814,7 +5892,7 @@ mod tests {
             }
         });
         assert_eq!(control.error(), Some(w::Code::ResourceLimit));
-        let a = Accounting::new();
+        let a = Accounting::new(bootstrap::Purpose::InspectC1);
         let maximum = AtomicU64::new(0);
         {
             let at = cpu_ns();
@@ -6568,12 +6646,13 @@ mod helper_total_budget_tests {
         let c = Control::fixture(Instant::now() + Duration::from_secs(30));
         let mut h = group();
         h.reconcile_usage(&c, usage(10_000, 0, true)).unwrap();
-        let until = c.accounting.rest_until.load(Ordering::Acquire);
+        let until = c.accounting.read_rest_until.as_ref().unwrap();
+        let before = until.load(Ordering::Acquire);
         for _ in 0..8 {
             let marker = c.helper_controller_marker();
             c.helper_account_controller(marker, 100);
         }
-        assert_eq!(c.accounting.rest_until.load(Ordering::Acquire), until);
+        assert_eq!(until.load(Ordering::Acquire), before);
         assert_eq!(c.fixture_debt_totals().0, 9_000_000);
         let marker = c.helper_controller_marker();
         c.helper_note_control_work();

@@ -160,6 +160,8 @@ models = [
     "BrokenHarnessDreamC1QuantumDebtAbaEffect",
     "BrokenHarnessDreamC1QuantumDebtWithheldCompletion",
     "BrokenHarnessDreamC1QuantumDebtEarlyPresent",
+    "HarnessDreamC1QuantumDebtCumulativeRest",
+    "BrokenHarnessDreamC1QuantumDebtDoubleCredit",
     "HarnessDreamC1ReturnedOwner",
     "BrokenHarnessDreamC1ReturnedOwnerUnpaced",
     "BrokenHarnessDreamC1ReturnedOwnerCredit",

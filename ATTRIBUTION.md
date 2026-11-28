@@ -10,6 +10,7 @@ License: https://github.com/bboxy450/bboxy450-harness/blob/main/LICENSE
 **Slop respectfully. Keep the credit attached.**
 
 Chart interpreter selection and artifact-pin display are project-owned contributions.
+Dream C1 cumulative rest accounting and its verification witnesses are project-owned.
 Their source headers carry this policy and origin with extracts.
 
 The space-bearing checkout regressions for Dream compiler logs, ACP key commands,

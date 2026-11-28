@@ -7268,6 +7268,8 @@ pub fn corpus() -> Vec<(Model, &'static str)> {
         (dream_c1::quantum_debt(9), "safety"),
         (dream_c1::quantum_debt(10), "safety"),
         (dream_c1::quantum_debt(11), "safety"),
+        (dream_c1::cumulative_rest(false), "pass"),
+        (dream_c1::cumulative_rest(true), "safety"),
         (dream_read::private_verdicts(0), "pass"),
         (dream_read::private_verdicts(1), "safety"),
         (dream_read::private_verdicts(2), "safety"),
