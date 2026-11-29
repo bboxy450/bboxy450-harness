@@ -11,6 +11,8 @@
 //! uses owned full CPython and existing rmcp clients; no upstream code is copied.
 mod process;
 mod server;
+mod wake;
+pub(crate) use wake::Completion;
 #[cfg(test)]
 mod tests;
 
@@ -160,6 +162,12 @@ struct Record {
     /// Admission to terminal state, wall time.
     #[serde(default)]
     duration_ms: Option<u64>,
+    #[serde(default)]
+    wake_pending: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    output_tail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_command: Option<wake::CommandOutcome>,
 }
 struct Run {
     source: Arc<str>,
@@ -184,6 +192,7 @@ struct Inner {
     callbacks: Arc<Semaphore>,
     connections: Arc<Semaphore>,
     executions: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    completion: Option<mpsc::Sender<Completion>>,
 }
 impl Run {
     fn capture(&self) -> Capture {
@@ -279,6 +288,10 @@ impl Service {
         }
         Ok(context)
     }
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "bind the private runtime to its session and turn actor"
+    )]
     pub(crate) async fn start(
         mut endpoint: Endpoint,
         sessions: PathBuf,
@@ -287,6 +300,7 @@ impl Service {
         mcp: Manager,
         redactor: Set,
         services: &mut TaskGroup,
+        completion: Option<mpsc::Sender<Completion>>,
     ) -> io::Result<Self> {
         let root = sessions.join(session.to_string()).join("python");
         tokio::fs::create_dir_all(&root).await?;
@@ -307,8 +321,14 @@ impl Service {
             callbacks: Arc::new(Semaphore::new(32)),
             connections: Arc::new(Semaphore::new(256)),
             executions: Mutex::new(vec![]),
+            completion,
         }));
-        service.recover().await?;
+        for record in service.recover().await? {
+            let service = service.clone();
+            services.spawn(async move {
+                service.wake_completion(&record).await;
+            });
+        }
         let cancel = service.0.cancel.clone();
         services.spawn(async move {
             crate::runtime::blocking(move || crate::store::reap_python_stores(&sessions, &cancel))
@@ -345,7 +365,8 @@ impl Service {
         });
         Ok(service)
     }
-    async fn recover(&self) -> io::Result<()> {
+    async fn recover(&self) -> io::Result<Vec<Record>> {
+        let mut pending = Vec::new();
         let root = self.0.root.clone();
         let _ =
             crate::runtime::blocking(move || crate::store::clean_python_store(&root, None)).await;
@@ -396,13 +417,13 @@ impl Service {
                         stored: vec![],
                         edits: vec![],
                         duration_ms: None,
+                        wake_pending: false,
+                        output_tail: String::new(),
+                        last_command: None,
                     }
                 }
             };
-            if matches!(
-                record.status.as_str(),
-                "starting" | "running" | "cancelling"
-            ) {
+            if wake::running(&record.status) {
                 record.status = "unknown".into();
                 for child in &mut record.children {
                     if child.status == "dispatching" {
@@ -418,8 +439,11 @@ impl Service {
             if record.request_digest == "unrecoverable" {
                 self.save_record(&record).await?;
             }
+            if record.wake_pending && self.0.completion.is_some() {
+                pending.push(record);
+            }
         }
-        Ok(())
+        Ok(pending)
     }
     async fn save_record(&self, record: &Record) -> io::Result<()> {
         let path = self.0.root.join(format!("{}.json", record.execution_id));
@@ -558,6 +582,9 @@ impl Service {
                 stored: vec![],
                 edits: vec![],
                 duration_ms: None,
+                wake_pending: false,
+                output_tail: String::new(),
+                last_command: None,
             }),
             cancel: self.0.cancel.child_token(),
             capture: std::sync::Mutex::new(self.0.mcp.capture()),
@@ -633,7 +660,6 @@ impl Service {
         let current = run.clone();
         let started = std::time::Instant::now();
         let task = bbt_rt::handle().spawn(async move {
-            let _permit = permit;
             let result = service
                 .drive(
                     &current,
@@ -653,8 +679,17 @@ impl Service {
                     record.error = Some(error);
                 }
             }
-            let _ = service.persist(&current).await;
+            let persisted = service.persist(&current).await;
             current.finished.notify_waiters();
+            drop(permit);
+            if persisted.is_ok() {
+                let record = current.record.lock().await.clone();
+                if record.wake_pending && service.publish_completion(&record).await {
+                    let mut current = current.record.lock().await;
+                    current.wake_pending = false;
+                    let _ = service.save_record(&current).await;
+                }
+            }
         });
         executions.retain(|task| !task.is_finished());
         executions.push(task);
@@ -676,10 +711,7 @@ impl Service {
             bytes += size;
             end += 1;
         }
-        let running = matches!(
-            record.status.as_str(),
-            "starting" | "running" | "cancelling"
-        );
+        let running = wake::running(&record.status);
         if detail {
             return json!({"execution_id":record.execution_id,"status":record.status,"cwd":record.cwd,
             "context":record.context,"pid":record.pid,"exit_code":record.exit_code,"signal":record.signal,
@@ -897,10 +929,7 @@ impl Service {
         let mut result = result.unwrap_or_else(|e| e);
         if matches!(name, "python_execute" | "python_execution_get")
             && let Some(execution) = result["execution_id"].as_str().and_then(|s| s.parse().ok())
-            && matches!(
-                result["status"].as_str(),
-                Some("starting" | "running" | "cancelling")
-            )
+            && result["status"].as_str().is_some_and(wake::running)
             && !get_args["cursor"]
                 .as_str()
                 .is_some_and(|s| s.starts_with("child:"))
@@ -909,10 +938,36 @@ impl Service {
             let mut args = if name == "python_execute" {
                 json!({"execution_id":execution})
             } else {
-                get_args
+                get_args.clone()
             };
             args.as_object_mut().unwrap().remove("wait_ms");
             result = self.get(args, context.clone()).await.unwrap_or_else(|e| e);
+        }
+        if matches!(name, "python_execute" | "python_execution_get")
+            && let Ok(execution) = id(&result, "execution_id")
+            && result["status"].as_str().is_some_and(wake::running)
+            && result["child_request_id"].is_null()
+            && self.0.completion.is_some()
+            && context["guard_version"] == 1
+        {
+            match self.arm_completion(execution, &context).await {
+                Ok(true) => {
+                    result["completion_wake"] = json!("pending");
+                    result["hints"] = json!([{
+                        "kind":"completion_wake",
+                        "reason":"End this turn and wait for the completion wake. It will include the execution ID, exit status and output tail."
+                    }]);
+                }
+                Ok(false) => {
+                    let args = if name == "python_execute" {
+                        json!({"execution_id":execution})
+                    } else {
+                        get_args
+                    };
+                    result = self.get(args, context.clone()).await.unwrap_or_else(|e| e);
+                }
+                Err(error) => return envelope(error),
+            }
         }
         // Proxy callers bracket their synchronous bridge request themselves.
         // Direct runtime MCP clients need the same publication fence here.
@@ -943,10 +998,7 @@ impl Service {
             let finished = run.finished.notified();
             tokio::pin!(finished);
             finished.as_mut().enable();
-            if !matches!(
-                run.record.lock().await.status.as_str(),
-                "starting" | "running" | "cancelling"
-            ) {
+            if !wake::running(&run.record.lock().await.status) {
                 return;
             }
             tokio::select! { biased;
@@ -1174,13 +1226,8 @@ impl Service {
                 true,
             )
             .await?;
-        self.check_context(run).await.or_else(|error| {
-            if run.cancel.is_cancelled() {
-                Ok(Value::Null)
-            } else {
-                Err(error)
-            }
-        })?;
+        // Keep the actual process outcome in this private record even while logic
+        // reconnects. get and completion each fence publication against native context.
         let mut record = run.record.lock().await;
         for child in &mut record.children {
             if child.status == "dispatching" {
@@ -1222,6 +1269,7 @@ impl Service {
             return;
         }
         let mut record = run.record.lock().await;
+        wake::append_tail(&mut record.output_tail, &bytes);
         let room = OUTPUT.saturating_sub(record.output_bytes);
         let checkpoint = record.output_bytes / (64 * 1024);
         let take = bytes.len().min(room);

@@ -244,6 +244,7 @@ pub struct AcpAgentActor {
     store: Store,
     gateway: InProc,
     work: mpsc::Receiver<Admitted>,
+    python_completion: mpsc::Receiver<crate::python_execute::Completion>,
     control: mpsc::Receiver<Admitted>,
     config: Config,
     spec: AgentSpec,
@@ -401,6 +402,7 @@ impl AcpAgentActor {
             &mut services,
             Some(config.meta.cwd.clone()),
         );
+        let (completion, python_completion) = mpsc::channel(4);
         crate::python_execute::Service::start(
             endpoint,
             config.sessions.clone(),
@@ -409,6 +411,7 @@ impl AcpAgentActor {
             manager.clone(),
             config.redactor.clone(),
             &mut services,
+            Some(completion),
         )
         .await?;
         let relay = crate::mcp::relay::Relay::shared(manager, &mut services).await?;
@@ -428,6 +431,7 @@ impl AcpAgentActor {
             store,
             gateway: gateway.clone(),
             work,
+            python_completion,
             control,
             config,
             spec,
@@ -597,6 +601,12 @@ impl AcpAgentActor {
                 tokio::select! {biased;
                     Some(op) = self.control.recv() => { if self.op(op).await? { break; } }
                     Some(op) = self.work.recv() => { if self.op(op).await? { break; } }
+                    Some(completion) = self.python_completion.recv(), if self.running.is_none() => {
+                        if let Some(completion) = completion.admit(&self.store.events).await {
+                            self.start(completion.turn, completion.blocks, OpId(completion.turn.0), TurnOrigin::Automatic).await?;
+                            let _ = completion.settled.send(true);
+                        }
+                    }
                     Some(internal) = self.internal.recv() => match internal {
                         Internal::ServiceNotice { level, text } => self.notice(level, text).await?,
                         Internal::Decided { item, outcome } => self.decided(item, outcome).await?,

@@ -22,6 +22,14 @@ impl Rig {
         Self::start_in(tempfile::tempdir().unwrap(), SessionId::new(), managed).await
     }
     async fn start_in(dir: tempfile::TempDir, session: SessionId, managed: bool) -> Self {
+        Self::start_with_completion(dir, session, managed, None).await
+    }
+    async fn start_with_completion(
+        dir: tempfile::TempDir,
+        session: SessionId,
+        managed: bool,
+        completion: Option<mpsc::Sender<Completion>>,
+    ) -> Self {
         let cwd = dir.path().join("source");
         tokio::fs::create_dir(&cwd).await.unwrap();
         let python = process::resolve("python3")
@@ -84,6 +92,7 @@ impl Rig {
             manager.clone(),
             Set::default(),
             &mut services,
+            completion,
         )
         .await
         .unwrap();
@@ -592,7 +601,7 @@ async fn lost_outer_output_duplicate_and_restart_never_replay_successful_write()
     assert_eq!(conflict["error"]["code"], "op_id_reused");
     // A reconstructed service sees a persisted completed result, not runnable code.
     rig.service.0.runs.lock().await.remove(&id);
-    rig.service.recover().await.unwrap();
+    assert!(rig.service.recover().await.unwrap().is_empty());
     let after = rig.call("python_execute", args).await;
     assert_eq!(after["status"], "completed");
     assert_eq!(
@@ -712,7 +721,7 @@ async fn output_pages_and_partial_admission_do_not_corrupt_protocol_or_block_sta
     )
     .await
     .unwrap();
-    rig.service.recover().await.unwrap();
+    assert!(rig.service.recover().await.unwrap().is_empty());
     assert_eq!(
         rig.service.get_record(damaged).await.unwrap().status,
         "unknown"
@@ -1837,5 +1846,63 @@ emit({"saved":saved,"attempts":attempts,"refusals":refusals})
                 "attempts":[{"content":"same bytes"},{"content":"same bytes"}],
                 "refusals":[{"content":"no redispatch"},{"content":"no redispatch"}]}])
     );
+    rig.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn python_run_completion_wakes_recovered_loss_once() {
+    let (wake, mut inbox) = mpsc::channel(1);
+    let rig = Rig::start_with_completion(
+        tempfile::tempdir().unwrap(),
+        SessionId::new(),
+        true,
+        Some(wake),
+    )
+    .await;
+    let value = rig
+        .call(
+            "python_execute",
+            json!({"source":"print('synchronous result')"}),
+        )
+        .await;
+    assert_eq!(value["status"], "completed");
+    assert!(value["completion_wake"].is_null());
+    assert!(inbox.try_recv().is_err());
+    let id = value["execution_id"].as_str().unwrap().parse().unwrap();
+    let mut record = rig.service.get_record(id).await.unwrap();
+    // Simulate restart from the last checkpoint while the process was active.
+    record.status = "running".into();
+    record.exit_code = None;
+    record.wake_pending = true;
+    rig.service.0.runs.lock().await.remove(&id);
+    rig.service.save_record(&record).await.unwrap();
+
+    let [lost] = rig
+        .service
+        .recover()
+        .await
+        .unwrap()
+        .try_into()
+        .unwrap_or_else(|_| panic!("one lost run"));
+    assert_eq!(lost.status, "unknown");
+    let service = rig.service.clone();
+    let recover = tokio::spawn(async move { service.wake_completion(&lost).await });
+    let wake = tokio::time::timeout(Duration::from_secs(3), inbox.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let wake = wake.admit(&[]).await.expect("same seat after recovery");
+    let [crate::protocol::InputBlock::Text { text }] = wake.blocks.as_slice() else {
+        panic!("one wake input")
+    };
+    let result: Value = serde_json::from_str(text.split_once('\n').unwrap().1).unwrap();
+    assert_eq!(wake.turn.0, id);
+    assert_eq!(result["status"], "lost");
+    assert_eq!(result["error"], "execution_interrupted");
+    assert!(result["exit_code"].is_null());
+    wake.settled.send(true).unwrap();
+    recover.await.unwrap();
+    assert!(rig.service.recover().await.unwrap().is_empty());
+    assert!(inbox.try_recv().is_err());
     rig.close().await;
 }

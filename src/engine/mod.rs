@@ -122,6 +122,7 @@ pub struct SessionActor {
     store: Store,
     gateway: InProc,
     work: mpsc::Receiver<crate::gateway::Admitted>,
+    python_completion: mpsc::Receiver<crate::python_execute::Completion>,
     control: mpsc::Receiver<crate::gateway::Admitted>,
     config: Config,
     tools: Registry,
@@ -393,6 +394,7 @@ impl SessionActor {
             &mut services,
             Some(config.meta.cwd.clone()),
         );
+        let (completion, python_completion) = mpsc::channel(4);
         if let Some(endpoint) = python_endpoint {
             crate::python_execute::Service::start(
                 endpoint,
@@ -402,6 +404,7 @@ impl SessionActor {
                 mcp.clone(),
                 config.redactor.clone(),
                 &mut services,
+                Some(completion),
             )
             .await?;
         }
@@ -428,6 +431,7 @@ impl SessionActor {
             store,
             gateway: gateway.clone(),
             work,
+            python_completion,
             control,
             config,
             tools: launch
@@ -529,6 +533,12 @@ impl SessionActor {
          Some(at) => tokio::time::sleep_until(at).await,
          None => std::future::pending().await,
      }} => self.continue_turn(None, None).await?,
+     Some(completion)=self.python_completion.recv(),if self.running.is_none()&&self.stopping.is_none()&&self.profile_pending.is_none()=>{
+         if let Some(completion) = completion.admit(&self.store.events).await {
+             self.start(completion.turn, completion.blocks, OpId(completion.turn.0), TurnOrigin::Automatic).await?;
+             let _ = completion.settled.send(true);
+         }
+     },
      Some(message)=self.internal.recv()=>{work_batch=0;self.internal(message).await?;},
      Some(result)=self.tasks.join_next(),if !self.tasks.is_empty()=> {if let Err(e)=result {self.crashed(&format!("runner failed: {}",if e.is_panic(){"panic"}else{"cancelled"})).await?;}},
      _=tick.tick()=>{work_batch=0;self.gateway.hub.flush_deltas();self.services.reap().await;},

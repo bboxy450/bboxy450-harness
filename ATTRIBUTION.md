@@ -51,6 +51,9 @@ Native text-entry dispatch witnesses and their broken controls follow this polic
 
 ## Lineage and credits
 
+- Python completion wakes, their actor-log replay fence, and their verification
+  witnesses are project-owned contributions under this policy.
+
 - The Python session scratch budget, retention and their executable witnesses
   are project-owned contributions under this policy.
 

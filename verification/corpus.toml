@@ -1373,6 +1373,16 @@ expected = "safety"
 frontend = "project"
 
 [[model]]
+name = "HarnessPythonCompletionWake"
+expected = "pass"
+frontend = "project"
+
+[[model]]
+name = "BrokenHarnessPythonCompletionWakeDuplicate"
+expected = "safety"
+frontend = "project"
+
+[[model]]
 name = "HarnessPythonCatalogue"
 expected = "pass"
 frontend = "project"

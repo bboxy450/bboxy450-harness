@@ -904,6 +904,18 @@ checks = ["make test-formal", "make test"]
 additional_checks = ["make test-python-execute"]
 
 [[contract]]
+name = "HarnessPythonCompletionWake"
+title = "A returned running handle wakes its still-admitted seat once"
+models = ["HarnessPythonCompletionWake", "BrokenHarnessPythonCompletionWakeDuplicate"]
+controls = [{name="BrokenHarnessPythonCompletionWakeDuplicate",expected="safety"}]
+sources = ["src/python_execute/mod.rs", "src/python_execute/wake.rs", "src/engine/mod.rs", "src/backend/acp_agent.rs", "tests/formal/python_execution.rs"]
+implementation_tests = ["src/python_execute/tests.rs"]
+assumptions = "Two executions, one seat, one logic restart, and one monotonic close. Terminal success, failure and loss are distinct. The record is durable before dispatch and the actor turn log is durable before receipt. Weak fairness assumes logic recovery, finite active turns and receipt processing. Strong fairness gives each of the two pending runs a turn at an idle boundary. Native auth transport, command tails and physical disk errors are implementation-only."
+property = "WakeAtMostOnceA/B, ClosedSeatCannotStartWake, TerminalWakeSettlesA/B. The duplicate control starts a second turn from the same terminal record before receipt."
+checks = ["make test-formal", "make test"]
+additional_checks = ["make test-python-execute"]
+
+[[contract]]
 name = "HarnessPythonCatalogue"
 title = "Live catalogue refresh fences delayed A-B-A snapshots without replaying unknown effects"
 models = ["HarnessPythonCatalogue", "BrokenHarnessPythonCatalogueAba", "BrokenHarnessPythonCatalogueReplay"]

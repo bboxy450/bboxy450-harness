@@ -14,6 +14,8 @@ use tokio::{
 
 pub(super) struct Captured {
     pub stdout: Vec<u8>,
+    pub stdout_tail: String,
+    pub stderr_tail: String,
     pub stderr: Vec<u8>,
     pub stdout_bytes: u64,
     pub stderr_bytes: u64,
@@ -148,15 +150,17 @@ impl Service {
             .map_err(|_| fault("process_custody", "owned child retirement failed"))?;
         pipe_cancel.cancel();
         let _ = input_task.await;
-        let (stdout, stdout_bytes) = out
+        let (stdout, stdout_bytes, stdout_tail) = out
             .await
             .map_err(|_| fault("process_io", "stdout reader failed"))?;
-        let (stderr, stderr_bytes) = err
+        let (stderr, stderr_bytes, stderr_tail) = err
             .await
             .map_err(|_| fault("process_io", "stderr reader failed"))?;
         Ok(Captured {
             stdout,
             stderr,
+            stdout_tail,
+            stderr_tail,
             stdout_bytes,
             stderr_bytes,
             code: status.code(),
@@ -173,7 +177,8 @@ impl Service {
         stream: &str,
         publish: bool,
         cancel: CancellationToken,
-    ) -> (Vec<u8>, u64) {
+    ) -> (Vec<u8>, u64, String) {
+        let mut tail = String::new();
         let mut retained = Vec::new();
         let mut total = 0;
         let mut scrubber = crate::redact::StreamScrubber::new(self.0.redactor.clone());
@@ -195,6 +200,7 @@ impl Service {
             if publish {
                 self.append(run, stream, bytes).await;
             } else {
+                wake::append_tail(&mut tail, &bytes);
                 let size = bytes.len().min(OUTPUT.saturating_sub(retained.len()));
                 retained.extend_from_slice(&bytes[..size]);
             }
@@ -204,9 +210,10 @@ impl Service {
         if publish {
             self.append(run, stream, last).await;
         } else {
+            wake::append_tail(&mut tail, &last);
             let n = last.len().min(OUTPUT.saturating_sub(retained.len()));
             retained.extend_from_slice(&last[..n]);
         }
-        (retained, total)
+        (retained, total, tail)
     }
 }

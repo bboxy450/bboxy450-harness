@@ -553,3 +553,109 @@ pub(super) fn store_retention(control: u8) -> Model {
     );
     m
 }
+
+/// Two runs share a seat actor. The Python record owns the arm and terminal
+/// outcome; the actor log owns the one wake turn, even before its receipt.
+pub(super) fn completion_wake(broken: bool) -> Model {
+    let name = if broken {
+        "PythonCompletionWakeDuplicate"
+    } else {
+        "PythonCompletionWake"
+    };
+    let mut m = base::<8>(
+        name,
+        broken,
+        &[
+            ("run_a", 5, 0), // running, armed, success, failure, lost, settled
+            ("run_b", 5, 0),
+            ("starts_a", 2, 0),
+            ("starts_b", 2, 0),
+            ("seat_open", 1, 1),
+            ("logic", 2, 0), // initial, restarting, recovered
+            ("turn_active", 1, 1),
+            ("started_after_close", 1, 0),
+        ],
+    );
+    act(&mut m, "LogicRestart", eq(5, 0), &[(5, Int(1))]);
+    let recovered = m.actions.len();
+    act(&mut m, "LogicRecovers", eq(5, 1), &[(5, Int(2))]);
+    let idle = m.actions.len();
+    act(&mut m, "TurnEnds", eq(6, 1), &[(6, Int(0))]);
+    act(&mut m, "SeatCloses", eq(4, 1), &[(4, Int(0))]);
+    for (run, label) in [(0, "A"), (1, "B")] {
+        let starts = run + 2;
+        let terminal = eq(run, 2).or(eq(run, 3)).or(eq(run, 4));
+        act(
+            &mut m,
+            &format!("Arm{label}"),
+            all([eq(run, 0), eq(4, 1), eq(5, 1).negate()]),
+            &[(run, Int(1))],
+        );
+        act(
+            &mut m,
+            &format!("FinishInsideRequest{label}"),
+            eq(run, 0),
+            &[(run, Int(5))],
+        );
+        for (outcome, step) in [(2, "Success"), (3, "Failure"), (4, "RecoverLost")] {
+            let guard = if outcome == 4 {
+                all([eq(run, 1), eq(5, 2)])
+            } else {
+                eq(run, 1)
+            };
+            act(
+                &mut m,
+                &format!("{step}{label}"),
+                guard,
+                &[(run, Int(outcome))],
+            );
+        }
+        let start = m.actions.len();
+        act(
+            &mut m,
+            &format!("StartWake{label}"),
+            all([
+                terminal.clone(),
+                eq(starts, 0),
+                eq(4, 1),
+                eq(5, 1).negate(),
+                eq(6, 0),
+            ]),
+            &[
+                (starts, Int(1)),
+                (6, Int(1)),
+                (7, eq(4, 0).ite(Int(1), Int(0))),
+            ],
+        );
+        let settle = m.actions.len();
+        act(
+            &mut m,
+            &format!("AcknowledgeOrSuppress{label}"),
+            all([terminal.clone(), eq(starts, 1).or(eq(4, 0))]),
+            &[(run, Int(5))],
+        );
+        if broken {
+            act(
+                &mut m,
+                &format!("ReplayBeforeReceipt{label}"),
+                all([terminal.clone(), eq(starts, 1), eq(4, 1), eq(6, 0)]),
+                &[(starts, Int(2)), (6, Int(1))],
+            );
+        }
+        safe(
+            &mut m,
+            &format!("WakeAtMostOnce{label}"),
+            Var(starts).le(Int(1)),
+        );
+        m.strong_fair.push(vec![start]);
+        progress(
+            &mut m,
+            &format!("TerminalWakeSettles{label}"),
+            terminal,
+            eq(run, 5),
+            vec![settle, recovered, idle],
+        );
+    }
+    safe(&mut m, "ClosedSeatCannotStartWake", eq(7, 0));
+    m
+}
