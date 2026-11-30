@@ -809,6 +809,177 @@ def display(plot, inputs=(), update=None):
     return _display_reference(_stage_artifact(svg, write))
 
 
+class Swarm:
+    """A swarm judged by four invariants that hold at every scale, and the one
+    close-out that ends a task. Both are programs over the ordinary tools.
+
+        report = swarm.audit()
+        report.sound or [(f.code, f.subject, f.repair) for f in report.findings]
+        swarm.banish("tasks/2026-11-30-example.den")
+
+    The invariants: every claim has a live owner; no label is stronger than its
+    evidence; everything that starts has an end; every change traces upward.
+    """
+    OWNER = "every claim has a live owner"
+    LABEL = "no label is stronger than its evidence"
+    END = "everything that starts has an end"
+    TRACE = "every change traces upward"
+    LIVE = ("claimed", "running", "reported", "blocked", "rejected")
+    DISK_GIB = 30
+
+    def __init__(self, server=None):
+        self._server = server
+
+    def _tools(self, server):
+        return server or self._server or bboxy
+
+    @staticmethod
+    def _pages(read, **arguments):
+        items, after = [], None
+        while True:
+            page = read(**arguments, **({"after": after} if after else {}))
+            items += list(page.get("items") or [])
+            after = page.get("next")
+            if not after or not page.get("items"):
+                return items
+
+    def audit(self, seats=None, tasks=None, workspaces=None, free_gib=None, server=None):
+        """`{sound, findings}`. Each finding is `{invariant, code, subject, detail,
+        repair}`. Pass `seats`, `tasks`, `workspaces` (the results of seat_list,
+        task_list and workspace_audit) to judge data you already hold; omitted
+        ones are read from this swarm."""
+        t = self._tools(server)
+        if seats is None:
+            seats = self._pages(t.seat_list)
+        if tasks is None:
+            tasks = self._pages(t.task_list, include_unassigned=True)
+        if workspaces is None:
+            workspaces = t.workspace_audit()
+        if free_gib is None:
+            free_gib = shutil.disk_usage(os.getcwd()).free / 1024 ** 3
+        findings = []
+
+        def find(invariant, code, subject, detail, repair):
+            findings.append({"invariant": invariant, "code": code, "subject": subject,
+                             "detail": detail, "repair": repair})
+
+        by_id, running_oracle = {}, False
+        for seat in seats:
+            record = seat.get("record") or {}
+            seat_id = record.get("id")
+            process = (seat.get("process") or {}).get("state")
+            role = record.get("role") or {}
+            opened = record.get("lifecycle") == "open"
+            alive = opened and process != "exited"
+            by_id[seat_id] = alive
+            name = f"seat {record.get('name') or seat_id}"
+            if opened and process == "exited":
+                find(self.LABEL, "open_seat_process_exited", name,
+                     f"lifecycle is open and the adapter says {(seat.get('adapter') or {}).get('state')!r}, "
+                     f"but the process exited (code {(seat.get('process') or {}).get('code')})",
+                     "restart the seat on its session, or close it")
+            if alive and role.get("class") == "oracle":
+                running_oracle = True
+            if alive and role.get("class") == "worker" and role.get("name") != "shell" and not record.get("tasks"):
+                find(self.END, "seat_without_task", name,
+                     f"a running {role.get('name')} seat holds no task, so nothing ends it",
+                     "delegate it a task, or close it")
+        live = 0
+        for task in tasks:
+            meta = task.get("metadata") or {}
+            status, path = meta.get("status"), task.get("path") or task.get("id")
+            if status in self.LIVE:
+                live += 1
+                owner = (meta.get("assignee") or "").removeprefix("seat:")
+                if not owner or owner == "none":
+                    find(self.OWNER, "task_without_owner", path,
+                         f"status is {status} and no seat is assigned", "task_reassign it, or task_reconcile it closed")
+                elif not by_id.get(owner):
+                    find(self.OWNER, "task_owner_gone", path,
+                         f"status is {status} and its assignee seat {owner} is closed, exited or unknown",
+                         "task_reassign it to a live seat and finish the work, or land it yourself and task_reconcile")
+            if status in ("reported", "accepted") and "verify_result" not in meta:
+                find(self.TRACE, "report_without_verify_result", path,
+                     f"status is {status} with no recorded verify_result",
+                     "report again with the task's verify command and its exit code")
+        if live and not running_oracle:
+            find(self.OWNER, "swarm_without_oracle", "swarm",
+                 f"{live} live task(s) and no running Oracle-class seat to verify or unblock them",
+                 "start an Oracle seat, or take the tasks into a seat that can close them")
+        for entry in workspaces.get("workspaces") or []:
+            for code in entry.get("findings") or []:
+                find(self.END, "workspace_" + code, f"workspace {entry.get('workspace_id')}",
+                     f"task {entry.get('task')} is {entry.get('task_status')}"
+                     + (f"; {entry.get('error')}" if entry.get("error") else ""),
+                     "workspace_release it; when it refuses, the error names the process or files holding it")
+        for path in workspaces.get("unmanaged_worktrees") or []:
+            find(self.END, "unmanaged_worktree", path, "a Git worktree with no workspace record",
+                 "remove it once git cherry shows nothing unlanded and no process uses it")
+        if free_gib < self.DISK_GIB:
+            find(self.END, "disk_below_allocation", "volume",
+                 f"{free_gib:.1f} GiB free; a full gate is allocated {self.DISK_GIB}",
+                 "release finished workspaces and delete idle target directories before starting a build")
+        return _objects({"sound": not findings, "findings": findings})
+
+    def banish(self, task, server=None):
+        """Close out a finished task in one call: accept it if it is reported, close
+        it, close its assignee's seat when that seat holds nothing else, and release
+        its workspaces. Returns `{banished, steps}`; each step is `{step, ok, detail}`
+        and a refusal is a step, not an exception, so the blocker is named."""
+        t = self._tools(server)
+        steps = []
+
+        def step(name, action):
+            try:
+                result = action()
+                steps.append({"step": name, "ok": True, "detail": result})
+                return True
+            except Exception as error:  # a tool refusal is the finding
+                steps.append({"step": name, "ok": False, "detail": str(error).strip().splitlines()[0]})
+                return False
+
+        def status():
+            item = t.task_status(task_path=task)
+            return (item.get("item") or item).get("metadata") or {}
+
+        meta = status()
+        state = meta.get("status")
+        if state == "reported":
+            if step("task_accept", lambda: t.task_accept(task_path=task).get("task_status")):
+                state = "accepted"
+        if state == "accepted":
+            if step("task_close", lambda: t.task_close(task_path=task).get("task_status")):
+                state = "done"
+        if state != "done":
+            if not steps:
+                steps.append({"step": "task", "ok": False,
+                              "detail": f"status is {state}; only a reported, accepted or done task can be banished"})
+            return _objects({"banished": False, "steps": steps})
+        owner = (meta.get("assignee") or "").removeprefix("seat:")
+        if owner and owner != "none":
+            def close():
+                seat = t.seat_get(seat_id=owner)
+                record = seat.get("record") or {}
+                if record.get("lifecycle") != "open":
+                    return f"already {record.get('lifecycle')}"
+                if (record.get("role") or {}).get("class") != "worker":
+                    return "kept: not a worker seat"
+                if record.get("tasks"):
+                    return "kept: it holds another task"
+                t.seat_close(seat_id=owner, expected_process_generation=str(record.get("generation")))
+                return "closed"
+            step("seat_close", close)
+        audit = {}
+        if step("workspace_audit", lambda: audit.update(t.workspace_audit(task_path=task))
+                or len(audit.get("workspaces") or [])):
+            for entry in audit.get("workspaces") or []:
+                step("workspace_release " + str(entry.get("workspace_id")),
+                     lambda entry=entry: (t.workspace_release(
+                         workspace_id=entry.get("workspace_id"),
+                         expected_revision=entry.get("revision")).get("workspace") or {}).get("state"))
+        return _objects({"banished": all(s["ok"] for s in steps), "steps": steps})
+
+
 mcp = MCP()
 tools = mcp
 # The host's own tools are plain functions: `await bboxy.orient()`.
@@ -817,6 +988,7 @@ commands = Commands()
 fs = Files()
 store = Store(_launch["state"])
 den = Den()
+swarm = Swarm()
 inputs = _objects(_launch.get("inputs", {}))
 execution = _objects({**_launch["context"], "execution_id": _execution})
 workspace = execution.get("workspace")

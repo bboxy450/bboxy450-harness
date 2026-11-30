@@ -1615,6 +1615,150 @@ async fn default_result_is_lean_and_detail_keeps_the_full_record() {
     rig.close().await;
 }
 
+// The four invariants as checks over tool results, and the one close-out. Pure data
+// in, findings out; a scripted server stands in for the mux. The control is the same
+// stalled task with its owner alive: the finding must then be absent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn swarm_audit_finds_each_broken_invariant_and_banish_names_every_step() {
+    let rig = Rig::start().await;
+    let value = rig
+        .call(
+            "python_execute",
+            json!({"source":r#"
+def seat(id, name, role, cls, lifecycle="open", process="running", tasks=()):
+    return {"record": {"id": id, "name": name, "role": {"name": role, "class": cls},
+                       "lifecycle": lifecycle, "generation": 1, "tasks": list(tasks)},
+            "adapter": {"state": "idle"}, "process": {"state": process, "code": 0}}
+def task(path, status, assignee=None, verified=True):
+    meta = {"status": status}
+    if assignee: meta["assignee"] = "seat:" + assignee
+    if verified and status in ("reported", "accepted"): meta["verify_result"] = {"exit_code": 0}
+    return {"path": path, "metadata": meta}
+sound = swarm.audit(
+    seats=[seat("O", "Oracle", "oracle", "oracle"), seat("E", "Exec", "executor", "worker", tasks=["t1"])],
+    tasks=[task("tasks/a", "claimed", "E"), task("tasks/b", "done", "E"), task("tasks/c", "open")],
+    workspaces={"workspaces": [], "unmanaged_worktrees": []}, free_gib=44)
+broken = swarm.audit(
+    seats=[seat("O", "Oracle", "oracle", "oracle", lifecycle="closed_retained"),
+           seat("D", "Dead", "executor", "worker", process="exited", tasks=["t1"]),
+           seat("I", "Idle", "executor", "worker"),
+           seat("S", "Shell", "shell", "worker")],
+    tasks=[task("tasks/stalled", "claimed", "D"), task("tasks/orphan", "running"),
+           task("tasks/unproven", "reported", "I", verified=False)],
+    workspaces={"workspaces": [{"workspace_id": "W", "task": "tasks/old", "task_status": "done",
+                                "findings": ["release_due", "release_failed"], "error": "workspace_in_use"}],
+                "unmanaged_worktrees": ["/tmp/stray"]}, free_gib=4.2)
+control = swarm.audit(
+    seats=[seat("O", "Oracle", "oracle", "oracle"), seat("D", "Alive", "executor", "worker", tasks=["t1"])],
+    tasks=[task("tasks/stalled", "claimed", "D")],
+    workspaces={"workspaces": [], "unmanaged_worktrees": []}, free_gib=44)
+codes = sorted({f.code for f in broken.findings})
+by_invariant = sorted({f.invariant for f in broken.findings})
+stalled = [f for f in broken.findings if f.code == "task_owner_gone"][0]
+
+class Fake:
+    """The mux's tools, scripted: a reported task, its worker seat, one workspace."""
+    def __init__(self, status="reported", accept=True, release=True, other_tasks=()):
+        self.status, self.accept, self.release, self.other, self.calls = status, accept, release, list(other_tasks), []
+    def task_status(self, task_path):
+        return {"item": {"metadata": {"status": self.status, "assignee": "seat:E"}}}
+    def task_accept(self, task_path):
+        self.calls.append("accept")
+        if not self.accept: raise RuntimeError("rejected: verify_result exit_code is 9; acceptance requires 0\n  hint")
+        self.status = "accepted"; return {"task_status": "accepted"}
+    def task_close(self, task_path):
+        self.calls.append("close"); self.status = "done"; return {"task_status": "done"}
+    def seat_get(self, seat_id):
+        return {"record": {"lifecycle": "open", "generation": 3, "role": {"class": "worker"}, "tasks": self.other}}
+    def seat_close(self, seat_id, expected_process_generation):
+        self.calls.append(("seat_close", seat_id, expected_process_generation)); return {"status": "applied"}
+    def workspace_audit(self, task_path):
+        return {"workspaces": [{"workspace_id": "W", "revision": 7}]}
+    def workspace_release(self, workspace_id, expected_revision):
+        self.calls.append(("release", workspace_id, expected_revision))
+        if not self.release: raise RuntimeError("workspace_in_use: an external process still has the checkout open")
+        return {"workspace": {"state": "releasing"}}
+
+clean = Fake(); done = swarm.banish("tasks/a", server=clean)
+refused = Fake(accept=False); stopped = swarm.banish("tasks/a", server=refused)
+held = Fake(status="done", release=False, other_tasks=["t2"]); partial = swarm.banish("tasks/a", server=held)
+early = swarm.banish("tasks/a", server=Fake(status="claimed"))
+{"sound": [sound.sound, sound.findings], "control": control.sound, "codes": codes, "invariants": by_invariant,
+ "stalled": [stalled.subject, stalled.invariant, bool(stalled.repair)],
+ "done": [done.banished, [s.step for s in done.steps], clean.calls],
+ "stopped": [stopped.banished, stopped.steps, refused.calls],
+ "partial": [partial.banished, [(s.step, s.ok, s.detail) for s in partial.steps]],
+ "early": [early.banished, early.steps[0].detail]}
+"#}),
+        )
+        .await;
+    assert_eq!(value["status"], "completed", "{value}");
+    let out = &value["result"];
+    assert_eq!(out["sound"], json!([true, []]));
+    assert_eq!(out["control"], true);
+    assert_eq!(
+        out["codes"],
+        json!([
+            "disk_below_allocation",
+            "open_seat_process_exited",
+            "report_without_verify_result",
+            "seat_without_task",
+            "swarm_without_oracle",
+            "task_owner_gone",
+            "task_without_owner",
+            "unmanaged_worktree",
+            "workspace_release_due",
+            "workspace_release_failed"
+        ])
+    );
+    assert_eq!(
+        out["invariants"],
+        json!([
+            "every change traces upward",
+            "every claim has a live owner",
+            "everything that starts has an end",
+            "no label is stronger than its evidence"
+        ])
+    );
+    assert_eq!(
+        out["stalled"],
+        json!(["tasks/stalled", "every claim has a live owner", true])
+    );
+    assert_eq!(
+        out["done"],
+        json!([
+            true,
+            ["task_accept", "task_close", "seat_close", "workspace_audit", "workspace_release W"],
+            ["accept", "close", ["seat_close", "E", "3"], ["release", "W", 7]]
+        ])
+    );
+    // A refused acceptance is the first step's detail and nothing after it runs.
+    assert_eq!(
+        out["stopped"],
+        json!([
+            false,
+            [{"step":"task_accept","ok":false,"detail":"rejected: verify_result exit_code is 9; acceptance requires 0"}],
+            ["accept"]
+        ])
+    );
+    // A seat with another task is kept, and a held workspace names what holds it.
+    assert_eq!(
+        out["partial"],
+        json!([
+            false,
+            [
+                ["seat_close", true, "kept: it holds another task"],
+                ["workspace_audit", true, 1],
+                ["workspace_release W", false, "workspace_in_use: an external process still has the checkout open"]
+            ]
+        ])
+    );
+    assert_eq!(
+        out["early"],
+        json!([false, "status is claimed; only a reported, accepted or done task can be banished"])
+    );
+}
+
 // The formal loop returns data: a verdict is a value, a crash or a missing
 // checker raises. A scripted `bboxy450-den` on PATH stands in for the checker.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
