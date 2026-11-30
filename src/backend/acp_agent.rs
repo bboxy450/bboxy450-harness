@@ -46,7 +46,10 @@ use tokio::{
 };
 
 /// One JSON-RPC line from the agent may not exceed this; a longer line ends the agent.
-pub const MAX_LINE: usize = 8 * 1024 * 1024;
+/// An agent sends a generated image as one base64 line (Codex image generation, 2026-11-30:
+/// a line over the former 8 MiB bound ended the session), so the bound is the largest
+/// image we accept as an attachment, base64-encoded with room for its envelope.
+pub const MAX_LINE: usize = 192 * 1024 * 1024;
 /// After `session/cancel`, the agent has this long to end the prompt before its group is killed.
 pub const CANCEL_GRACE: Duration = Duration::from_secs(5);
 /// ACP v1 has no unsolicited-turn end signal. Silence closes only an agent turn
