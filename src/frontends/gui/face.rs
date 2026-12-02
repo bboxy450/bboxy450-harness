@@ -1020,6 +1020,21 @@ fn emit_rows(
         }
     }
 }
+/// Splits a message into its prose and the JSON object that ends it (a Python
+/// completion wake is one sentence, then its record), so the object draws as an
+/// `emit_block`. `None` unless some line opens an object that parses to the end.
+pub fn trailing_object(text: &str) -> Option<(&str, serde_json::Value)> {
+    std::iter::once(0)
+        .chain(text.match_indices('\n').map(|(at, _)| at + 1))
+        .filter(|&at| text[at..].starts_with('{'))
+        .find_map(|at| {
+            let value: serde_json::Value = serde_json::from_str(&text[at..]).ok()?;
+            value
+                .as_object()
+                .is_some_and(|o| !o.is_empty())
+                .then(|| (text[..at].trim_end(), value))
+        })
+}
 /// One `emit()` value as aligned `key  value` rows (nested values indented, capped at
 /// `EMIT_DEPTH`). Returns the block and whether anything was shortened; `full` shows
 /// every row and character, so no data is reachable only through raw JSON.
@@ -3222,6 +3237,23 @@ mod python_emit_tests {
                 t.concat()
             })
             .collect()
+    }
+    #[test]
+    fn trailing_object_splits_a_wake_into_prose_and_its_record() {
+        let wake = "Python execution completion.\n{\"status\":\"failed\",\"exit_code\":1}";
+        let (prose, value) = trailing_object(wake).unwrap();
+        assert_eq!(prose, "Python execution completion.");
+        assert_eq!(value, json!({"status":"failed","exit_code":1}));
+        assert_eq!(trailing_object("{\"a\":1}").unwrap().0, "");
+        // Prose after the object, a brace mid-line, an empty object and plain text stay Markdown.
+        for plain in [
+            "{\"a\":1}\nthen prose",
+            "see {\"a\":1}",
+            "note\n{}",
+            "hello",
+        ] {
+            assert!(trailing_object(plain).is_none(), "{plain}");
+        }
     }
     #[test]
     fn python_emit_rows_align_highlight_failures_and_bound_depth_and_length() {

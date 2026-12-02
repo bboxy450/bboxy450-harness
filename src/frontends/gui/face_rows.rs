@@ -487,19 +487,36 @@ impl Preparer {
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
-                let doc = self.documents.prepare(
-                    id,
-                    if text.is_empty() { "…" } else { &text },
-                    true,
-                    (content_width - 26.).max(1.),
-                    self.zoom.scale(),
-                    &self.metrics,
-                )?;
-                let (content, toggle) =
-                    f::prompt_content(doc.element.clone(), id, face.source, &text, &ink);
+                // A message ending in a JSON object draws that object as the block an
+                // emit() gets; "source" still shows every character of the raw text.
+                let record = f::trailing_object(&text);
+                let prose = record.as_ref().map_or(text.as_str(), |(prose, _)| prose);
+                let doc = if prose.is_empty() && record.is_some() {
+                    None
+                } else {
+                    Some(self.documents.prepare(
+                        id,
+                        if prose.is_empty() { "…" } else { prose },
+                        true,
+                        (content_width - 26.).max(1.),
+                        self.zoom.scale(),
+                        &self.metrics,
+                    )?)
+                };
+                let mut parts: Vec<c::Item> =
+                    doc.iter().map(|d| d.element.clone().into()).collect();
+                if let Some((_, value)) = &record {
+                    parts.push(f::emit_block(value, false, &ink).0.into());
+                }
+                let body = if parts.len() == 1 {
+                    parts.remove(0).element
+                } else {
+                    f::vstack(parts, 6.)
+                };
+                let (content, toggle) = f::prompt_content(body, id, face.source, &text, &ink);
                 let bubble = f::prompt_bubble(content, "YOU", Some(toggle), false, &ink);
                 if !face.source {
-                    rich = Some(doc);
+                    rich = doc;
                 }
                 bubble
             }
