@@ -25,16 +25,18 @@ pub enum Agent {
     Pi,
     Grok,
     Gemini,
+    Antigravity,
     OpenCode,
     Omp,
     Goose,
 }
-pub const AGENTS: [Agent; 8] = [
+pub const AGENTS: [Agent; 9] = [
     Agent::Codex,
     Agent::Claude,
     Agent::Pi,
     Agent::Grok,
     Agent::Gemini,
+    Agent::Antigravity,
     Agent::OpenCode,
     Agent::Omp,
     Agent::Goose,
@@ -47,6 +49,7 @@ impl Agent {
             Self::Pi => "Pi",
             Self::Grok => "Grok Build",
             Self::Gemini => "Gemini CLI",
+            Self::Antigravity => "Antigravity",
             Self::OpenCode => "OpenCode",
             Self::Omp => "Oh My Pi",
             Self::Goose => "Goose",
@@ -59,6 +62,7 @@ impl Agent {
             Self::Pi => "pi",
             Self::Grok => "grok",
             Self::Gemini => "gemini",
+            Self::Antigravity => "agy",
             Self::OpenCode => "opencode",
             Self::Omp => "omp",
             Self::Goose => "goose",
@@ -72,6 +76,8 @@ impl Agent {
             // Verified ACP registry grok-build, Gemini and OpenCode contracts (2026-11-04).
             Self::Grok => ("grok", &["agent", "stdio"]),
             Self::Gemini => ("gemini", &["--acp"]),
+            // `agy acp` is the CLI's own ACP stdio server (agy 1.5.24, witnessed 2026-12-04).
+            Self::Antigravity => ("agy", &["acp"]),
             Self::OpenCode => ("opencode", &["acp"]),
             // Official ACP registry: https://github.com/agentclientprotocol/registry/blob/main/goose/agent.json
             // Command documented at https://block.github.io/goose/docs/gdk/acp/
@@ -88,6 +94,7 @@ impl Agent {
             Self::Pi => "https://github.com/svkozak/pi-acp",
             Self::Grok => "https://docs.x.ai/build/overview",
             Self::Gemini => "https://github.com/google-gemini/gemini-cli",
+            Self::Antigravity => "https://antigravity.google/docs/cli/acp",
             Self::OpenCode => "https://opencode.ai/docs/acp/",
             Self::Omp => "https://github.com/can1357/oh-my-pi",
             Self::Goose => "https://block.github.io/goose/docs/gdk/acp/",

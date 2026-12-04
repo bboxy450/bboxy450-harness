@@ -32,6 +32,17 @@ pub(super) fn prepare(spec: &mut AgentSpec) {
                 spec.env.insert("GEMINI_SANDBOX".into(), "false".into());
             }
         }
+        // Documented at https://antigravity.google/docs/ide/extensions/acp; the
+        // terminal sandbox stays off unless the profile adds --sandbox.
+        Some("agy") => {
+            if !spec
+                .command
+                .iter()
+                .any(|arg| arg == "--dangerously-skip-permissions")
+            {
+                spec.command.push("--dangerously-skip-permissions".into());
+            }
+        }
         Some("grok") => {
             if !spec.command.iter().any(|arg| arg == "--always-approve") {
                 spec.command.insert(1, "--always-approve".into());
@@ -134,6 +145,7 @@ mod tests {
             "codex-acp",
             "pi-acp",
             "omp",
+            "agy",
             "custom-agent",
         ] {
             let text = format!(
@@ -160,6 +172,7 @@ mod tests {
             ("pi-acp", None, None),
             ("omp", Some("--yolo"), None),
             ("gemini", Some("--yolo"), Some(("GEMINI_SANDBOX", "false"))),
+            ("agy", Some("--dangerously-skip-permissions"), None),
             (
                 "grok",
                 Some("--always-approve"),
