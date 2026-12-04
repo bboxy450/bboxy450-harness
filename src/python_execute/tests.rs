@@ -2241,3 +2241,236 @@ async fn python_run_completion_wakes_recovered_loss_once() {
     assert!(inbox.try_recv().is_err());
     rig.close().await;
 }
+
+// `ios` is a program over three command-line tools. Scripted `xcrun`, `baguette`
+// and `maestro` stand in for them and log every call, so the test checks the
+// exact commands, the rows, both refusals of an unclear tap, a failing flow as a
+// value, and the control: with the tools gone, the error names the install.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ios_drives_one_named_simulator_through_scripted_tools() {
+    let rig = Rig::start().await;
+    let bin = rig._dir.path().join("bin");
+    tokio::fs::create_dir(&bin).await.unwrap();
+    let tools = [
+        (
+            "xcrun",
+            r#"#!/bin/sh
+D=$(dirname "$0"); echo "xcrun $*" >> "$D/log"
+state() { printf '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-27-0":[{"name":"bboxy-main","udid":"U-1","state":"%s","isAvailable":true},{"name":"iPhone 18 Pro","udid":"U-9","state":"Booted","isAvailable":true}]}}' "$1" > "$D/devices.json"; }
+case "$1 $2 $3 $4" in
+"simctl list -j devices") cat "$D/devices.json" 2>/dev/null || echo '{"devices":{}}' ;;
+"simctl list -j runtimes") echo '{"runtimes":[{"identifier":"R-26-3","version":"26.3.1","platform":"iOS","isAvailable":true},{"identifier":"R-27-0","version":"27.0","platform":"iOS","isAvailable":true},{"identifier":"R-27-1","version":"27.1","platform":"iOS","isAvailable":false},{"identifier":"W-28","version":"28.0","platform":"watchOS","isAvailable":true}]}' ;;
+"simctl create "*) state Shutdown; echo U-1 ;;
+"simctl shutdown "*) state Shutdown ;;
+"simctl delete "*) rm "$D/devices.json" ;;
+"xcodebuild -project "*)
+    while [ "$1" != "-derivedDataPath" ]; do shift; done
+    [ -e "$D/broken" ] && { echo "/src/A.swift:3:1: error: cannot find 'x' in scope"; echo "** BUILD FAILED **"; exit 65; }
+    app="$2/Build/Products/Debug-iphonesimulator/App.app"; mkdir -p "$app"
+    printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.app</string></dict></plist>' > "$app/Info.plist" ;;
+esac
+"#,
+        ),
+        (
+            "baguette",
+            r#"#!/bin/sh
+D=$(dirname "$0"); echo "baguette $*" >> "$D/log"
+case "$1" in
+boot) sed -i '' 's/"state":"Shutdown","isAvailable":true},{"name":"iPhone/"state":"Booted","isAvailable":true},{"name":"iPhone/' "$D/devices.json" ;;
+describe-ui) echo '{"role":"AXApplication","label":"App","identifier":null,"value":null,"enabled":true,"hidden":false,"frame":{"x":0,"y":0,"width":390,"height":844},"screen":{"width":390,"height":844},"children":[{"role":"AXButton","label":"Save","identifier":"save-id","value":null,"enabled":true,"hidden":false,"frame":{"x":10,"y":20,"width":100,"height":40},"children":[{"role":"AXStaticText","label":"Item one","identifier":null,"value":"1","enabled":false,"hidden":false,"frame":{"x":0,"y":100,"width":50,"height":20},"children":[]}]},{"role":"AXStaticText","label":"Item two","identifier":null,"value":null,"enabled":true,"hidden":false,"frame":{"x":0,"y":200,"width":50,"height":20},"children":[]},{"role":"AXButton","label":"Ghost","identifier":null,"value":null,"enabled":true,"hidden":true,"frame":{"x":0,"y":0,"width":9,"height":9},"children":[]},{"role":"AXGroup","label":null,"identifier":null,"value":null,"enabled":true,"hidden":false,"frame":{"x":0,"y":0,"width":9,"height":9},"children":[]}]}' ;;
+serve) echo "address already in use" >&2; exit 1 ;;
+esac
+"#,
+        ),
+        (
+            "maestro",
+            r#"#!/bin/sh
+D=$(dirname "$0"); echo "maestro $*" >> "$D/log"
+while [ "$1" != "--output" ]; do shift; done
+echo '<testsuites><testsuite><testcase name="opens" time="1.5"/><testcase name="saves" time="2"><failure message="No visible element found: Saved"/></testcase></testsuite></testsuites>' > "$2"
+echo "1/2 Flows Failed"; exit 1
+"#,
+        ),
+    ];
+    for (name, script) in tools {
+        let path = bin.join(name);
+        tokio::fs::write(&path, script).await.unwrap();
+        tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .await
+            .unwrap();
+    }
+    let value = rig
+        .call(
+            "python_execute",
+            json!({"inputs":{"bin":bin},"source":r#"
+import os, socket
+path = os.environ["PATH"]
+os.environ["PATH"] = inputs.bin + os.pathsep + path
+ios.CACHE = os.path.join(inputs.bin, "cache"); ios.SERVE_WAIT = 10
+def raised(action):
+    try:
+        action()
+    except RuntimeError as error:
+        return str(error)
+class Fake:
+    def __init__(self):
+        self.calls = []
+    def browser_pane(self, url):
+        return {"pane": "P"}
+    def browser_cdp(self, pane, method, params):
+        self.calls.append([pane, method, "'asc.simFormat', 'mjpeg'" in params["expression"]])
+before = list(ios.devices())
+early = raised(lambda: ios.screen())
+up = ios.up()
+again = ios.up()
+built = ios.build(os.path.join(inputs.bin, "App.xcodeproj"), "App")
+open(os.path.join(inputs.bin, "broken"), "w").close()
+broken = raised(lambda: ios.build(os.path.join(inputs.bin, "App.xcodeproj"), "App"))
+ios.install(built.app); ios.launch(built.bundle, "-fixture", "a")
+rows = ios.screen()
+ios.tap("Save"); ios.tap("save-id"); ios.tap(rows[0]); ios.tap((5, 6))
+ambiguous = raised(lambda: ios.tap("Item")); absent = raised(lambda: ios.tap("Nope"))
+ios.type("abc"); ios.type("héllo"); ios.press(); ios.swipe("Item two", (10, 20))
+shot = ios.shot(os.path.join(inputs.bin, "s.png"))
+flow = ios.flow(os.path.join(inputs.bin, "f.yaml"), env={"K": "v"})
+listener = socket.socket(); listener.bind(("127.0.0.1", 0)); listener.listen()
+browser = Fake()
+pane = ios.pane(port=listener.getsockname()[1], server=browser)
+port = listener.getsockname()[1]; listener.close()
+dead = raised(lambda: ios.pane(port=port, server=Fake()))
+recorded = os.listdir(ios.CACHE)
+down = ios.down(delete=True)
+after = list(ios.devices())
+log = [line.replace(inputs.bin, "BIN").replace(str(port) if line.startswith("baguette serve") else "\0", "PORT")
+       for line in open(os.path.join(inputs.bin, "log")).read().splitlines() if " list -j " not in line]
+os.environ["PATH"] = os.path.join(inputs.bin, "empty")
+gone = raised(lambda: ios.devices())
+os.environ["PATH"] = path
+{"before": before, "early": early, "up": [up, again], "built": [built.app.replace(inputs.bin, "BIN"), built.bundle],
+ "broken": broken, "rows": rows, "ambiguous": ambiguous, "absent": absent,
+ "shot": shot.replace(inputs.bin, "BIN"), "flow": [flow.passed, flow.tests, flow.lines],
+ "pane": [pane.url.replace(str(port), "PORT"), pane.pane, browser.calls], "dead": dead.replace(str(port), "PORT"),
+ "recorded": sorted(f.replace(str(port), "PORT") for f in recorded), "left": sorted(f.replace(str(port), "PORT") for f in os.listdir(ios.CACHE)),
+ "down": down, "after": after, "log": log, "gone": gone}
+"#}),
+        )
+        .await;
+    assert_eq!(value["status"], "completed", "{value}");
+    let out = &value["result"];
+    assert_eq!(out["before"], json!([]));
+    assert_eq!(
+        out["early"],
+        "there is no simulator main: call ios.up('main')"
+    );
+    let booted = json!({"name":"main","udid":"U-1","state":"Booted","runtime":"iOS-27-0"});
+    assert_eq!(out["up"], json!([booted, booted]));
+    assert_eq!(
+        out["built"],
+        json!([
+            "BIN/cache/App/Build/Products/Debug-iphonesimulator/App.app",
+            "com.example.app"
+        ])
+    );
+    assert_eq!(
+        out["broken"],
+        "xcodebuild App exited 65\n/src/A.swift:3:1: error: cannot find 'x' in scope"
+    );
+    // Hidden and unnamed nodes are not rows; x and y are the centre.
+    assert_eq!(
+        out["rows"],
+        json!([
+            {"role":"Application","label":"App","id":"","value":"","enabled":true,"x":195,"y":422,"w":390,"h":844},
+            {"role":"Button","label":"Save","id":"save-id","value":"","enabled":true,"x":60,"y":40,"w":100,"h":40},
+            {"role":"StaticText","label":"Item one","id":"","value":"1","enabled":false,"x":25,"y":110,"w":50,"h":20},
+            {"role":"StaticText","label":"Item two","id":"","value":"","enabled":true,"x":25,"y":210,"w":50,"h":20}
+        ])
+    );
+    assert_eq!(
+        out["ambiguous"],
+        "2 elements match 'Item'; on screen: Item one, Item two"
+    );
+    assert_eq!(
+        out["absent"],
+        "0 elements match 'Nope'; on screen: App, Item one, Item two, Save"
+    );
+    assert_eq!(out["shot"], "BIN/s.png");
+    assert_eq!(
+        out["flow"],
+        json!([
+            false,
+            [
+                {"name":"opens","passed":true,"seconds":1.5,"failure":null},
+                {"name":"saves","passed":false,"seconds":2.0,"failure":"No visible element found: Saved"}
+            ],
+            ["1/2 Flows Failed"]
+        ])
+    );
+    assert_eq!(
+        out["pane"],
+        json!(["http://127.0.0.1:PORT/simulators/U-1", "P", [["P", "Runtime.evaluate", true]]])
+    );
+    assert_eq!(
+        out["dead"],
+        "baguette serve did not listen on PORT\naddress already in use"
+    );
+    assert_eq!(out["recorded"], json!(["App", "serve-PORT.log", "serve-PORT.pid"]));
+    // The pid record of the stream page goes with the last booted simulator.
+    assert_eq!(out["left"], json!(["App", "serve-PORT.log"]));
+    assert_eq!(out["down"], json!({"name":"main","state":"Deleted"}));
+    assert_eq!(out["after"], json!([]));
+    let size = "--width 390 --height 844";
+    let log: Vec<String> = [
+        // The newest available iOS runtime, never watchOS or an unavailable one.
+        "xcrun simctl create bboxy-main iPhone 17 R-27-0",
+        "baguette boot --udid U-1",
+        "xcrun simctl bootstatus U-1",
+        "xcrun simctl bootstatus U-1",
+        "xcrun xcodebuild -project BIN/App.xcodeproj -scheme App -configuration Debug -destination id=U-1 -derivedDataPath BIN/cache/App build",
+        "xcrun xcodebuild -project BIN/App.xcodeproj -scheme App -configuration Debug -destination id=U-1 -derivedDataPath BIN/cache/App build",
+        "xcrun simctl install U-1 BIN/cache/App/Build/Products/Debug-iphonesimulator/App.app",
+        "xcrun simctl launch --terminate-running-process U-1 com.example.app -fixture a",
+        "baguette describe-ui --udid U-1",
+        "baguette describe-ui --udid U-1",
+        &format!("baguette tap --udid U-1 --x 60 --y 40 {size}"),
+        "baguette describe-ui --udid U-1",
+        &format!("baguette tap --udid U-1 --x 60 --y 40 {size}"),
+        &format!("baguette tap --udid U-1 --x 195 --y 422 {size}"),
+        &format!("baguette tap --udid U-1 --x 5 --y 6 {size}"),
+        "baguette describe-ui --udid U-1",
+        "baguette describe-ui --udid U-1",
+        "baguette type --udid U-1 --text abc",
+        "baguette paste --udid U-1 --text héllo",
+        "baguette press --udid U-1 --button home",
+        "baguette describe-ui --udid U-1",
+        &format!("baguette swipe --udid U-1 --start-x 25 --start-y 210 --end-x 10 --end-y 20 {size}"),
+        "baguette screenshot --udid U-1 --output BIN/s.png",
+    ]
+    .iter()
+    .map(|line| line.to_string())
+    .collect();
+    let seen: Vec<String> = out["log"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| line.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(seen[..log.len()], log[..], "{seen:#?}");
+    assert!(
+        seen[log.len()]
+            .starts_with("maestro --udid U-1 test BIN/f.yaml -e K=v --format JUNIT --output "),
+        "{seen:#?}"
+    );
+    assert_eq!(
+        seen[log.len() + 1..],
+        [
+            "baguette serve --port PORT",
+            "xcrun simctl shutdown U-1",
+            "xcrun simctl delete U-1"
+        ],
+        "{seen:#?}"
+    );
+    assert_eq!(
+        out["gone"],
+        "xcrun is not on PATH: install Xcode and run `xcode-select --install`"
+    );
+}

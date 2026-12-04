@@ -1249,6 +1249,269 @@ class Swarm:
         return _objects({"banished": all(s["ok"] for s in steps), "steps": steps})
 
 
+class Ios:
+    """One headless iPhone simulator on the latest installed iOS, for an agent and
+    the operator at once. A program over `xcrun simctl`, `baguette`
+    (https://github.com/tddworks/baguette: headless boot, the accessibility tree,
+    input and a stream page) and `maestro`; no Simulator.app window opens.
+
+        ios.up()
+        built = ios.build("SimorghApp.xcodeproj", "SimorghApp")
+        ios.install(built.app); ios.launch(built.bundle, "-simorgh-fixture", "relationships")
+        [(r.role, r.label) for r in ios.screen()]
+        ios.tap("You"); ios.type("hello"); ios.shot("you.png")
+        ios.flow(".maestro/flows/01-host-accepts-profile-cancels.yaml").passed
+        ios.pane()      # the same device in a browser pane, live, with touch
+        ios.down()
+
+    A device is named: `name="main"` is the simulator `bboxy-main`. `down(delete=True)`
+    removes it and its data. Builds go to one directory per project under
+    `~/Library/Caches/bboxy450/ios`.
+    """
+    MODEL = "iPhone 17"
+    INSTALL = {"xcrun": "install Xcode and run `xcode-select --install`",
+               "baguette": "run `brew install baguette`",
+               "maestro": "run `brew install maestro`"}
+    CACHE = os.path.expanduser("~/Library/Caches/bboxy450/ios")
+    SERVE_WAIT = 15
+
+    def __init__(self, server=None):
+        self._server = server
+        self._size = {}
+
+    def _run(self, tool, *arguments, check=True, cwd=None, timeout_ms=None):
+        program = shutil.which(tool)
+        if not program:
+            raise RuntimeError(f"{tool} is not on PATH: {self.INSTALL[tool]}")
+        result = Shell(_rpc_sync("command", {
+            "argv": [program] + [os.fspath(argument) for argument in arguments],
+            "cwd": os.fspath(cwd) if cwd else None, "input_base64": None, "timeout_ms": timeout_ms,
+        }))
+        if check and not result.ok:
+            shown = " ".join(str(argument) for argument in arguments[:3])
+            raise RuntimeError(f"{tool} {shown} exited {result.code}\n{result.err or result.out}".rstrip())
+        return result
+
+    def devices(self):
+        """Every `bboxy-` simulator: `{name, udid, state, runtime}`."""
+        listed = self._run("xcrun", "simctl", "list", "-j", "devices").json()["devices"]
+        return Rows(_objects([
+            {"name": device["name"].removeprefix("bboxy-"), "udid": device["udid"],
+             "state": device["state"], "runtime": runtime.rpartition(".")[2]}
+            for runtime, devices in listed.items() for device in devices
+            if device["name"].startswith("bboxy-") and device.get("isAvailable")]))
+
+    def _device(self, name, booted=True):
+        for device in self.devices():
+            if device.name == name:
+                if booted and device.state != "Booted":
+                    raise RuntimeError(f"simulator {name} is {device.state}: call ios.up({name!r})")
+                return device
+        raise RuntimeError(f"there is no simulator {name}: call ios.up({name!r})")
+
+    def up(self, name="main", model=None):
+        """Create the simulator if it is missing, on the latest installed iOS, and
+        boot it headless. Returns `{name, udid, state, runtime}` once it is ready."""
+        device = next((d for d in self.devices() if d.name == name), None)
+        if device is None:
+            runtimes = [r for r in self._run("xcrun", "simctl", "list", "-j", "runtimes").json()["runtimes"]
+                        if r.get("platform") == "iOS" and r.get("isAvailable")]
+            if not runtimes:
+                raise RuntimeError("no iOS simulator runtime is installed: run `xcodebuild -downloadPlatform iOS`")
+            latest = max(runtimes, key=lambda r: [int(part) for part in re.findall(r"\d+", r["version"])])
+            self._run("xcrun", "simctl", "create", "bboxy-" + name, model or self.MODEL, latest["identifier"])
+            device = self._device(name, booted=False)
+        if device.state != "Booted":
+            self._run("baguette", "boot", "--udid", device.udid)
+        self._run("xcrun", "simctl", "bootstatus", device.udid, timeout_ms=300_000)
+        return Data({**device, "state": "Booted"})
+
+    def down(self, name="main", delete=False):
+        """Shut the simulator down; `delete=True` also removes it and its data. The
+        stream page stops with the last booted simulator."""
+        device = self._device(name, booted=False)
+        if device.state != "Shutdown":
+            self._run("xcrun", "simctl", "shutdown", device.udid)
+        if delete:
+            self._run("xcrun", "simctl", "delete", device.udid)
+        if os.path.isdir(self.CACHE) and not any(d.state == "Booted" for d in self.devices()):
+            for file in os.listdir(self.CACHE):
+                if file.startswith("serve-") and file.endswith(".pid"):
+                    path = os.path.join(self.CACHE, file)
+                    with open(path, encoding="utf-8") as record:
+                        pid = record.read().strip()
+                    if pid.isdigit():
+                        try:
+                            os.kill(int(pid), 15)
+                        except ProcessLookupError:
+                            pass
+                    os.remove(path)
+        return Data(_objects({"name": name, "state": "Deleted" if delete else "Shutdown"}))
+
+    def build(self, project, scheme, configuration="Debug", name="main"):
+        """Build an Xcode project or workspace for the simulator: `{app, bundle}`.
+        A failed build raises with the compiler's error lines."""
+        project = os.path.abspath(os.path.expanduser(os.fspath(project)))
+        kind = "-workspace" if project.endswith(".xcworkspace") else "-project"
+        derived = os.path.join(self.CACHE, os.path.splitext(os.path.basename(project))[0])
+        result = self._run(
+            "xcrun", "xcodebuild", kind, project, "-scheme", scheme, "-configuration", configuration,
+            "-destination", "id=" + self._device(name, booted=False).udid, "-derivedDataPath", derived,
+            "build", check=False, cwd=os.path.dirname(project), timeout_ms=3_600_000)
+        if not result.ok:
+            lines = (result.out + result.err).splitlines()
+            errors = [line for line in lines if " error: " in line or line.startswith("error: ")]
+            raise RuntimeError(f"xcodebuild {scheme} exited {result.code}\n" + "\n".join(errors or lines[-20:]))
+        products = os.path.join(derived, "Build", "Products", configuration + "-iphonesimulator")
+        apps = [os.path.join(products, f) for f in os.listdir(products) if f.endswith(".app")]
+        if not apps:
+            raise RuntimeError(f"xcodebuild {scheme} succeeded and left no .app in {products}")
+        app = max(apps, key=os.path.getmtime)
+        import plistlib
+        with open(os.path.join(app, "Info.plist"), "rb") as file:
+            bundle = plistlib.load(file)["CFBundleIdentifier"]
+        return Data(_objects({"app": app, "bundle": bundle}))
+
+    def install(self, app, name="main"):
+        self._run("xcrun", "simctl", "install", self._device(name).udid, os.path.expanduser(os.fspath(app)))
+
+    def launch(self, bundle, *arguments, name="main"):
+        """Start the app fresh, with its launch arguments."""
+        self._run("xcrun", "simctl", "launch", "--terminate-running-process",
+                  self._device(name).udid, bundle, *arguments)
+
+    def screen(self, name="main"):
+        """The screen as rows, top to bottom: `{role, label, id, value, enabled, x,
+        y, w, h}`, with `x, y` the centre in points. Rows are what `ios.tap` takes."""
+        udid = self._device(name).udid
+        tree = self._run("baguette", "describe-ui", "--udid", udid).json()
+        size = tree.get("screen") or {}
+        self._size[udid] = (size.get("width"), size.get("height"))
+        rows = []
+
+        def walk(node):
+            frame = node.get("frame") or {}
+            if not node.get("hidden") and (node.get("label") or node.get("identifier") or node.get("value")):
+                rows.append({
+                    "role": (node.get("role") or "").removeprefix("AX"), "label": node.get("label") or "",
+                    "id": node.get("identifier") or "", "value": node.get("value") or "",
+                    "enabled": bool(node.get("enabled")),
+                    "x": round(frame.get("x", 0) + frame.get("width", 0) / 2),
+                    "y": round(frame.get("y", 0) + frame.get("height", 0) / 2),
+                    "w": round(frame.get("width", 0)), "h": round(frame.get("height", 0))})
+            for child in node.get("children") or []:
+                walk(child)
+
+        walk(tree)
+        return Rows(_objects(rows))
+
+    def _point(self, target, name):
+        udid = self._device(name).udid
+        if isinstance(target, str):
+            rows = [row for row in self.screen(name) if row.w and row.h]
+            found = [row for row in rows if target in (row.label, row.id)] or [
+                row for row in rows if target.lower() in row.label.lower()]
+            if len(found) != 1:
+                raise RuntimeError(
+                    f"{len(found)} elements match {target!r}; on screen: "
+                    + ", ".join(sorted({row.label or row.id for row in (found or rows)})[:40]))
+            target = found[0]
+        x, y = (target["x"], target["y"]) if isinstance(target, dict) else target
+        if udid not in self._size:
+            self.screen(name)
+        width, height = self._size[udid]
+        return udid, x, y, ["--width", str(width), "--height", str(height)]
+
+    def tap(self, target, name="main"):
+        """Tap an element by its label or id (exact, else the one label containing
+        it), a row from `ios.screen()`, or a point `(x, y)`. Zero or several matches
+        raise and name what is on screen."""
+        udid, x, y, size = self._point(target, name)
+        self._run("baguette", "tap", "--udid", udid, "--x", str(x), "--y", str(y), *size)
+
+    def swipe(self, start, end, name="main"):
+        """Drag one finger from `start` to `end`: labels, ids, rows or points."""
+        udid, x1, y1, size = self._point(start, name)
+        _, x2, y2, _ = self._point(end, name)
+        self._run("baguette", "swipe", "--udid", udid, "--start-x", str(x1), "--start-y", str(y1),
+                  "--end-x", str(x2), "--end-y", str(y2), *size)
+
+    def type(self, text, name="main"):
+        """Type into the focused field; text that is not ASCII is pasted."""
+        self._run("baguette", "type" if text.isascii() else "paste", "--udid", self._device(name).udid,
+                  "--text", text)
+
+    def press(self, button="home", name="main"):
+        self._run("baguette", "press", "--udid", self._device(name).udid, "--button", button)
+
+    def shot(self, path=None, name="main"):
+        """Write a screenshot (`.png` or `.jpg`) and return its path."""
+        path = os.path.abspath(os.fspath(path)) if path else os.path.join(
+            tempfile.mkdtemp(prefix="ios-shot-"), "screen.png")
+        self._run("baguette", "screenshot", "--udid", self._device(name).udid, "--output", path)
+        return Text(path)
+
+    def flow(self, path, env=None, name="main"):
+        """Run a Maestro flow file or directory on the simulator: `{passed, tests,
+        lines}`. A test is `{name, passed, seconds, failure}`; `lines` is the end of
+        Maestro's own output. A failing flow is a value, not an exception."""
+        import xml.etree.ElementTree as xml
+        path = os.path.abspath(os.path.expanduser(os.fspath(path)))
+        report = os.path.join(tempfile.mkdtemp(prefix="ios-flow-"), "junit.xml")
+        pairs = [part for key, value in (env or {}).items() for part in ("-e", f"{key}={value}")]
+        result = self._run("maestro", "--udid", self._device(name).udid, "test", path, *pairs,
+                           "--format", "JUNIT", "--output", report, check=False, timeout_ms=3_600_000)
+        lines = [line for line in (result.out + result.err).splitlines() if line.strip()][-30:]
+        if not os.path.isfile(report):
+            raise RuntimeError(f"maestro test exited {result.code} and wrote no report\n" + "\n".join(lines))
+        tests = []
+        for case in xml.parse(report).getroot().iter("testcase"):
+            failure = case.find("failure")
+            tests.append({"name": case.get("name"), "passed": failure is None and case.find("error") is None,
+                          "seconds": float(case.get("time") or 0),
+                          "failure": None if failure is None else (failure.get("message") or failure.text or "").strip()})
+        return Data(_objects({"passed": result.ok and all(test["passed"] for test in tests),
+                              "tests": tests, "lines": lines}))
+
+    def pane(self, name="main", port=8421, server=None):
+        """Open the simulator in a bboxy browser pane: live video with touch and
+        keyboard, the same device the other functions drive. `{url, pane}`."""
+        udid = self._device(name).udid
+
+        def listening():
+            with socket.socket() as probe:
+                probe.settimeout(0.5)
+                return probe.connect_ex(("127.0.0.1", port)) == 0
+
+        if not listening():
+            program = shutil.which("baguette")
+            if not program:
+                raise RuntimeError("baguette is not on PATH: " + self.INSTALL["baguette"])
+            os.makedirs(self.CACHE, exist_ok=True)
+            log = os.path.join(self.CACHE, f"serve-{port}.log")
+            # Its own session: the host ends a command's process group when the command returns.
+            import subprocess
+            with open(log, "wb") as output:
+                process = subprocess.Popen([program, "serve", "--port", str(port)], stdin=subprocess.DEVNULL,
+                                           stdout=output, stderr=output, start_new_session=True)
+            with open(os.path.join(self.CACHE, f"serve-{port}.pid"), "w", encoding="utf-8") as file:
+                file.write(str(process.pid))
+            deadline = time.monotonic() + self.SERVE_WAIT
+            while not listening():
+                if time.monotonic() > deadline or process.poll() is not None:
+                    with open(log, encoding="utf-8", errors="replace") as file:
+                        raise RuntimeError(f"baguette serve did not listen on {port}\n{file.read()[-2000:]}".rstrip())
+                time.sleep(0.2)
+        url = f"http://127.0.0.1:{port}/simulators/{udid}"
+        tools = server or self._server or bboxy
+        opened = tools.browser_pane(url=url)
+        # The page's default video format stalls in the pane's Chromium; its MJPEG one plays.
+        tools.browser_cdp(pane=opened.get("pane"), method="Runtime.evaluate", params={"expression":
+            "localStorage.getItem('asc.simFormat') === 'mjpeg' || "
+            "(localStorage.setItem('asc.simFormat', 'mjpeg'), location.reload())"})
+        return Data(_objects({"url": url, "pane": opened.get("pane")}))
+
+
 mcp = MCP()
 tools = mcp
 # The host's own tools are plain functions: `await bboxy.orient()`.
@@ -1259,6 +1522,7 @@ store = Store(_launch["state"])
 den = Den()
 sql = Sql(os.path.dirname(os.path.dirname(os.path.dirname(_launch["state"]))), _launch["context"])
 swarm = Swarm()
+ios = Ios()
 inputs = _objects(_launch.get("inputs", {}))
 execution = _objects({**_launch["context"], "execution_id": _execution})
 workspace = execution.get("workspace")
