@@ -1615,6 +1615,197 @@ async fn default_result_is_lean_and_detail_keeps_the_full_record() {
     rig.close().await;
 }
 
+// SQL over the session logs: the index holds pointers, the log holds the events.
+// Two connections that start together index each line once; an appended line is
+// picked up by the next run and a line still being written is not; the views and
+// the full-text table answer; writes are refused; the databases of a mux and any
+// other SQLite file attach read-only. The control is the vanished log: its rows go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sql_reads_session_logs_in_place_and_refuses_writes() {
+    let rig = Rig::start().await;
+    let first = rig
+        .call(
+            "python_execute",
+            json!({"source":r#"
+import sqlite3, threading
+sessions = os.path.dirname(os.path.dirname(os.path.dirname(_launch["state"])))
+def line(session, seq, event):
+    return json.dumps({"v": {"major": 1, "minor": 3}, "session": session, "epoch": 1, "seq": seq,
+                       "at": seq, "ts_ms": 1000 + seq, "cause": "C", "event": event}) + "\n"
+with open(os.path.join(sessions, "SQLA.jsonl"), "w") as log:
+    log.write(line("SQLA", 1, {"type": "session_started", "meta": {"session": "SQLA", "cwd": "/work", "profile": "codex",
+                                "fork": ["PARENT", 4], "vcs": {"branch": "main"}}}))
+    log.write(line("SQLA", 2, {"type": "turn_started", "turn": "T1"}))
+    log.write(line("SQLA", 3, {"type": "item_started", "turn": "T1", "item": "I1", "kind": "tool_call"}))
+    log.write("not json\n")
+    log.write(line("SQLA", 4, {"type": "item_completed", "item": "I1", "status": {"status": "failed"},
+                                "body": {"kind": "tool_call", "name": "Terminal", "input_raw": "make zebracrossing"}}))
+    log.write(line("SQLA", 5, {"type": "item_started", "turn": "T1", "item": "I2", "kind": "native"}))
+    log.write(line("SQLA", 6, {"type": "item_completed", "item": "I2", "status": {"status": "completed"},
+                                "body": {"kind": "native", "raw": "zebracrossing frame"}}))
+    log.write(line("SQLA", 7, {"type": "turn_ended", "turn": "T1", "reason": {"reason": "completed"},
+                                "usage": {"input_tokens": 7, "output_tokens": 11, "cost_micros_usd": 5}}))
+    log.write(line("SQLA", 8, {"type": "turn_started", "turn": "T2"})[:-7])
+with open(os.path.join(sessions, "SQLB.jsonl"), "w") as log:
+    log.write(line("SQLB", 1, {"type": "session_started", "meta": {"session": "SQLB", "cwd": "/gone", "profile": "claude"}}))
+
+def index():
+    Sql(sessions, _launch["context"])._connect().close()
+both = [threading.Thread(target=index) for _ in range(2)]
+[thread.start() for thread in both]; [thread.join() for thread in both]
+
+run = os.path.join(sessions, "mux")
+for owner in ("seat-S", "swarm-W", "index-K", "account"):
+    os.makedirs(os.path.join(run, owner))
+bus = sqlite3.connect(os.path.join(run, "seat-S", "events.sqlite"))
+bus.execute("create table events(seq integer, id text, ts integer, subject text, source text, payload blob)")
+bus.execute("insert into events values(1, 'E1', 5, 'seat/S/state', 'adapter', ?)",
+            (json.dumps({"seq": 1, "payload": {"state": "idle"}}).encode(),))
+bus.commit(); bus.close()
+state = sqlite3.connect(os.path.join(run, "index-K", "object.sqlite"))
+state.execute("create table kv(key text, value blob)")
+state.execute("insert into kv values('doc/tasks/a.den', ?)", (json.dumps(
+    {"id": "D1", "path": "tasks/a.den", "body": "do it",
+     "metadata": {"type": "task", "status": "open", "title": "A", "assignee": "seat:S"}}).encode(),))
+state.execute("insert into kv values('provenance/x', '{}')")
+state.commit(); state.close()
+os.environ["BBOXY_RUN_DIR"] = run
+mux = Sql(sessions, {"seat_id": "S", "swarm_id": "W", "knowledge_binding": {"root_id": "K"}})
+bus_rows = mux("select stream, subject, json_extract(payload, '$.state') state from bus")
+docs = mux("select path, type, status, title, assignee, body from docs")
+names = {table.name for table in mux.tables() if "columns" in table}
+
+def refused(query):
+    try:
+        sql(query)
+    except sqlite3.Error as error:
+        return str(error)
+sql.attach("other", os.path.join(run, "seat-S", "events.sqlite"))
+{"log": sql("select seq, type, turn, item, kind, status, name from log where session = 'SQLA' order by seq"),
+ "session": sql("select * from sessions where session = ?", "SQLA"),
+ "turn": sql("select * from turns where session = :s", {"s": "SQLA"}),
+ "items": sql("select turn, item, kind, name, status, started_ms, ended_ms, json_extract(body, '$.input_raw') input "
+              "from items where session = 'SQLA' order by item"),
+ "event": sql("select json_extract(event, '$.body.name') name from events where session = 'SQLA' and seq = 4"),
+ "found": sql("select e.seq, snippet(events_fts, 0, '[', ']', '', 4) hit from events_fts "
+              "join events e on e.id = events_fts.rowid where events_fts match 'zebracrossing'"),
+ "copied": sql("select count(*) n from pragma_table_info('log') where name in ('event', 'line', 'body')")[0].n,
+ "refused": [refused("delete from log"), refused("create table mine(a)"), refused("delete from other.events")],
+ "attached": sql("select subject from other.events")[0].subject,
+ "bus": bus_rows, "docs": docs,
+ "views": sorted(names & {"bus", "docs", "messages", "events", "sessions", "turns", "items", "events_fts"}),
+ "absent": sorted(sql.unavailable), "mux_absent": sorted(mux.unavailable),
+ "catalogue": [table.columns for table in sql.tables() if table.name == "turns"]}
+"#}),
+        )
+        .await;
+    assert_eq!(first["status"], "completed", "{first}");
+    let out = &first["result"];
+    assert_eq!(
+        out["log"],
+        json!([
+            {"seq":1,"type":"session_started","turn":null,"item":null,"kind":null,"status":null,"name":null},
+            {"seq":2,"type":"turn_started","turn":"T1","item":null,"kind":null,"status":null,"name":null},
+            {"seq":3,"type":"item_started","turn":"T1","item":"I1","kind":"tool_call","status":null,"name":null},
+            {"seq":4,"type":"item_completed","turn":null,"item":"I1","kind":"tool_call","status":"failed","name":"Terminal"},
+            {"seq":5,"type":"item_started","turn":"T1","item":"I2","kind":"native","status":null,"name":null},
+            {"seq":6,"type":"item_completed","turn":null,"item":"I2","kind":"native","status":"completed","name":null},
+            {"seq":7,"type":"turn_ended","turn":"T1","item":null,"kind":null,"status":null,"name":null}
+        ]),
+        "each complete line once, though two connections indexed together: {out}"
+    );
+    assert_eq!(
+        out["session"],
+        json!([{"session":"SQLA","started_ms":1001,"cwd":"/work","profile":"codex","harness":null,"forked_from":"PARENT","repo":null,"branch":"main","commit":null}])
+    );
+    assert_eq!(
+        out["turn"],
+        json!([{"session":"SQLA","turn":"T1","started_ms":1002,"ended_ms":1007,"reason":"completed","input_tokens":7,"output_tokens":11,"cached_input_tokens":null,"reasoning_tokens":null,"cost_micros_usd":5}])
+    );
+    assert_eq!(
+        out["items"],
+        json!([
+            {"turn":"T1","item":"I1","kind":"tool_call","name":"Terminal","status":"failed","started_ms":1003,"ended_ms":1004,"input":"make zebracrossing"},
+            {"turn":"T1","item":"I2","kind":"native","name":null,"status":"completed","started_ms":1005,"ended_ms":1006,"input":null}
+        ])
+    );
+    assert_eq!(out["event"], json!([{"name":"Terminal"}]));
+    // Provider frames stay queryable but out of the full-text index.
+    assert_eq!(out["found"].as_array().unwrap().len(), 1, "{out}");
+    assert_eq!(out["found"][0]["seq"], 4);
+    assert!(
+        out["found"][0]["hit"]
+            .as_str()
+            .unwrap()
+            .contains("[zebracrossing]"),
+        "{out}"
+    );
+    assert_eq!(out["copied"], 0, "the index stores no event text");
+    for refusal in out["refused"].as_array().unwrap() {
+        assert!(
+            refusal
+                .as_str()
+                .is_some_and(|text| text.contains("readonly")),
+            "{out}"
+        );
+    }
+    assert_eq!(out["attached"], "seat/S/state");
+    assert_eq!(
+        out["bus"],
+        json!([{"stream":"seat","subject":"seat/S/state","state":"idle"}])
+    );
+    assert_eq!(
+        out["docs"],
+        json!([{"path":"tasks/a.den","type":"task","status":"open","title":"A","assignee":"seat:S","body":"do it"}])
+    );
+    assert_eq!(
+        out["views"],
+        json!(["bus", "docs", "events", "events_fts", "items", "sessions", "turns"])
+    );
+    assert_eq!(out["absent"], json!(["bus", "docs", "messages"]));
+    assert_eq!(out["mux_absent"], json!(["messages"]));
+    assert_eq!(
+        out["catalogue"][0],
+        json!([
+            "session",
+            "turn",
+            "started_ms",
+            "ended_ms",
+            "reason",
+            "input_tokens",
+            "output_tokens",
+            "cached_input_tokens",
+            "reasoning_tokens",
+            "cost_micros_usd"
+        ])
+    );
+    // The next run: the half-written line is now whole and one more follows;
+    // the other log is gone.
+    let second = rig
+        .call(
+            "python_execute",
+            json!({"source":r#"
+sessions = os.path.dirname(os.path.dirname(os.path.dirname(_launch["state"])))
+with open(os.path.join(sessions, "SQLA.jsonl"), "a") as log:
+    log.write('"T2"}}\n')
+    log.write(json.dumps({"session": "SQLA", "seq": 9, "ts_ms": 1009, "event": {"type": "turn_queued", "turn": "T3"}}) + "\n")
+os.remove(os.path.join(sessions, "SQLB.jsonl"))
+{"rows": sql("select seq, type, turn from log where session = 'SQLA' and seq > 7 order by seq"),
+ "total": sql("select count(*) n from log where session = 'SQLA'")[0].n,
+ "gone": sql("select count(*) n from events where session = 'SQLB'")[0].n,
+ "sessions": [row.session for row in sql("select session from sessions where session like 'SQL%'")]}
+"#}),
+        )
+        .await;
+    assert_eq!(second["status"], "completed", "{second}");
+    assert_eq!(
+        second["result"],
+        json!({"rows":[{"seq":8,"type":"turn_started","turn":"T2"},{"seq":9,"type":"turn_queued","turn":"T3"}],
+               "total":9,"gone":0,"sessions":["SQLA"]})
+    );
+    rig.close().await;
+}
+
 // The four invariants as checks over tool results, and the one close-out. Pure data
 // in, findings out; a scripted server stands in for the mux. The control is the same
 // stalled task with its owner alive: the finding must then be absent.

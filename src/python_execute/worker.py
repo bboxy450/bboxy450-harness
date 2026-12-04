@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import socket
+import sqlite3
 import sys
 import tempfile
 import time
@@ -676,6 +677,274 @@ class Den:
         return Data(_objects({"sound": sound, "files": files, "lines": rest}))
 
 
+# Inspired by "The bitter lesson for agent memory" (Hatchery,
+# https://hatchery.build/blog/the-bitter-lesson-for-agent-memory): let the agent
+# query its own event log with SQL instead of a memory store built ahead of it.
+_SQL_VERSION = 1
+# Derived and disposable: a pointer per event into the append-only session logs,
+# so the log stays the one home of every event. Delete the file to rebuild it.
+_SQL_SCHEMA = """
+create table files(id integer primary key autoincrement, session text unique, path text, offset integer);
+create table log(id integer primary key autoincrement, file integer, at integer, len integer,
+  session text, seq integer, ts_ms integer, type text, turn text, item text, kind text, status text, name text);
+create index log_session on log(session, seq);
+create index log_type on log(type, kind, ts_ms);
+create index log_item on log(item);
+create index log_turn on log(turn);
+create view events as select id, session, seq, ts_ms, type, turn, item, kind, status, name,
+  json_extract(_line(file, at, len), '$.event') as event from log;
+create virtual table events_fts using fts5(event, content='events', content_rowid='id');
+create view sessions as
+  with e as materialized (select session, ts_ms, event from events where type = 'session_started')
+  select session, ts_ms as started_ms, json_extract(event, '$.meta.cwd') as cwd,
+    json_extract(event, '$.meta.profile') as profile, json_extract(event, '$.meta.harness') as harness,
+    json_extract(event, '$.meta.fork[0]') as forked_from, json_extract(event, '$.meta.vcs.repo') as repo,
+    json_extract(event, '$.meta.vcs.branch') as branch, json_extract(event, '$.meta.vcs.commit') as "commit"
+  from e;
+create view turns as
+  with e as materialized (select session, turn, ts_ms, event from events where type = 'turn_ended')
+  select e.session, e.turn, s.ts_ms as started_ms, e.ts_ms as ended_ms,
+    json_extract(e.event, '$.reason.reason') as reason,
+    json_extract(e.event, '$.usage.input_tokens') as input_tokens,
+    json_extract(e.event, '$.usage.output_tokens') as output_tokens,
+    json_extract(e.event, '$.usage.cached_input_tokens') as cached_input_tokens,
+    json_extract(e.event, '$.usage.reasoning_tokens') as reasoning_tokens,
+    json_extract(e.event, '$.usage.cost_micros_usd') as cost_micros_usd
+  from e left join log s on s.turn = e.turn and s.type = 'turn_started' and s.session = e.session;
+create view items as
+  select c.id, c.session, s.turn, c.item, c.kind, c.name, c.status, s.ts_ms as started_ms, c.ts_ms as ended_ms,
+    json_extract(c.event, '$.body') as body
+  from events c left join log s on s.item = c.item and s.type = 'item_started' and s.session = c.session
+  where c.type = 'item_completed';
+"""
+# Read-only views over the mux's own databases, when this seat runs under one.
+# Each names the attached databases it needs; a view whose source is absent or
+# has changed shape is left out and listed by `sql.tables()` with the reason.
+_SQL_MUX = {
+    "bus": (("seat_events", "swarm_events", "kb_events", "account_events"), None),
+    "messages": (("swarm_state",), """
+      select seq, id, sender, json_extract(r, '$.destination') as destination,
+        json_extract(r, '$.thread_id') as thread, json_extract(r, '$.reply_to') as reply_to,
+        json_extract(r, '$.kind') as kind, json_extract(r, '$.priority') as priority,
+        json_extract(e, '$.role.name') as role, json_extract(r, '$.text') as text
+      from (select seq, id, sender, cast(request as text) as r, cast(envelope as text) as e
+            from swarm_state.msg_messages)"""),
+    "docs": (("kb_state",), """
+      select json_extract(v, '$.path') as path, json_extract(v, '$.id') as id,
+        json_extract(v, '$.metadata.type') as type, json_extract(v, '$.metadata.status') as status,
+        json_extract(v, '$.metadata.title') as title, json_extract(v, '$.metadata.assignee') as assignee,
+        json_extract(v, '$.metadata.created') as created, json_extract(v, '$.metadata.updated') as updated,
+        json_extract(v, '$.metadata') as metadata, json_extract(v, '$.body') as body
+      from (select cast(value as text) as v from kb_state.kv where key like 'doc/%')"""),
+}
+_SQL_ABOUT = {
+    "events": "every event of every harness session log on this machine; `event` is its JSON, read from the log on demand",
+    "events_fts": "full text of messages, reasoning and tool calls: select e.session, e.seq, snippet(events_fts, 0, '[', ']', '…', 12) "
+                  "from events_fts join events e on e.id = events_fts.rowid where events_fts match '\"make land\"'",
+    "sessions": "one row per session: cwd, profile, fork parent, repository state at start",
+    "turns": "one row per finished turn, with its token usage and cost",
+    "items": "one row per finished item (kind: user_message, agent_message, reasoning, tool_call, native, usage, …); `body` is its JSON",
+    "log": "the index behind `events`: where each event's line sits in its session file",
+    "files": "the session log files indexed so far",
+    "bus": "signed mux events of this seat, its swarm, its knowledge root and the account; `payload` is JSON",
+    "messages": "messages stored in this swarm",
+    "docs": "knowledge-base records of this root (type: task, report, decision, spec, artifact, …); `metadata` is the frontmatter as JSON",
+}
+
+
+class Sql:
+    """SQL over what this machine already records, read-only. SQLite with FTS5 and
+    the JSON functions; nothing is copied: session events are read from their logs.
+
+        sql.tables()                                   # every table and view, with columns
+        sql("select name, count(*) n from items where kind = 'tool_call' group by 1 order by n desc limit 10")
+        sql("select path, title from docs where type = ? and status = ?", "task", "open")
+        sql.attach("mine", "some.sqlite")              # any other SQLite file, read-only
+    """
+    def __init__(self, sessions, context):
+        self._sessions, self._context = sessions, context
+        self._db, self._paths, self._handles, self._last = None, {}, {}, (None, None)
+        self.unavailable = {}
+
+    @property
+    def path(self):
+        """The derived index of the session logs."""
+        return os.path.join(os.path.dirname(self._sessions), "sql", f"sessions-v{_SQL_VERSION}.sqlite")
+
+    def _line(self, file, at, length):
+        key = (file, at)
+        if self._last[0] == key:
+            return self._last[1]
+        try:
+            handle = self._handles.get(file)
+            if handle is None:
+                if len(self._handles) >= 64:
+                    for stale in self._handles.values():
+                        stale.close()
+                    self._handles.clear()
+                handle = self._handles[file] = open(self._paths[file], "rb")
+            handle.seek(at)
+            text = handle.read(length).decode("utf-8", "replace")
+        except (KeyError, OSError):
+            text = None
+        self._last = (key, text)
+        return text
+
+    def _connect(self):
+        if self._db is not None:
+            return self._db
+        os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+        db = sqlite3.connect(self.path, timeout=600, isolation_level=None)
+        db.create_function("_line", 3, self._line, deterministic=True)
+        db.execute("pragma journal_mode = wal")
+        db.execute("pragma synchronous = off")
+        indexed = "select 1 from sqlite_master where name = 'log'"
+        if not db.execute(indexed).fetchone():
+            try:
+                db.executescript("begin immediate;" + _SQL_SCHEMA + "commit;")
+            except sqlite3.OperationalError:  # another seat made it first
+                if db.in_transaction:
+                    db.execute("rollback")
+                if not db.execute(indexed).fetchone():
+                    raise
+        self._ingest(db)
+        self._paths = dict(db.execute("select id, path from files"))
+        self._db = db
+        run, context = os.environ.get("BBOXY_RUN_DIR"), self._context
+        if run:
+            seat, swarm = context.get("seat_id"), context.get("swarm_id")
+            root = (context.get("knowledge_binding") or {}).get("root_id")
+            for name, owner, file in (("seat_events", seat and f"seat-{seat}", "events.sqlite"),
+                                      ("swarm_events", swarm and f"swarm-{swarm}", "events.sqlite"),
+                                      ("swarm_state", swarm and f"swarm-{swarm}", "object.sqlite"),
+                                      ("kb_events", root and f"index-{root}", "events.sqlite"),
+                                      ("kb_state", root and f"index-{root}", "object.sqlite"),
+                                      ("account_events", "account", "events.sqlite")):
+                if owner and os.path.isfile(os.path.join(run, owner, file)):
+                    try:
+                        self.attach(name, os.path.join(run, owner, file))
+                    except Exception as error:
+                        self.unavailable[name] = str(error)
+        attached = {row[1] for row in db.execute("pragma database_list")}
+        for view, (needs, body) in _SQL_MUX.items():
+            have = [name for name in needs if name in attached]
+            if body is None:
+                body = " union all ".join(
+                    f"select '{name.removesuffix('_events')}' as stream, seq, id, ts as ts_ms, subject, source, "
+                    f"json_extract(cast(payload as text), '$.payload') as payload from {name}.events" for name in have)
+            elif len(have) != len(needs):
+                have = []
+            if not have:
+                self.unavailable[view] = "its source database is not present for this seat"
+                continue
+            try:
+                db.execute(f"create temp view {view} as {body}")
+                db.execute(f"select * from {view} limit 0")
+            except sqlite3.Error as error:
+                db.execute(f"drop view if exists temp.{view}")
+                self.unavailable[view] = str(error)
+        db.execute("pragma query_only = on")
+        return db
+
+    def _ingest(self, db):
+        """Index what the session logs gained since the last look. One transaction
+        per file, so seats that start together share the work instead of repeating it."""
+        known = {session: (file, offset) for file, session, offset in db.execute("select id, session, offset from files")}
+        try:
+            entries = [entry for entry in os.scandir(self._sessions) if entry.name.endswith(".jsonl") and entry.is_file()]
+        except OSError:
+            entries = []
+        for entry in entries:
+            session = entry.name[:-6]
+            seen = known.pop(session, None)
+            size = entry.stat().st_size
+            if seen and seen[1] == size:
+                continue
+            db.execute("begin immediate")
+            try:
+                row = db.execute("select id, offset from files where session = ?", (session,)).fetchone()
+                if row and row[1] > size:  # rewritten: not an append, so start it again
+                    db.execute("delete from log where file = ?", (row[0],))
+                    db.execute("delete from files where id = ?", (row[0],))
+                    row = None
+                if row is None:
+                    row = (db.execute("insert into files(session, path, offset) values(?, ?, 0)",
+                                      (session, entry.path)).lastrowid, 0)
+                file, at = row
+                with open(entry.path, "rb") as lines:
+                    lines.seek(at)
+                    for raw in lines:
+                        if not raw.endswith(b"\n"):
+                            break  # a line still being written
+                        start, at = at, at + len(raw)
+                        try:
+                            record = json.loads(raw)
+                            event = record["event"]
+                            body = event.get("body")
+                            body = body if isinstance(body, dict) else {}
+                            status = event.get("status")
+                            kind = event.get("kind") or body.get("kind")
+                            added = db.execute(
+                                "insert into log(file, at, len, session, seq, ts_ms, type, turn, item, kind, status, name) "
+                                "values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                (file, start, len(raw), record.get("session"), record.get("seq"), record.get("ts_ms"),
+                                 event.get("type"), event.get("turn"), event.get("item"), kind,
+                                 status.get("status") if isinstance(status, dict) else None, body.get("name"))).lastrowid
+                            if event.get("type") == "item_completed" and kind not in ("native", "usage"):
+                                db.execute("insert into events_fts(rowid, event) values(?, json_extract(?, '$.event'))",
+                                           (added, raw.decode("utf-8", "replace")))
+                        except (ValueError, KeyError, TypeError, AttributeError):
+                            continue  # not an event line; the log keeps it
+                db.execute("update files set offset = ? where id = ?", (at, file))
+                db.execute("commit")
+            except BaseException:
+                db.execute("rollback")
+                raise
+        for file, _ in known.values():  # the log is gone; so are its pointers
+            db.execute("delete from log where file = ?", (file,))
+            db.execute("delete from files where id = ?", (file,))
+
+    def attach(self, name, path):
+        """Attach any SQLite file read-only as schema `name`: `sql("select * from name.table")`."""
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            raise ValueError("a schema name is letters, digits and underscores")
+        db = self._db if self._db is not None else self._connect()
+        db.execute("attach database ? as " + name,
+                   ("file:" + urllib.parse.quote(os.path.abspath(os.fspath(path))) + "?mode=ro",))
+
+    def tables(self):
+        """`[{name, kind, columns, about}]` for everything a query can name, then
+        `{name, unavailable}` for each view this seat has no source for."""
+        db, out = self._connect(), []
+        for schema in [row[1] for row in db.execute("pragma database_list")]:
+            for name, kind in db.execute(
+                    f"select name, type from {schema}.sqlite_master where type in ('table', 'view') "
+                    "and name not like 'sqlite_%' and name not like 'events_fts_%' order by name").fetchall():
+                columns = [row[1] for row in db.execute(f'pragma {schema}.table_info("{name}")')]
+                out.append({"name": name if schema in ("main", "temp") else f"{schema}.{name}", "kind": kind,
+                            "columns": columns, "about": _SQL_ABOUT.get(name, "") if schema in ("main", "temp") else ""})
+        out.extend({"name": name, "unavailable": reason} for name, reason in self.unavailable.items())
+        return Rows(_objects(out))
+
+    def __call__(self, query, *params):
+        """Rows as objects: `sql("select … where kind = ?", "tool_call")[0].name`.
+        One dict argument binds `:name` parameters."""
+        if len(params) == 1 and isinstance(params[0], (dict, list, tuple)):
+            params = params[0]
+        cursor = self._connect().execute(query, params)
+        columns = [column[0] for column in cursor.description or ()]
+        return Rows(Object(zip(columns, (_sql_value(value) for value in row))) for row in cursor)
+
+
+def _sql_value(value):
+    if isinstance(value, bytes):
+        try:
+            return value.decode("utf-8")
+        except UnicodeDecodeError:
+            return value.hex()
+    return value
+
+
 # The host keeps at most 64 KiB of emitted values for one run.
 _EMIT_ROOM = [56 * 1024]
 
@@ -988,6 +1257,7 @@ commands = Commands()
 fs = Files()
 store = Store(_launch["state"])
 den = Den()
+sql = Sql(os.path.dirname(os.path.dirname(os.path.dirname(_launch["state"]))), _launch["context"])
 swarm = Swarm()
 inputs = _objects(_launch.get("inputs", {}))
 execution = _objects({**_launch["context"], "execution_id": _execution})
