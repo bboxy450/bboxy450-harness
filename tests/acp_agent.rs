@@ -231,7 +231,14 @@ async fn steering_falls_back_only_when_input_is_explicitly_unconsumed() {
         until_end(&mut sub).await;
         until_end(&mut sub).await;
         let log = close(f).await;
-        assert_eq!(ended(&log), vec![StopReason::EndTurn, StopReason::EndTurn]);
+        // An agent that turns out not to steer has its turn interrupted for the
+        // input (ACPTURN_004); one that has no running turn just gets the prompt.
+        let first = if scenario == "steering-missing" {
+            StopReason::Interrupted
+        } else {
+            StopReason::EndTurn
+        };
+        assert_eq!(ended(&log), vec![first, StopReason::EndTurn]);
         assert_eq!(completed(&log).iter().filter(|(_, body)| matches!(body, Item::UserMessage { blocks } if matches!(&blocks[..], [InputBlock::Text { text }] if text == "second"))).count(), 1);
         assert!(completed(&log).iter().any(|(_, body)| matches!(body, Item::AgentMessage { markdown } if markdown.contains("normal fallback delivered"))));
     }
@@ -928,6 +935,44 @@ async fn interrupt_sends_cancel_keeps_late_updates_and_ends_interrupted() {
     let log = close(f).await;
     assert_eq!(ended(&log), vec![StopReason::Interrupted]);
     assert!(completed(&log).iter().any(|(_, b)| matches!(b, Item::AgentMessage { markdown } if markdown == "Working (late update after cancel)")));
+}
+
+// Spec AcpTurn ACPTURN_004: an agent without steering (Antigravity: no
+// `_meta.steering`, -32601 for `_session/steering`) has its running turn
+// interrupted by operator input, which is then the next prompt. Seen live:
+// two messages sat "Queued" behind a long agy turn.
+#[tokio::test]
+async fn input_interrupts_the_running_turn_of_an_agent_without_steering() {
+    let f = fake("cancel", Unattended::Deny).await;
+    let mut sub = subscribe(&f.gateway, false);
+    f.gateway.send(support::prompt(&f.gateway, "work")).unwrap();
+    loop {
+        if matches!(
+            next(&mut sub).await.event,
+            Event::ItemSnapshot {
+                partial: Item::AgentMessage { .. },
+                ..
+            }
+        ) {
+            break;
+        }
+    }
+    let started = std::time::Instant::now();
+    let second = support::prompt(&f.gateway, "second");
+    let op = second.op_id;
+    f.gateway.send(second).unwrap();
+    until_end(&mut sub).await;
+    until_end(&mut sub).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "the input reached the agent within the cancel grace"
+    );
+    let log = close(f).await;
+    let ends = ended(&log);
+    assert_eq!(ends.len(), 2, "the interrupted turn, then the input's own");
+    assert_eq!(ends[0], StopReason::Interrupted);
+    assert!(log.iter().any(|e| e.cause == Some(op) && matches!(e.event, Event::TurnQueued { .. })));
+    assert_eq!(completed(&log).iter().filter(|(_, body)| matches!(body, Item::UserMessage { blocks } if matches!(&blocks[..], [InputBlock::Text { text }] if text == "second"))).count(), 1);
 }
 
 #[tokio::test]

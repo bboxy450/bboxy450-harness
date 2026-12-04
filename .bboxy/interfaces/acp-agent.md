@@ -53,7 +53,7 @@ updated: "2026-11-09T20:50:08.108435+00:00"
 
 | Op | Wire | Notes |
 |---|---|---|
-| `UserTurn` | queued (cap 64, else `InvalidInput`); when idle: `initialize` → `session/new {cwd, mcpServers: []}` → [`set_config_option`] → `session/prompt` | ACP has no steering: a turn sent while one runs waits its turn (`TurnQueued`) |
+| `UserTurn` | queued (cap 64, else `InvalidInput`); when idle: `initialize` → `session/new {cwd, mcpServers: []}` → [`set_config_option`] → `session/prompt` | Input sent while a turn runs must reach the agent promptly, for every adapter. An agent that advertises `_meta.steering.supported` takes it into the running turn (`_session/steering`). Any other agent (Antigravity 1.5.24 answers `_session/steering` with -32601) gets `TurnQueued`, then the running operator turn is interrupted as in the next row and ends `Interrupted`; the input is the next `session/prompt` on the same session, within `CANCEL_GRACE`. An agent-initiated turn is not interrupted: the queue shortens its quiet wait (§4.5) |
 | `Interrupt` running | `session/cancel` + every pending permission answered `{"outcome":"cancelled"}` | grace defaults to `CANCEL_GRACE = 5 s` (test override `BBOXY450_ACP_CANCEL_GRACE_MS`), §4 |
 | `Interrupt` queued | none | the queued turn emits `TurnStarted` + `TurnEnded{Interrupted}` |
 | `ResolveApproval` | `request_permission` reply | §3 |

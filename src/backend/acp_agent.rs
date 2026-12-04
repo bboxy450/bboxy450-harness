@@ -729,7 +729,7 @@ impl AcpAgentActor {
                     // behind the whole turn.
                     self.early.push((blocks, id));
                 } else {
-                    self.queue_input(blocks, id).await?;
+                    self.preempt(blocks, id).await?;
                 }
             }
             Op::Interrupt { turn } => {
@@ -1316,6 +1316,22 @@ impl AcpAgentActor {
         self.queue.push_back((turn, blocks, op));
         Ok(())
     }
+    /// Operator input the running turn cannot take, because the agent has no
+    /// steering (Antigravity answers `_session/steering` with -32601): queue it
+    /// and interrupt the turn, so it is the next prompt within the cancel grace
+    /// instead of waiting out the turn (spec AcpTurn, ACPTURN_004). An
+    /// agent-initiated turn keeps its own rule: the queue shortens its quiet wait.
+    async fn preempt(&mut self, blocks: Vec<InputBlock>, op: OpId) -> std::io::Result<()> {
+        self.queue_input(blocks, op).await?;
+        if self
+            .running
+            .as_ref()
+            .is_some_and(|r| r.prompt_sent && r.quiet_at.is_none() && r.cancel_at.is_none())
+        {
+            self.interrupt().await?;
+        }
+        Ok(())
+    }
     // Protocol: https://github.com/agentclientprotocol/codex-acp/blob/main/docs/steering.md
     // Also implemented by claude-agent-acp; this is capability based, not vendor based.
     async fn steer(&mut self, blocks: Vec<InputBlock>, op: OpId) -> std::io::Result<()> {
@@ -1553,7 +1569,7 @@ impl AcpAgentActor {
             if steerable {
                 self.steer(blocks, op).await?;
             } else {
-                self.queue_input(blocks, op).await?;
+                self.preempt(blocks, op).await?;
             }
         }
         Ok(())
@@ -2036,7 +2052,7 @@ impl AcpAgentActor {
                 }
                 _ if m.pointer("/error/code").and_then(Value::as_i64) == Some(-32601) => {
                     self.agent.as_mut().unwrap().steering_supported = false;
-                    self.queue_input(blocks, op).await
+                    self.preempt(blocks, op).await
                 }
                 _ => self.steering_receipt(op, blocks, false).await,
             };

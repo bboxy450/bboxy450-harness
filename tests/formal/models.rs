@@ -4612,6 +4612,15 @@ pub fn acp_steering(control: u8) -> Model {
         all([eq(0, 4), eq(2, 0)]),
         &[(0, Int(6)), (3, Var(3).plus(Int(1))), (7, Int(1))],
     );
+    // An agent without steering has its active prompt interrupted for the queued
+    // input: cancel, then the grace kill, collapsed into one step (ACPTURN_004).
+    let preempt = m.actions.len();
+    act(
+        &mut m,
+        "PreemptUnsupported",
+        all([eq(0, 4), eq(1, 0), eq(2, 1)]),
+        &[(2, Int(0))],
+    );
     safe(&mut m, "AtMostOneDelivery", Var(3).lt(Int(2)));
     safe(&mut m, "NoCancelForSteering", eq(5, 0));
     safe(&mut m, "NoReplayOfUnknown", eq(4, 0).or(eq(7, 0)));
@@ -4635,6 +4644,14 @@ pub fn acp_steering(control: u8) -> Model {
         all([eq(0, 4), eq(2, 0)]),
         eq(0, 6),
         vec![dispatch],
+    );
+    // Without steering the input does not wait for the agent to end its prompt.
+    progress(
+        &mut m,
+        "UnsupportedInputDispatched",
+        all([eq(0, 4), eq(1, 0)]),
+        eq(0, 6),
+        vec![preempt, dispatch],
     );
     m
 }
