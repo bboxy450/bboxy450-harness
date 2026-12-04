@@ -1628,6 +1628,7 @@ async fn sql_reads_session_logs_in_place_and_refuses_writes() {
             "python_execute",
             json!({"source":r#"
 import sqlite3, threading
+from concurrent.futures import ThreadPoolExecutor
 sessions = os.path.dirname(os.path.dirname(os.path.dirname(_launch["state"])))
 def line(session, seq, event):
     return json.dumps({"v": {"major": 1, "minor": 3}, "session": session, "epoch": 1, "seq": seq,
@@ -1649,10 +1650,14 @@ with open(os.path.join(sessions, "SQLA.jsonl"), "w") as log:
 with open(os.path.join(sessions, "SQLB.jsonl"), "w") as log:
     log.write(line("SQLB", 1, {"type": "session_started", "meta": {"session": "SQLB", "cwd": "/gone", "profile": "claude"}}))
 
+start = threading.Barrier(2)
 def index():
+    start.wait(timeout=5)
     Sql(sessions, _launch["context"])._connect().close()
-both = [threading.Thread(target=index) for _ in range(2)]
-[thread.start() for thread in both]; [thread.join() for thread in both]
+with ThreadPoolExecutor(max_workers=2) as pool:
+    readers = [pool.submit(index) for _ in range(2)]
+    for reader in readers:
+        reader.result(timeout=15)
 
 run = os.path.join(sessions, "mux")
 for owner in ("seat-S", "swarm-W", "index-K", "account"):
@@ -1662,6 +1667,18 @@ bus.execute("create table events(seq integer, id text, ts integer, subject text,
 bus.execute("insert into events values(1, 'E1', 5, 'seat/S/state', 'adapter', ?)",
             (json.dumps({"seq": 1, "payload": {"state": "idle"}}).encode(),))
 bus.commit(); bus.close()
+fixture = os.path.join(run, "space #?.sqlite")
+with sqlite3.connect(fixture) as other:
+    other.execute('create table "a""b" (label text)')
+    other.execute('insert into "a""b" values (?)', ("attached",))
+    other.execute("create table events_fts_example (value text)")
+other.close()
+messages = sqlite3.connect(os.path.join(run, "swarm-W", "object.sqlite"))
+messages.execute("create table msg_messages(seq integer, id text, sender text, request blob, envelope blob)")
+messages.execute("insert into msg_messages values(1, 'M1', 'S', ?, ?)",
+                 (json.dumps({"destination": "channels/test", "text": "hello"}),
+                  json.dumps({"role": {"name": "solo"}})))
+messages.commit(); messages.close()
 state = sqlite3.connect(os.path.join(run, "index-K", "object.sqlite"))
 state.execute("create table kv(key text, value blob)")
 state.execute("insert into kv values('doc/tasks/a.den', ?)", (json.dumps(
@@ -1673,6 +1690,7 @@ os.environ["BBOXY_RUN_DIR"] = run
 mux = Sql(sessions, {"seat_id": "S", "swarm_id": "W", "knowledge_binding": {"root_id": "K"}})
 bus_rows = mux("select stream, subject, json_extract(payload, '$.state') state from bus")
 docs = mux("select path, type, status, title, assignee, body from docs")
+message_rows = mux("select id, sender, destination, role, text from messages")
 names = {table.name for table in mux.tables() if "columns" in table}
 
 def refused(query):
@@ -1681,6 +1699,7 @@ def refused(query):
     except sqlite3.Error as error:
         return str(error)
 sql.attach("other", os.path.join(run, "seat-S", "events.sqlite"))
+sql.attach("select", fixture)
 {"log": sql("select seq, type, turn, item, kind, status, name from log where session = 'SQLA' order by seq"),
  "session": sql("select * from sessions where session = ?", "SQLA"),
  "turn": sql("select * from turns where session = :s", {"s": "SQLA"}),
@@ -1691,8 +1710,12 @@ sql.attach("other", os.path.join(run, "seat-S", "events.sqlite"))
               "join events e on e.id = events_fts.rowid where events_fts match 'zebracrossing'"),
  "copied": sql("select count(*) n from pragma_table_info('log') where name in ('event', 'line', 'body')")[0].n,
  "refused": [refused("delete from log"), refused("create table mine(a)"), refused("delete from other.events")],
+ "query_guard": [refused("pragma query_only = off"), refused("detach database other")],
+ "query_only": sql("pragma query_only")[0].query_only,
  "attached": sql("select subject from other.events")[0].subject,
- "bus": bus_rows, "docs": docs,
+ "catalogue_attached": {table.name: table.columns for table in sql.tables() if table.name.startswith("select.")},
+ "attached_quoted": sql('select label from "select"."a""b"')[0].label,
+ "bus": bus_rows, "docs": docs, "messages": message_rows,
  "views": sorted(names & {"bus", "docs", "messages", "events", "sessions", "turns", "items", "events_fts"}),
  "absent": sorted(sql.unavailable), "mux_absent": sorted(mux.unavailable),
  "catalogue": [table.columns for table in sql.tables() if table.name == "turns"]}
@@ -1749,7 +1772,21 @@ sql.attach("other", os.path.join(run, "seat-S", "events.sqlite"))
             "{out}"
         );
     }
+    assert_eq!(
+        out["query_guard"],
+        json!(["not authorized", "not authorized"])
+    );
+    assert_eq!(out["query_only"], 1);
     assert_eq!(out["attached"], "seat/S/state");
+    assert_eq!(out["attached_quoted"], "attached");
+    assert_eq!(
+        out["catalogue_attached"],
+        json!({"select.a\"b": ["label"], "select.events_fts_example": ["value"]})
+    );
+    assert_eq!(
+        out["messages"],
+        json!([{"id":"M1","sender":"S","destination":"channels/test","role":"solo","text":"hello"}])
+    );
     assert_eq!(
         out["bus"],
         json!([{"stream":"seat","subject":"seat/S/state","state":"idle"}])
@@ -1760,10 +1797,19 @@ sql.attach("other", os.path.join(run, "seat-S", "events.sqlite"))
     );
     assert_eq!(
         out["views"],
-        json!(["bus", "docs", "events", "events_fts", "items", "sessions", "turns"])
+        json!([
+            "bus",
+            "docs",
+            "events",
+            "events_fts",
+            "items",
+            "messages",
+            "sessions",
+            "turns"
+        ])
     );
     assert_eq!(out["absent"], json!(["bus", "docs", "messages"]));
-    assert_eq!(out["mux_absent"], json!(["messages"]));
+    assert_eq!(out["mux_absent"], json!([]));
     assert_eq!(
         out["catalogue"][0],
         json!([

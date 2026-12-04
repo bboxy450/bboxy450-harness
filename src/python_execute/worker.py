@@ -794,9 +794,22 @@ class Sql:
         if self._db is not None:
             return self._db
         os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
-        db = sqlite3.connect(self.path, timeout=600, isolation_level=None)
+        db = sqlite3.connect(self.path, timeout=0, isolation_level=None, uri=True)
+        # WAL activation can return SQLITE_BUSY immediately even when SQLite
+        # normally waits on writers. Another cold reader may be opening it.
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                db.execute("pragma journal_mode = wal")
+                break
+            except sqlite3.OperationalError as error:
+                if (error.sqlite_errorcode != sqlite3.SQLITE_BUSY
+                        or time.monotonic() >= deadline):
+                    db.close()
+                    raise
+                time.sleep(0.01)
+        db.execute("pragma busy_timeout = 600000")
         db.create_function("_line", 3, self._line, deterministic=True)
-        db.execute("pragma journal_mode = wal")
         db.execute("pragma synchronous = off")
         indexed = "select 1 from sqlite_master where name = 'log'"
         if not db.execute(indexed).fetchone():
@@ -909,8 +922,8 @@ class Sql:
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
             raise ValueError("a schema name is letters, digits and underscores")
         db = self._db if self._db is not None else self._connect()
-        db.execute("attach database ? as " + name,
-                   ("file:" + urllib.parse.quote(os.path.abspath(os.fspath(path))) + "?mode=ro",))
+        db.execute("attach database ? as ?",
+                   ("file:" + urllib.parse.quote(os.path.abspath(os.fspath(path))) + "?mode=ro", name))
 
     def tables(self):
         """`[{name, kind, columns, about}]` for everything a query can name, then
@@ -918,9 +931,12 @@ class Sql:
         db, out = self._connect(), []
         for schema in [row[1] for row in db.execute("pragma database_list")]:
             for name, kind in db.execute(
-                    f"select name, type from {schema}.sqlite_master where type in ('table', 'view') "
-                    "and name not like 'sqlite_%' and name not like 'events_fts_%' order by name").fetchall():
-                columns = [row[1] for row in db.execute(f'pragma {schema}.table_info("{name}")')]
+                    f"select name, type from [{schema}].sqlite_master where type in ('table', 'view') "
+                    "and lower(substr(name, 1, 7)) != 'sqlite_' order by name").fetchall():
+                if schema == "main" and name.startswith("events_fts_"):
+                    continue
+                columns = [row[0] for row in db.execute("select name from pragma_table_info(?, ?)",
+                                                         (name, schema))]
                 out.append({"name": name if schema in ("main", "temp") else f"{schema}.{name}", "kind": kind,
                             "columns": columns, "about": _SQL_ABOUT.get(name, "") if schema in ("main", "temp") else ""})
         out.extend({"name": name, "unavailable": reason} for name, reason in self.unavailable.items())
@@ -931,9 +947,37 @@ class Sql:
         One dict argument binds `:name` parameters."""
         if len(params) == 1 and isinstance(params[0], (dict, list, tuple)):
             params = params[0]
-        cursor = self._connect().execute(query, params)
-        columns = [column[0] for column in cursor.description or ()]
-        return Rows(Object(zip(columns, (_sql_value(value) for value in row))) for row in cursor)
+        db = self._connect()
+        db.set_authorizer(_sql_authorize_query)
+        try:
+            cursor = db.execute(query, params)
+            columns = [column[0] for column in cursor.description or ()]
+            return Rows(Object(zip(columns, (_sql_value(value) for value in row))) for row in cursor)
+        finally:
+            db.set_authorizer(None)
+
+
+# The query API cannot change connection settings or open files through SQL.
+# Sql.attach() validates the schema and supplies SQLite's read-only URI mode.
+_SQL_INSPECTION_PRAGMAS = frozenset((
+    "foreign_key_list", "index_info", "index_list", "index_xinfo",
+    "table_info", "table_xinfo",
+))
+_SQL_READ_PRAGMAS = _SQL_INSPECTION_PRAGMAS | frozenset((
+    "application_id", "collation_list", "compile_options", "database_list",
+    "data_version", "encoding", "freelist_count", "function_list", "module_list",
+    "page_count", "pragma_list", "query_only", "schema_version", "table_list", "user_version",
+))
+
+
+def _sql_authorize_query(action, name, value, _database, _source):
+    if action in (sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH):
+        return sqlite3.SQLITE_DENY
+    if action == sqlite3.SQLITE_PRAGMA:
+        allowed = _SQL_INSPECTION_PRAGMAS if value is not None else _SQL_READ_PRAGMAS
+        if name.lower() not in allowed:
+            return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_OK
 
 
 def _sql_value(value):

@@ -7471,6 +7471,8 @@ pub fn corpus() -> Vec<(Model, &'static str)> {
         (python_execution::catalogue(0), "pass"),
         (python_execution::catalogue(1), "safety"),
         (python_execution::catalogue(2), "safety"),
+        (python_execution::sql_cold_start(false), "pass"),
+        (python_execution::sql_cold_start(true), "safety"),
         (python_execution::store_retention(0), "pass"),
         (python_execution::store_retention(1), "safety"),
         (python_execution::store_retention(2), "safety"),

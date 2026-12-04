@@ -869,6 +869,18 @@ checks = ["make test-formal", "make test"]
 additional_checks = ["make test-python-execute"]
 
 [[contract]]
+name = "HarnessPythonSqlColdStart"
+title = "Concurrent SQL readers tolerate transient WAL activation contention"
+models = ["HarnessPythonSqlColdStart", "BrokenHarnessPythonSqlAbortOnBusy"]
+controls = [{name="BrokenHarnessPythonSqlAbortOnBusy", expected="safety"}]
+sources = ["src/python_execute/worker.py", "tests/formal/python_execution.rs"]
+implementation_tests = ["src/python_execute/tests.rs"]
+assumptions = "Two Python executions open one cold SQLite index. Acquire and release abstract SQLite's WAL activation lock. The holder releases within the retry bound and enabled acquisitions and releases are weakly fair. SQLite result codes, actual retry duration, file IO, persistent errors, indexing and SQL behavior remain implementation witnesses."
+property = "Transient contention never fails a first read. Both readers finish with WAL activated. Aborting on the first busy result violates safety."
+checks = ["make test-formal", "make test"]
+additional_checks = ["make test-python-execute"]
+
+[[contract]]
 name = "HarnessPythonStoreRetention"
 title = "Session scratch budget, interrupted writes and inactive retention"
 models = ["HarnessPythonStoreRetention", "BrokenHarnessPythonStoreBudget", "BrokenHarnessPythonStoreLiveReap"]

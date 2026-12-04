@@ -185,6 +185,8 @@ models = [
     "HarnessPythonControlCapacity",
     "BrokenHarnessPythonControlCapacity",
     "HarnessPythonExecution",
+    "HarnessPythonSqlColdStart",
+    "BrokenHarnessPythonSqlAbortOnBusy",
     "HarnessPythonStoreRetention",
     "BrokenHarnessPythonStoreBudget",
     "BrokenHarnessPythonStoreLiveReap",

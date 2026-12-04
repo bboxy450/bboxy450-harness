@@ -470,6 +470,67 @@ pub(super) fn catalogue(control: u8) -> Model {
     m
 }
 
+/// Two cold SQL runs contend for WAL activation. The holder releases within the retry bound.
+pub(super) fn sql_cold_start(broken: bool) -> Model {
+    let name = if broken {
+        "PythonSqlAbortOnBusy"
+    } else {
+        "PythonSqlColdStart"
+    };
+    let mut m = base::<4>(
+        name,
+        broken,
+        &[("a", 3, 0), ("b", 3, 0), ("owner", 2, 0), ("wal", 1, 0)],
+    );
+    let mut fairness = Vec::new();
+    for (run, owner, acquire, release, abort) in [
+        (0, 1, "AcquireA", "ReleaseA", "AbortAOnBusy"),
+        (1, 2, "AcquireB", "ReleaseB", "AbortBOnBusy"),
+    ] {
+        fairness.push(m.actions.len());
+        act(
+            &mut m,
+            acquire,
+            all([eq(run, 0), eq(2, 0)]),
+            &[(run, Int(1)), (2, Int(owner))],
+        );
+        fairness.push(m.actions.len());
+        act(
+            &mut m,
+            release,
+            eq(2, owner),
+            &[(run, Int(2)), (2, Int(0)), (3, Int(1))],
+        );
+        if broken {
+            let other = 3 - owner;
+            act(
+                &mut m,
+                abort,
+                all([eq(run, 0), eq(2, other), eq(3, 0)]),
+                &[(run, Int(3))],
+            );
+        }
+    }
+    safe(
+        &mut m,
+        "TransientBusyDoesNotAbort",
+        all([Var(0).le(Int(2)), Var(1).le(Int(2))]),
+    );
+    safe(
+        &mut m,
+        "FinishedReadersHaveWal",
+        eq(3, 1).or(all([Var(0).le(Int(1)), Var(1).le(Int(1))])),
+    );
+    progress(
+        &mut m,
+        "BothColdReadersFinish",
+        Bool(true),
+        all([eq(0, 2), eq(1, 2)]),
+        fairness,
+    );
+    m
+}
+
 /// A writer lease fences reaping; the state directory lease makes the budget
 /// check and rename one action. Two one-byte keys and a one-byte budget suffice.
 pub(super) fn store_retention(control: u8) -> Model {
