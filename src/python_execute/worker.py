@@ -738,7 +738,7 @@ _SQL_MUX = {
       from (select cast(value as text) as v from kb_state.kv where key like 'doc/%')"""),
 }
 _SQL_ABOUT = {
-    "events": "every event of every harness session log on this machine; `event` is its JSON, read from the log on demand",
+    "events": "every event of every harness session log on this machine (yours is `where session = ?`, sql.session); `event` is its JSON, read from the log on demand",
     "events_fts": "full text of messages, reasoning and tool calls: select e.session, e.seq, snippet(events_fts, 0, '[', ']', '…', 12) "
                   "from events_fts join events e on e.id = events_fts.rowid where events_fts match '\"make land\"'",
     "sessions": "one row per session: cwd, profile, fork parent, repository state at start",
@@ -760,9 +760,12 @@ class Sql:
         sql("select name, count(*) n from items where kind = 'tool_call' group by 1 order by n desc limit 10")
         sql("select path, title from docs where type = ? and status = ?", "task", "open")
         sql.attach("mine", "some.sqlite")              # any other SQLite file, read-only
+        sql.find("make-land", mine=True)               # full-text search, newest first; no quoting rules
+        sql.session                                    # this session's id, when it has a log
     """
-    def __init__(self, sessions, context):
+    def __init__(self, sessions, context, session=None):
         self._sessions, self._context = sessions, context
+        self.session = session if session and os.path.isfile(os.path.join(sessions, session + ".jsonl")) else None
         self._db, self._paths, self._handles, self._last = None, {}, {}, (None, None)
         self.unavailable = {}
 
@@ -925,6 +928,23 @@ class Sql:
         db.execute("attach database ? as ?",
                    ("file:" + urllib.parse.quote(os.path.abspath(os.fspath(path))) + "?mode=ro", name))
 
+    def find(self, text, mine=False, session=None, kind=None, limit=20):
+        """Full-text search of messages, reasoning and tool calls, newest first:
+        `[{session, seq, at, kind, name, hit}]`. `text` is matched as a phrase, so
+        punctuation is safe; `mine=True` keeps to this session, `kind` to one item
+        kind. Read around a hit with
+        `sql("select seq, kind, name, event from events where session = ? and seq between ? and ?", s, a, b)`."""
+        if mine and not self.session:
+            raise LookupError("this run has no session log of its own; pass session=")
+        where, params = "", ['"' + str(text).replace('"', '""') + '"']
+        for column, value in (("session", self.session if mine else session), ("kind", kind)):
+            if value:
+                where += f" and l.{column} = ?"
+                params.append(value)
+        return self("select l.session, l.seq, datetime(l.ts_ms / 1000, 'unixepoch', 'localtime') as at, l.kind, l.name, "
+                    "snippet(events_fts, 0, '[', ']', '…', 16) as hit from events_fts join log l on l.id = events_fts.rowid "
+                    f"where events_fts match ?{where} order by events_fts.rowid desc limit ?", [*params, int(limit)])
+
     def tables(self):
         """`[{name, kind, columns, about}]` for everything a query can name, then
         `{name, unavailable}` for each view this seat has no source for."""
@@ -953,6 +973,11 @@ class Sql:
             cursor = db.execute(query, params)
             columns = [column[0] for column in cursor.description or ()]
             return Rows(Object(zip(columns, (_sql_value(value) for value in row))) for row in cursor)
+        except sqlite3.OperationalError as error:
+            hint = _sql_hint(str(error), query)
+            if not hint:
+                raise
+            raise sqlite3.OperationalError(f"{error}. {hint}") from None
         finally:
             db.set_authorizer(None)
 
@@ -978,6 +1003,15 @@ def _sql_authorize_query(action, name, value, _database, _source):
         if name.lower() not in allowed:
             return sqlite3.SQLITE_DENY
     return sqlite3.SQLITE_OK
+
+
+def _sql_hint(error, query):
+    """What to write instead, for the two mistakes a first query makes."""
+    if "rowid" in error:
+        return "A view has no rowid: join with `events.id = events_fts.rowid`, or use sql.find(text)"
+    if " match " in query.lower() and (error.startswith("fts5:") or error.startswith("no such column")):
+        return "In a match, text with punctuation is a quoted phrase: match '\"make-land\"'; sql.find(text) quotes it for you"
+    return None
 
 
 def _sql_value(value):
@@ -1564,7 +1598,8 @@ commands = Commands()
 fs = Files()
 store = Store(_launch["state"])
 den = Den()
-sql = Sql(os.path.dirname(os.path.dirname(os.path.dirname(_launch["state"]))), _launch["context"])
+sql = Sql(os.path.dirname(os.path.dirname(os.path.dirname(_launch["state"]))), _launch["context"],
+          os.path.basename(os.path.dirname(os.path.dirname(_launch["state"]))))
 swarm = Swarm()
 ios = Ios()
 inputs = _objects(_launch.get("inputs", {}))

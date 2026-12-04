@@ -1709,6 +1709,12 @@ sql.attach("select", fixture)
  "found": sql("select e.seq, snippet(events_fts, 0, '[', ']', '', 4) hit from events_fts "
               "join events e on e.id = events_fts.rowid where events_fts match 'zebracrossing'"),
  "copied": sql("select count(*) n from pragma_table_info('log') where name in ('event', 'line', 'body')")[0].n,
+ "find": [[hit.session, hit.seq, hit.kind, hit.name, "[make zebracrossing]" in hit.hit]
+          for hit in Sql(sessions, {}, "SQLA").find("make zebracrossing", mine=True)],
+ "find_punctuation": [sql.find("zebra-crossing.py"), sql.find('a "quoted" word', kind="tool_call", session="SQLB")],
+ "own": [sql.session, Sql(sessions, {}, "SQLA").session, Sql(sessions, {}, "absent").session],
+ "hints": [refused("select e.rowid from events e"), refused("select 1 from events_fts where events_fts match 'zebra-crossing'"),
+           refused("select nope from log")],
  "refused": [refused("delete from log"), refused("create table mine(a)"), refused("delete from other.events")],
  "query_guard": [refused("pragma query_only = off"), refused("detach database other")],
  "query_only": sql("pragma query_only")[0].query_only,
@@ -1764,6 +1770,27 @@ sql.attach("select", fixture)
         "{out}"
     );
     assert_eq!(out["copied"], 0, "the index stores no event text");
+    // find() is the phrase search without the join or the quoting rules.
+    assert_eq!(
+        out["find"],
+        json!([["SQLA", 4, "tool_call", "Terminal", true]]),
+        "{out}"
+    );
+    assert_eq!(out["find_punctuation"], json!([[], []]), "{out}");
+    assert_eq!(out["own"], json!([null, "SQLA", null]), "{out}");
+    let hints = out["hints"].as_array().unwrap();
+    assert!(
+        hints[0]
+            .as_str()
+            .unwrap()
+            .contains("events.id = events_fts.rowid"),
+        "{out}"
+    );
+    assert!(
+        hints[1].as_str().unwrap().contains("sql.find(text)"),
+        "{out}"
+    );
+    assert_eq!(hints[2], "no such column: nope", "{out}");
     for refusal in out["refused"].as_array().unwrap() {
         assert!(
             refusal
@@ -1965,8 +1992,19 @@ early = swarm.banish("tasks/a", server=Fake(status="claimed"))
         out["done"],
         json!([
             true,
-            ["task_accept", "task_close", "seat_close", "workspace_audit", "workspace_release W"],
-            ["accept", "close", ["seat_close", "E", "3"], ["release", "W", 7]]
+            [
+                "task_accept",
+                "task_close",
+                "seat_close",
+                "workspace_audit",
+                "workspace_release W"
+            ],
+            [
+                "accept",
+                "close",
+                ["seat_close", "E", "3"],
+                ["release", "W", 7]
+            ]
         ])
     );
     // A refused acceptance is the first step's detail and nothing after it runs.
@@ -1986,13 +2024,20 @@ early = swarm.banish("tasks/a", server=Fake(status="claimed"))
             [
                 ["seat_close", true, "kept: it holds another task"],
                 ["workspace_audit", true, 1],
-                ["workspace_release W", false, "workspace_in_use: an external process still has the checkout open"]
+                [
+                    "workspace_release W",
+                    false,
+                    "workspace_in_use: an external process still has the checkout open"
+                ]
             ]
         ])
     );
     assert_eq!(
         out["early"],
-        json!([false, "status is claimed; only a reported, accepted or done task can be banished"])
+        json!([
+            false,
+            "status is claimed; only a reported, accepted or done task can be banished"
+        ])
     );
 }
 
@@ -2453,13 +2498,20 @@ os.environ["PATH"] = path
     );
     assert_eq!(
         out["pane"],
-        json!(["http://127.0.0.1:PORT/simulators/U-1", "P", [["P", "Runtime.evaluate", true]]])
+        json!([
+            "http://127.0.0.1:PORT/simulators/U-1",
+            "P",
+            [["P", "Runtime.evaluate", true]]
+        ])
     );
     assert_eq!(
         out["dead"],
         "baguette serve did not listen on PORT\naddress already in use"
     );
-    assert_eq!(out["recorded"], json!(["App", "serve-PORT.log", "serve-PORT.pid"]));
+    assert_eq!(
+        out["recorded"],
+        json!(["App", "serve-PORT.log", "serve-PORT.pid"])
+    );
     // The pid record of the stream page goes with the last booted simulator.
     assert_eq!(out["left"], json!(["App", "serve-PORT.log"]));
     assert_eq!(out["down"], json!({"name":"main","state":"Deleted"}));
