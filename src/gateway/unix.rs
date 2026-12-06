@@ -352,6 +352,8 @@ mod close_tests {
     }
 }
 
+/// The server ack of one posted op.
+pub type AckReceiver = oneshot::Receiver<Result<Ack, ClientError>>;
 type Pending = std::sync::Mutex<BTreeMap<OpId, Vec<oneshot::Sender<Result<Ack, ClientError>>>>>;
 struct ClientShared {
     writer: Mutex<tokio::net::unix::OwnedWriteHalf>,
@@ -493,8 +495,31 @@ impl UnixClient {
         Ok((Self { shared }, subscription))
     }
     pub async fn send(&self, op: OpEnvelope) -> Result<Ack, ClientError> {
-        bbt_rt::assert_not_ui_thread();
         let op_id = op.op_id;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let ack = match tokio::time::timeout_at(deadline, self.post(op)).await {
+            Ok(Ok(ack)) => ack,
+            Ok(Err(error)) => return Err(error),
+            Err(_) => return Err(ClientError::Timeout { op_id }),
+        };
+        Self::acked(op_id, deadline, ack).await
+    }
+    /// The ack of a posted op, or `Timeout` at the deadline.
+    pub async fn acked(
+        op_id: OpId,
+        deadline: tokio::time::Instant,
+        ack: AckReceiver,
+    ) -> Result<Ack, ClientError> {
+        match tokio::time::timeout_at(deadline, ack).await {
+            Ok(result) => result.unwrap_or(Err(ClientError::Disconnected)),
+            Err(_) => Err(ClientError::Timeout { op_id }),
+        }
+    }
+    /// Register one op and write it; the receiver yields its ack. Ops reach the
+    /// server in the order their writes complete, so a caller that awaits each
+    /// `post` before the next keeps send order.
+    pub async fn post(&self, op: OpEnvelope) -> Result<AckReceiver, ClientError> {
+        bbt_rt::assert_not_ui_thread();
         if self.shared.closed.load(Ordering::Acquire) {
             return Err(ClientError::Disconnected);
         }
@@ -505,18 +530,13 @@ impl UnixClient {
                 v.retain(|t| !t.is_closed());
                 !v.is_empty()
             });
-            p.entry(op_id).or_default().push(tx);
+            p.entry(op.op_id).or_default().push(tx);
         }
-        let result = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut w = self.shared.writer.lock().await;
-            write(&mut *w, &op)
-                .await
-                .map_err(|_| ClientError::Disconnected)?;
-            drop(w);
-            rx.await.unwrap_or(Err(ClientError::Disconnected))
-        })
-        .await;
-        result.unwrap_or(Err(ClientError::Timeout { op_id }))
+        let mut w = self.shared.writer.lock().await;
+        write(&mut *w, &op)
+            .await
+            .map_err(|_| ClientError::Disconnected)?;
+        Ok(rx)
     }
     pub fn close(&self) {
         self.shared.cancel.cancel();

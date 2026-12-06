@@ -176,8 +176,62 @@ pub struct RemoteGateway {
     session: SessionId,
     epoch: Epoch,
     work: Arc<tokio::sync::Semaphore>,
+    /// Ordinary ops are written in send order by one task; see `ViewGateway::send`.
+    lane: tokio::sync::mpsc::UnboundedSender<Posted>,
     outcomes:
         tokio::sync::mpsc::UnboundedSender<(SessionId, Epoch, OpId, Result<Ack, ClientError>)>,
+}
+/// One ordinary op queued for its connection's writer lane.
+struct Posted {
+    op: OpEnvelope,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    report: bool,
+}
+impl RemoteGateway {
+    fn new(
+        client: UnixClient,
+        session: SessionId,
+        epoch: Epoch,
+        outcomes: tokio::sync::mpsc::UnboundedSender<(
+            SessionId,
+            Epoch,
+            OpId,
+            Result<Ack, ClientError>,
+        )>,
+    ) -> Self {
+        let (lane, mut queued) = tokio::sync::mpsc::unbounded_channel::<Posted>();
+        let (writer, sink) = (client.clone(), outcomes.clone());
+        // One writer per connection: each op is on the wire before the next is
+        // written, so a large image turn is never overtaken by a later message.
+        // Acks are awaited off the lane; the lane ends with the last gateway clone.
+        bbt_rt::handle().spawn(async move {
+            while let Some(Posted { op, permit, report }) = queued.recv().await {
+                let op_id = op.op_id;
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                let posted = tokio::time::timeout_at(deadline, writer.post(op)).await;
+                let sink = sink.clone();
+                bbt_rt::handle().spawn(async move {
+                    let result = match posted {
+                        Ok(Ok(ack)) => UnixClient::acked(op_id, deadline, ack).await,
+                        Ok(Err(error)) => Err(error),
+                        Err(_) => Err(ClientError::Timeout { op_id }),
+                    };
+                    if report {
+                        let _ = sink.send((session, epoch, op_id, result));
+                    }
+                    drop(permit);
+                });
+            }
+        });
+        Self {
+            client,
+            session,
+            epoch,
+            work: Arc::new(tokio::sync::Semaphore::new(64)),
+            lane,
+            outcomes,
+        }
+    }
 }
 struct ConnectionGuard(Option<UnixClient>);
 impl Drop for ConnectionGuard {
@@ -205,36 +259,36 @@ impl ViewGateway {
             Self::InProc(g) => g.send(op).map(Submission::Admitted),
             Self::Unix(g) => {
                 // Bound in-flight work without making Stop/approval wait for it.
-                let permit = if matches!(
+                // Ordinary ops keep send order on the connection's lane; control
+                // ops are written at once and may overtake them.
+                let op_id = op.op_id;
+                if !matches!(
                     op.op,
                     Op::Interrupt { .. }
                         | Op::Continue { .. }
                         | Op::ResolveApproval { .. }
                         | Op::Close
                 ) {
-                    None
-                } else {
-                    Some(
-                        g.work
-                            .clone()
-                            .try_acquire_owned()
-                            .map_err(|_| Refused::Busy)?,
-                    )
-                };
-                let client = g.client.clone();
-                let outcomes = g.outcomes.clone();
-                let op_id = op.op_id;
-                let session = g.session;
-                let epoch = g.epoch;
-                let report = !matches!(op.op, Op::QueryInputCapabilities { .. });
-                bbt_rt::handle().spawn(async move {
-                    let result = client.send(op).await;
+                    let permit = g
+                        .work
+                        .clone()
+                        .try_acquire_owned()
+                        .map_err(|_| Refused::Busy)?;
                     // Discovery refusal/timeout leaves custody unavailable; it
                     // is not a failed user intent, including after reconnect.
-                    if report {
-                        let _ = outcomes.send((session, epoch, op_id, result));
-                    }
-                    drop(permit);
+                    let report = !matches!(op.op, Op::QueryInputCapabilities { .. });
+                    g.lane
+                        .send(Posted { op, permit, report })
+                        .map_err(|_| Refused::Closed)?;
+                    return Ok(Submission::Pending { op_id });
+                }
+                let client = g.client.clone();
+                let outcomes = g.outcomes.clone();
+                let session = g.session;
+                let epoch = g.epoch;
+                bbt_rt::handle().spawn(async move {
+                    let result = client.send(op).await;
+                    let _ = outcomes.send((session, epoch, op_id, result));
                 });
                 Ok(Submission::Pending { op_id })
             }
@@ -276,13 +330,12 @@ impl Source {
                     })?;
                 let session = sub.hello().meta.session;
                 Ok((
-                    ViewGateway::Unix(RemoteGateway {
+                    ViewGateway::Unix(RemoteGateway::new(
                         client,
                         session,
-                        epoch: sub.hello().epoch,
-                        work: Arc::new(tokio::sync::Semaphore::new(64)),
+                        sub.hello().epoch,
                         outcomes,
-                    }),
+                    )),
                     sub,
                 ))
             }
