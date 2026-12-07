@@ -327,7 +327,7 @@ struct NativeOutcome<T> {
     cpu: u64,
 }
 fn errno_pointer() -> *mut libc::c_int {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         unsafe { libc::__error() }
     }
@@ -335,7 +335,11 @@ fn errno_pointer() -> *mut libc::c_int {
     {
         unsafe { libc::__errno_location() }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "android")]
+    {
+        unsafe { libc::__errno() }
+    }
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
     {
         compile_error!("C1 native timing needs a thread-local errno adapter");
     }

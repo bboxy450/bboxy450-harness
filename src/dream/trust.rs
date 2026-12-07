@@ -654,11 +654,15 @@ impl super::c1::disposal::Drain for PublicHome {
             return true;
         }
         let directory = self.directories.last().unwrap();
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         unsafe {
             *libc::__error() = 0;
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "android")]
+        unsafe {
+            *libc::__errno() = 0;
+        }
+        #[cfg(not(any(target_vendor = "apple", target_os = "android")))]
         unsafe {
             *libc::__errno_location() = 0;
         }

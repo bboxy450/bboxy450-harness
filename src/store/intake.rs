@@ -12,7 +12,13 @@ pub const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 const PREFIX: &str = "bboxy-intake:";
 fn root() -> PathBuf {
     // GUI and supervised seat may have different TMPDIR environments.
-    PathBuf::from("/tmp").join(format!("bboxy450-harness-intake-{}", unsafe {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    let base = PathBuf::from("/tmp");
+    // A phone app cannot write /tmp. Its view stages in the app's own temporary
+    // directory and its link uploads the file to the seat's machine.
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    let base = std::env::temp_dir();
+    base.join(format!("bboxy450-harness-intake-{}", unsafe {
         libc::geteuid()
     }))
 }

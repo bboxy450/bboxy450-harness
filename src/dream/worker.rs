@@ -543,10 +543,12 @@ impl DirectoryStream {
         Ok(Self { stream, before })
     }
     fn next(&mut self) -> Result<Option<EntryName>, c::Code> {
-        #[cfg(target_os = "macos")]
+        #[cfg(target_vendor = "apple")]
         let errno = unsafe { libc::__error() };
         #[cfg(target_os = "linux")]
         let errno = unsafe { libc::__errno_location() };
+        #[cfg(target_os = "android")]
+        let errno = unsafe { libc::__errno() };
         unsafe {
             *errno = 0;
         }

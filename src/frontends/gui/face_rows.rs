@@ -965,9 +965,9 @@ impl Preparer {
                                 key: format!("toolhead/{id}"),
                                 tool_kind: "execute",
                                 verb: if super::super::rich::python_snippet(command).is_some() {
-                                    "Run Python"
+                                    "python"
                                 } else {
-                                    "Run command"
+                                    "sh"
                                 }
                                 .into(),
                                 target: f::compact_heading(
@@ -1331,9 +1331,9 @@ impl Preparer {
             d.kind = "execute";
             d.mono = true;
             d.verb = if cell.continued {
-                "Continue Python"
+                "python…"
             } else {
-                "Run Python"
+                "python"
             }
             .into();
             // The header names what the run does, not its import boilerplate.
@@ -1351,14 +1351,14 @@ impl Preparer {
             d.kind = "execute";
             d.mono = true;
             d.verb = if python.is_some() {
-                "Run Python"
+                "python"
             } else {
-                "Run command"
+                "sh"
             }
             .into();
             d.target =
                 f::compact_heading(python.as_ref().map_or(command.as_str(), |p| p.source), 80);
-            // `cd DIR && python3 …` reads as Run Python in DIR (its last component).
+            // `cd DIR && python3 …` reads as python in DIR (its last component).
             if let Some(cwd) = python.as_ref().and_then(|p| p.cwd) {
                 let leaf = cwd.trim_end_matches('/').rsplit('/').next().unwrap_or(cwd);
                 d.place = Some(if leaf.is_empty() { cwd } else { leaf }.to_owned());

@@ -610,7 +610,7 @@ async fn the_view_shows_live_tool_role_and_tail_then_the_full_terminal_blob() {
     let (id, tool, live) = live.expect("live terminal tail never projected");
     let live = live.unwrap();
     assert!(live.item_text(id).unwrap().contains("LIVE-TAIL"));
-    assert!(live.item_text(tool).unwrap().contains("Run"));
+    assert!(live.item_text(tool).unwrap().starts_with("sh"));
     let status_key = format!("tool/{tool}/status");
     let status = |frame: &bboxy450_harness::frontends::gui::view::Frame| {
         let node = bboxy450_harness::frontends::gui::view::find(
@@ -2058,7 +2058,7 @@ async fn quiet_code_acp_name_title_python_and_shell_keep_bounded_accessible_sour
         (ambiguous.clone(), ambiguous.clone(), ambiguous, false),
         (
             "python3 -c 'print(42, \"雪🦊\")'".into(),
-            "Run Python".into(),
+            "python".into(),
             "python3 -c 'print(42, \"雪🦊\")'".into(),
             true,
         ),
@@ -2135,7 +2135,8 @@ async fn quiet_code_acp_name_title_python_and_shell_keep_bounded_accessible_sour
                             "script repeated in heading: {heading:?}"
                         );
                         assert!(
-                            heading.contains("Run") && heading.contains("1.5s"),
+                            (heading.starts_with("sh") || heading.starts_with("python"))
+                                && heading.contains("1.5s"),
                             "label/duration lost: {heading:?}"
                         );
                         let status = find(card, &format!("tool/{id}/status")).unwrap();
@@ -2430,7 +2431,7 @@ async fn python_execution_cards_show_source_status_emitted_and_fold_get_pages() 
         let layout = frame.layout.as_ref().unwrap();
         // A finished small run opens: structured emits, output once, the short id in its footer.
         let expanded = layout_text(layout);
-        for text in ["Run Python", "python-source-head", "python-source-tail", "first-emitted", "last-emitted", "output-head", "output-middle", "output-tail", "python-p\u{2026}t-17", "python-orphan-23"] {
+        for text in ["python", "python-source-head", "python-source-tail", "first-emitted", "last-emitted", "output-head", "output-middle", "output-tail", "python-p\u{2026}t-17", "python-orphan-23"] {
             assert!(expanded.contains(text), "missing expanded {text}: {expanded}");
         }
         assert!(!expanded.contains("Execution python"), "the execution id is no longer a body line");
@@ -2464,7 +2465,7 @@ async fn python_execution_cards_show_source_status_emitted_and_fold_get_pages() 
         let frame = view.render(&state, [900., 2200.]).unwrap();
         let layout = frame.layout.as_ref().unwrap();
         let collapsed = layout_text(find(layout, &format!("tool/{}", ids[0])).unwrap());
-        for text in ["Run Python", "emit('python-source-tail')", "first-emitted", "+2 more"] {
+        for text in ["python", "emit('python-source-tail')", "first-emitted", "+2 more"] {
             assert!(collapsed.contains(text), "missing {text}: {collapsed}");
         }
         assert!(!collapsed.contains("last-emitted"), "compact emitted preview must be bounded");
@@ -3072,7 +3073,7 @@ async fn an_unpolled_python_run_stops_spinning_when_its_turn_ends() {
         if in_flight {
             assert!(chip.is_empty(), "in flight, no guessed state: {chip:?}");
             assert!(
-                head.contains("Run Python") && !head.contains("Python Python"),
+                head.starts_with("python") && !head.contains("python python"),
                 "{head:?}"
             );
         } else if ended {

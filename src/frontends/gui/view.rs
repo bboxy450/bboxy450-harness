@@ -4674,7 +4674,7 @@ mod onboarding_markdown_tests {
                 super::super::face::Head {
                     key: "head".into(),
                     tool_kind: "execute",
-                    verb: "Run command".into(),
+                    verb: "sh".into(),
                     target: target.into(),
                     mono: true,
                     place: None,
@@ -4694,7 +4694,7 @@ mod onboarding_markdown_tests {
                 out.extend(
                     runs.iter()
                         .filter(|r| {
-                            r.text == "Run command"
+                            r.text == "sh"
                                 || r.text == "mcp.bboxy.message_list"
                                 || r.text == "date -u"
                         })

@@ -826,9 +826,9 @@ pub fn describe<'a>(
         ),
         _ if let Some(cell) = &python => (
             if cell.continued {
-                "Continue Python"
+                "python…"
             } else {
-                "Run Python"
+                "python"
             }
             .into(),
             cell.source
