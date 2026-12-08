@@ -1350,12 +1350,7 @@ impl Preparer {
             let python = super::super::rich::python_snippet(command);
             d.kind = "execute";
             d.mono = true;
-            d.verb = if python.is_some() {
-                "python"
-            } else {
-                "sh"
-            }
-            .into();
+            d.verb = if python.is_some() { "python" } else { "sh" }.into();
             d.target =
                 f::compact_heading(python.as_ref().map_or(command.as_str(), |p| p.source), 80);
             // `cd DIR && python3 …` reads as python in DIR (its last component).

@@ -511,6 +511,7 @@ async fn sigkill_between_rounds_rebuilds_the_identical_model_request() {
             session: gateway.session(),
             after: Some((hello.epoch, hello.head)),
             ephemeral: false,
+            tail: None,
         })
         .unwrap();
     gateway

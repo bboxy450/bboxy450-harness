@@ -58,6 +58,7 @@ async fn key_command_model_tools_and_errors_never_persist_secrets() {
             session: meta.session,
             after: None,
             ephemeral: true,
+            tail: None,
         })
         .unwrap();
     g.send(support::prompt(&g, "read files")).unwrap();
@@ -143,6 +144,7 @@ async fn split_model_key_is_scrubbed_from_snapshots_and_seat_output() {
             session: meta.session,
             after: None,
             ephemeral: true,
+            tail: None,
         })
         .unwrap();
     g.send(support::prompt(&g, "stream")).unwrap();

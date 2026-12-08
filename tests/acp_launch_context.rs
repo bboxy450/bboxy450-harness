@@ -306,6 +306,7 @@ async fn turn(g: &InProc, request: &str) -> Vec<Envelope> {
             session: g.session(),
             after: Some((hello.epoch, hello.head)),
             ephemeral: true,
+            tail: None,
         })
         .unwrap();
     g.send(support::prompt(g, request)).unwrap();

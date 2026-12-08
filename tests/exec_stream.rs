@@ -50,6 +50,7 @@ async fn exec_streams_a_repairable_tail_before_completion() {
                 session: s.gateway.session(),
                 after: Some((hello.epoch, hello.head)),
                 ephemeral: true,
+                tail: None,
             })
             .unwrap();
         let repair = tokio::time::timeout(Duration::from_millis(500), async {

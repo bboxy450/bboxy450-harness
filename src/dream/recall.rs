@@ -424,6 +424,7 @@ mod tests {
                     session,
                     after: None,
                     ephemeral: false,
+                    tail: None,
                 })
                 .unwrap();
             g.send(OpEnvelope {

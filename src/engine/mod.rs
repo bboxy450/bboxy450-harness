@@ -1561,6 +1561,7 @@ mod hardening_tests {
                 session,
                 after: None,
                 ephemeral: false,
+                tail: None,
             })
             .unwrap();
         gateway
@@ -1755,6 +1756,7 @@ mod hardening_tests {
                 session,
                 after: None,
                 ephemeral: false,
+                tail: None,
             })
             .unwrap();
         g.send(envelope(
@@ -1978,6 +1980,7 @@ mod trial_launch_tests {
                 session: hello.meta.session,
                 after: Some((hello.epoch, hello.head)),
                 ephemeral: false,
+                tail: None,
             })
             .unwrap();
         for op in [

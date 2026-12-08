@@ -40,6 +40,37 @@ pub struct Subscribe {
     pub session: SessionId,
     pub after: Option<(Epoch, Seq)>,
     pub ephemeral: bool,
+    /// Catch-up: with no `after`, replay only the last `tail` items in full.
+    /// Every event that is not about an older item still replays, so the
+    /// session, profile, turns and status are whole. Absent = whole log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail: Option<u32>,
+}
+
+/// Where a catch-up replay starts: the log index of the `tail`-th last
+/// `ItemStarted`, or 0 when the log holds no more items than that.
+fn tail_start(log: &im::Vector<Envelope>, tail: u32) -> usize {
+    let mut seen = 0u32;
+    for (index, e) in log.iter().enumerate().rev() {
+        if matches!(e.event, Event::ItemStarted { .. }) {
+            seen += 1;
+            if seen >= tail.max(1) {
+                return index;
+            }
+        }
+    }
+    0
+}
+
+/// Events before a catch-up start that still replay: everything but item events.
+fn kept_before_tail(e: &Envelope) -> bool {
+    !matches!(
+        e.event,
+        Event::ItemStarted { .. }
+            | Event::ItemDelta { .. }
+            | Event::ItemSnapshot { .. }
+            | Event::ItemCompleted { .. }
+    )
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Hello {
@@ -685,14 +716,26 @@ impl Gateway for InProc {
                 sub.closed.store(true, Ordering::Release);
             }
         }
-        let history = if replay.is_empty() {
-            state.log.clone()
-        } else {
+        let reset = !replay.is_empty();
+        let history = if reset {
             im::Vector::new()
+        } else {
+            state.log.clone()
         };
+        let mut replay_pos = after.0.min(hello.head.0) as usize;
+        if let (false, None, Some(tail)) = (reset, req.after, req.tail) {
+            replay_pos = tail_start(&history, tail);
+            replay.extend(
+                history
+                    .iter()
+                    .take(replay_pos)
+                    .filter(|e| kept_before_tail(e))
+                    .cloned(),
+            );
+        }
         Ok(Subscription {
             history,
-            replay_pos: after.0.min(hello.head.0) as usize,
+            replay_pos,
             cutoff: hello.head,
             hello,
             replay,
@@ -733,6 +776,35 @@ fn close_fixture() -> (InProc, Envelope) {
 }
 
 #[cfg(test)]
+mod tail_tests {
+    use super::*;
+
+    #[test]
+    fn catch_up_starts_at_the_nth_last_item_and_keeps_every_other_event() {
+        let log: im::Vector<Envelope> =
+            include_str!("../../tests/fixtures/protocol/all-items.jsonl")
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        let starts: Vec<usize> = log
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| matches!(e.event, Event::ItemStarted { .. }))
+            .map(|(i, _)| i)
+            .collect();
+        assert!(starts.len() >= 3, "fixture has items");
+        assert_eq!(tail_start(&log, 1), *starts.last().unwrap());
+        assert_eq!(tail_start(&log, 2), starts[starts.len() - 2]);
+        // More items asked than exist, or zero: the whole log.
+        assert_eq!(tail_start(&log, 10_000), 0);
+        assert_eq!(tail_start(&log, 0), *starts.last().unwrap());
+        // Before the cut only item events drop; the session start survives.
+        assert!(kept_before_tail(&log[0]));
+        assert!(!kept_before_tail(&log[starts[0]]));
+    }
+}
+
+#[cfg(test)]
 mod close_tests {
     use super::*;
 
@@ -745,6 +817,7 @@ mod close_tests {
                 session: gateway.session(),
                 after: Some((hello.epoch, hello.head)),
                 ephemeral: false,
+                tail: None,
             })
             .unwrap();
         // Force the precise held order: empty pop, durable publication, close
@@ -812,6 +885,7 @@ mod admission_tests {
             session,
             after: None,
             ephemeral: false,
+            tail: None,
         });
         assert_eq!(sub.unwrap().hello().meta.session, session);
     }

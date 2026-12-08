@@ -98,6 +98,7 @@ pub fn subscribe(g: &InProc, ephemeral: bool) -> Subscription {
         session: g.hello().meta.session,
         after: None,
         ephemeral,
+        tail: None,
     })
     .unwrap()
 }

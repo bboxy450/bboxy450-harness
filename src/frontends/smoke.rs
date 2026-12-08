@@ -169,6 +169,7 @@ async fn smoke(acp_mode: bool) -> Result<(Value, i32), Box<dyn std::error::Error
                 session,
                 after: None,
                 ephemeral: false,
+                tail: None,
             })
             .map_err(|_| "subscribe refused")?;
         let op = |op| OpEnvelope {

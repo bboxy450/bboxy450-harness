@@ -140,7 +140,7 @@ async fn future_bytes_survive_open_unix_fork_and_headless() {
         .await
         .unwrap();
     let (read, mut write) = UnixStream::connect(&socket).await.unwrap().into_split();
-    write.write_all((serde_json::json!({"v":PROTOCOL,"subscribe":Subscribe{session:parent_id,after:None,ephemeral:false}}).to_string()+"\n").as_bytes()).await.unwrap();
+    write.write_all((serde_json::json!({"v":PROTOCOL,"subscribe":Subscribe{session:parent_id,after:None,ephemeral:false,tail:None}}).to_string()+"\n").as_bytes()).await.unwrap();
     let mut reader = BufReader::new(read);
     let mut line = String::new();
     reader.read_line(&mut line).await.unwrap(); // hello
@@ -1070,7 +1070,7 @@ async fn receipt_envelope_and_blob_bytes_survive_store_fork_unix_and_headless() 
             .await
             .unwrap();
         let (read, mut write) = UnixStream::connect(&socket).await.unwrap().into_split();
-        write.write_all((json!({"v":PROTOCOL,"subscribe":Subscribe {session:child_id,after:None,ephemeral:false}}).to_string()+"\n").as_bytes()).await.unwrap();
+        write.write_all((json!({"v":PROTOCOL,"subscribe":Subscribe {session:child_id,after:None,ephemeral:false, tail: None }}).to_string()+"\n").as_bytes()).await.unwrap();
         let mut reader = BufReader::new(read);
         let mut line = String::new();
         tokio::time::timeout(

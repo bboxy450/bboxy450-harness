@@ -1208,6 +1208,7 @@ fn process_close_child() {
                     session: gateway.session(),
                     after: None,
                     ephemeral: false,
+                    tail: None,
                 })
                 .unwrap();
             tokio::time::timeout(Duration::from_secs(8), async {
@@ -1253,6 +1254,7 @@ fn process_close_child() {
                         session,
                         after: Some((g.hello().epoch, g.hello().head)),
                         ephemeral: false,
+                        tail: None,
                     })
                     .unwrap();
                 let mut ready = Some(ready_tx);

@@ -98,6 +98,7 @@ async fn open_recovers_before_hello_and_subscribe_never_loads() {
             session,
             after: None,
             ephemeral: false,
+            tail: None,
         },
     )
     .unwrap();
@@ -114,7 +115,8 @@ async fn open_recovers_before_hello_and_subscribe_never_loads() {
         g.subscribe(Subscribe {
             session: SessionId::new(),
             after: None,
-            ephemeral: false
+            ephemeral: false,
+            tail: None,
         }),
         Err(Refused::UnknownSession)
     ));
@@ -126,6 +128,7 @@ async fn open_recovers_before_hello_and_subscribe_never_loads() {
             session,
             after: None,
             ephemeral: false,
+            tail: None,
         },
     )
     .await
@@ -211,6 +214,7 @@ async fn idle_socket_keeps_a_silent_client_and_emits_heartbeat() {
             session,
             after: None,
             ephemeral: true,
+            tail: None,
         },
     )
     .await

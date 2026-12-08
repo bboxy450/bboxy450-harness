@@ -67,6 +67,7 @@ async fn firehose_dead_reader() {
             session: s.gateway.hello().meta.session,
             after: Some((epoch, after)),
             ephemeral: false,
+            tail: None,
         })
         .unwrap();
     let mut expected = after.0 + 1;

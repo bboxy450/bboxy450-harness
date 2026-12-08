@@ -115,6 +115,7 @@ impl UnixServer {
                 session: gateway.session(),
                 after: Some((hello.epoch, hello.head)),
                 ephemeral: false,
+                tail: None,
             })
             .map_err(|_| io::Error::other("session closed"))?;
         lifecycle.set_approver(false);
@@ -137,6 +138,7 @@ impl UnixServer {
                             let hello = gateway.hello();
                             lifecycle = gateway.subscribe(Subscribe {
                                 session: gateway.session(), after: Some((hello.epoch, hello.head)), ephemeral: false,
+                                tail: None,
                             }).map_err(|_| io::Error::other("session closed"))?;
                         }
                     }
@@ -288,6 +290,7 @@ mod close_tests {
             session: gateway.session(),
             after: Some((hello.epoch, hello.head)),
             ephemeral: false,
+            tail: None,
         };
         let mut face = gateway.subscribe(request.clone()).unwrap();
         let held = Arc::new(TerminalWriteHold::default());
@@ -366,7 +369,9 @@ impl Drop for ClientShared {
         self.cancel.cancel();
     }
 }
+static CATCH_UP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 #[derive(Clone)]
+
 pub struct UnixClient {
     shared: Arc<ClientShared>,
 }
@@ -395,6 +400,12 @@ impl UnixClient {
         Self::connect_request(path, Some(sub.session), sub.after, sub.ephemeral, approver).await
     }
     /// Learn the session from Hello at an arbitrary host-chosen seat address.
+    /// Catch-up for this process's views: a fresh view (no cursor) asks for
+    /// only the last `items` items instead of the whole log; 0 = whole log.
+    /// The phone sets it at start; the Mac pane keeps full history.
+    pub fn set_catch_up(items: u32) {
+        CATCH_UP.store(items, std::sync::atomic::Ordering::Relaxed);
+    }
     pub async fn discover(
         path: &Path,
         after: Option<(Epoch, Seq)>,
@@ -412,6 +423,10 @@ impl UnixClient {
     ) -> Result<(Self, Subscription), ClientError> {
         bbt_rt::assert_not_ui_thread();
         let mut sub = serde_json::json!({"after": after, "ephemeral": ephemeral});
+        let tail = CATCH_UP.load(std::sync::atomic::Ordering::Relaxed);
+        if after.is_none() && tail > 0 {
+            sub["tail"] = tail.into();
+        }
         if let Some(session) = session {
             sub["session"] = serde_json::to_value(session).unwrap();
         }

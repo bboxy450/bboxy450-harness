@@ -82,6 +82,7 @@ impl Fixture {
                 session: gateway.session(),
                 after: None,
                 ephemeral: true,
+                tail: None,
             })
             .unwrap();
         gateway

@@ -86,6 +86,7 @@ async fn await_prompt_admission(
                     session: gateway.session(),
                     after: Some((event.epoch, resume_after)),
                     ephemeral: false,
+                    tail: None,
                 })
                 .ok()?;
             events = admission_events(sub);
@@ -240,6 +241,7 @@ impl Face {
                                     session.gateway.hello().head,
                                 )),
                                 ephemeral: false,
+                                tail: None,
                             })
                             .expect("loaded session");
                         session
@@ -451,6 +453,7 @@ impl Face {
             session: session_id,
             after: None,
             ephemeral: !load,
+            tail: None,
         }) {
             Ok(s) => s,
             Err(_) => {
@@ -485,6 +488,7 @@ impl Face {
                     session: session_id,
                     after: Some((subscription.hello().epoch, cutoff)),
                     ephemeral: true,
+                    tail: None,
                 })
                 .expect("loaded session remains known");
             live.set_approver(true);
@@ -543,6 +547,7 @@ impl Face {
                     session: session_id,
                     after: Some((event.epoch, resume_after)),
                     ephemeral: true,
+                    tail: None,
                 }) {
                     next.set_approver(true);
                     subscription = next;
@@ -1153,6 +1158,7 @@ mod tests {
                 session,
                 after: Some((Epoch(1), Seq(1))),
                 ephemeral: false,
+                tail: None,
             })
             .unwrap();
         let mut log = vec![start];
@@ -1649,6 +1655,7 @@ mod tests {
                 session: sid,
                 after: None,
                 ephemeral: true,
+                tail: None,
             })
             .unwrap();
         gateway

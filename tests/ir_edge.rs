@@ -361,6 +361,7 @@ async fn acp_projector_preserves_never_seen_update_meta_and_untyped_content_thro
             session,
             after: None,
             ephemeral: true,
+            tail: None,
         })
         .unwrap();
     gateway

@@ -35,6 +35,7 @@ async fn transport_replay_and_duplicate_admission_equal_inproc() {
         session: s.gateway.hello().meta.session,
         after: None,
         ephemeral: false,
+        tail: None,
     };
     let (client, mut sub) = UnixClient::connect(&path, req).await.unwrap();
     let op = support::prompt(&s.gateway, "remote");
@@ -102,6 +103,7 @@ async fn withheld_ack_times_out_without_blocking_envelopes_and_same_id_is_safe()
             session: meta.session,
             after: None,
             ephemeral: false,
+            tail: None,
         },
     )
     .await
@@ -158,6 +160,7 @@ async fn disconnection_resolves_all_pending_sends() {
             session: meta.session,
             after: None,
             ephemeral: false,
+            tail: None,
         },
     )
     .await
@@ -198,6 +201,7 @@ async fn idle_durable_subscriber_keeps_transport_fresh_without_semantic_activity
             session: hello.meta.session,
             after: Some((hello.epoch, hello.head)),
             ephemeral: false,
+            tail: None,
         },
     )
     .await
@@ -286,6 +290,7 @@ async fn transport_status_bypasses_only_the_item_ephemeral_filter() {
             session: meta.session,
             after: None,
             ephemeral: false,
+            tail: None,
         })
         .unwrap();
     let item = ItemId::new();

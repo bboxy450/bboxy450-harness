@@ -120,6 +120,7 @@ fn subscribe(g: &InProc, approver: bool) -> Subscription {
             session: g.hello().meta.session,
             after: None,
             ephemeral: true,
+            tail: None,
         })
         .unwrap();
     sub.set_approver(approver);
@@ -971,7 +972,10 @@ async fn input_interrupts_the_running_turn_of_an_agent_without_steering() {
     let ends = ended(&log);
     assert_eq!(ends.len(), 2, "the interrupted turn, then the input's own");
     assert_eq!(ends[0], StopReason::Interrupted);
-    assert!(log.iter().any(|e| e.cause == Some(op) && matches!(e.event, Event::TurnQueued { .. })));
+    assert!(
+        log.iter()
+            .any(|e| e.cause == Some(op) && matches!(e.event, Event::TurnQueued { .. }))
+    );
     assert_eq!(completed(&log).iter().filter(|(_, body)| matches!(body, Item::UserMessage { blocks } if matches!(&blocks[..], [InputBlock::Text { text }] if text == "second"))).count(), 1);
 }
 

@@ -598,6 +598,7 @@ async fn run_cli(
             session,
             after: None,
             ephemeral: seat && !json,
+            tail: None,
         })
         .map_err(|_| "subscribe refused")?;
     let profiles_root = root.join("profiles");
@@ -684,7 +685,7 @@ async fn run_cli(
                     gateway = next.with_profile_switch(gateway.profile_switch_sender().unwrap());
                     socket = super::seat::bind_session(&root, gateway.clone(), false).await?;
                     if let Some(path) = &socket_path { alias = Some(super::seat::bind_alias(path, gateway.clone()).await?); }
-                    subscription = gateway.subscribe(Subscribe { session, after: Some((hello.epoch, hello.head)), ephemeral: seat && !json }).map_err(|_| "subscribe refused")?;
+                    subscription = gateway.subscribe(Subscribe { session, after: Some((hello.epoch, hello.head)), ephemeral: seat && !json, tail: None }).map_err(|_| "subscribe refused")?;
                     running = false;
                     pending_interrupt = None;
                     if report_state {
@@ -811,6 +812,7 @@ async fn run_cli(
             if let Some(path) = &socket_path { alias = Some(super::seat::bind_alias(path, gateway.clone()).await?); }
             subscription = gateway.subscribe(Subscribe {
                 session, after: None, ephemeral: false,
+                tail: None,
             }).map_err(|_| "fixture next subscription refused")?;
             stopping = false;
             running = false;
@@ -1335,6 +1337,7 @@ pub(crate) async fn trial_continuation(
             session: hello.meta.session,
             after: Some((hello.epoch, hello.head)),
             ephemeral: false,
+            tail: None,
         })
         .map_err(|_| std::io::Error::other("trial subscription refused"))?;
     let send = |op| {

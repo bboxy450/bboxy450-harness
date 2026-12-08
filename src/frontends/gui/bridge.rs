@@ -317,6 +317,7 @@ impl Source {
                     session: g.session(),
                     after,
                     ephemeral: true,
+                    tail: None,
                 })
                 .map(|sub| (ViewGateway::InProc(g.clone()), sub))
                 .map_err(|e| refusal_text(&e).to_string()),
@@ -452,6 +453,7 @@ pub struct Bridge {
     socket: Option<PathBuf>,
     /// Re-attaches after an abnormal end, within the current minute.
     restarts: (Option<std::time::Instant>, u32),
+    retry_at: Option<std::time::Instant>,
     /// Profile switches for the live session's host worker.
     switch: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     setup: Option<Arc<crate::onboarding::Controller>>,
@@ -495,6 +497,7 @@ impl Bridge {
             worker: None,
             socket: None,
             restarts: (None, 0),
+            retry_at: None,
             switch: None,
             setup: None,
             created_session: None,
@@ -868,12 +871,21 @@ impl Bridge {
     /// ended otherwise (a panic unwinds it, closing its connection), the view
     /// froze on its last frame while the agent kept working, with nothing said:
     /// the window's stderr is /dev/null. Record why in the error journal and
-    /// re-attach from the retained state; three ends within a minute stop the
-    /// retries and show the reason instead.
+    /// re-attach from the retained state; past three ends within a minute it
+    /// retries every 10 s with a header notice, never a stopped view.
     fn supervise(&mut self) {
         let Some(socket) = self.socket.clone() else {
             return;
         };
+        if let Some(at) = self.retry_at {
+            if self.detach.is_cancelled() || std::time::Instant::now() < at {
+                return;
+            }
+            self.retry_at = None;
+            let retained = self.retained();
+            self.reattach(socket, retained);
+            return;
+        }
         if self.detach.is_cancelled() || !self.worker.as_ref().is_some_and(|w| w.is_finished()) {
             return;
         }
@@ -915,12 +927,15 @@ impl Bridge {
                 if count <= 3 {
                     "re-attached"
                 } else {
-                    "stopped retrying"
+                    "retrying every 10 s"
                 }
             ),
         ));
+        // Past three ends a minute the view keeps its transcript and retries at
+        // most every 10 s, saying so in the header; it never stops for good.
         if count > 3 {
-            self.state.error = Some(format!("View stopped: {why}. See ctl debug errors."));
+            self.state.notice = Some(format!("Reconnecting: {why}"));
+            self.retry_at = Some(now + Duration::from_secs(10));
             return;
         }
         let retained = self.retained();

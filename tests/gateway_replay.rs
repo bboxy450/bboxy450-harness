@@ -26,6 +26,7 @@ async fn subscribe_at_every_seq_and_reset() {
                 session: s.gateway.hello().meta.session,
                 after: Some((epoch, Seq(after))),
                 ephemeral: false,
+                tail: None,
             })
             .unwrap();
         let mut seq = (1..=after).collect::<Vec<_>>();
@@ -42,6 +43,7 @@ async fn subscribe_at_every_seq_and_reset() {
             session: s.gateway.hello().meta.session,
             after: Some((Epoch(0), Seq(head + 10))),
             ephemeral: true,
+            tail: None,
         })
         .unwrap();
     assert!(matches!(
