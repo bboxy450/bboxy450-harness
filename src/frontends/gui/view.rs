@@ -1308,17 +1308,44 @@ impl HarnessView {
                     }
                 }
             }
-            let mut inline = base_header.clone();
-            if let c::Element::Box(panel) = &mut inline {
-                let at = if model.profile.is_some() { 3 } else { 2 };
-                panel.children.splice(at..at, selectors.clone());
-                panel.gap = ui::Length::Px(6.);
+            // One row when it fits. A narrow view (a phone, a split pane) sheds what
+            // says least before it wraps: the wordmark beside the mark, then the folder.
+            let inline = |wordmark: bool, folder: bool| {
+                let mut header = super::face::header(
+                    model.profile.clone(),
+                    leaf.clone().filter(|_| folder),
+                    &status,
+                    tone,
+                    self.profile_menu.is_some(),
+                    usage,
+                    &ink,
+                );
+                if let c::Element::Box(panel) = &mut header {
+                    if !wordmark {
+                        panel.children.remove(1);
+                    }
+                    let at = 1 + usize::from(wordmark) + usize::from(model.profile.is_some());
+                    panel.children.splice(at..at, selectors.clone());
+                    panel.gap = ui::Length::Px(6.);
+                }
+                header
+            };
+            let mut one_row = None;
+            if !selectors.is_empty() {
+                for (wordmark, folder) in [(true, true), (false, true), (false, false)] {
+                    let candidate = inline(wordmark, folder);
+                    let mut measured = candidate.clone();
+                    super::face::zoom_text(&mut measured, zoom);
+                    if measured.natural(f32::INFINITY, ctx, &self.metrics)?.0[0] <= width {
+                        one_row = Some(candidate);
+                        break;
+                    }
+                }
             }
-            let mut measured = inline.clone();
-            super::face::zoom_text(&mut measured, zoom);
-            let required = measured.natural(f32::INFINITY, ctx, &self.metrics)?.0[0];
-            let mut header = if selectors.is_empty() || required <= width {
-                inline
+            let mut header = if selectors.is_empty() {
+                base_header
+            } else if let Some(header) = one_row {
+                header
             } else {
                 let controls = super::face::frame(
                     super::face::Frame {
@@ -4787,7 +4814,8 @@ mod onboarding_markdown_tests {
                     "{category}: {rect:?} in {width}"
                 );
             }
-            if width >= 640. {
+            // 440: a phone in landscape or a narrow split still holds one row
+            if width >= 440. {
                 let layout = view.frame.layout.as_ref().unwrap();
                 let profile = find(layout, "profile").unwrap().rect;
                 let model = find(layout, "config/model").unwrap().rect;

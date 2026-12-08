@@ -548,7 +548,9 @@ impl App {
             | Desktop::SplitDown
             | Desktop::Settings
             | Desktop::CloseFocusedSeat
-            | Desktop::MuteFocusedSeat => {}
+            | Desktop::MuteFocusedSeat
+            // the term restarts itself and its seats; one harness window has nothing to keep
+            | Desktop::Restart => {}
         }
         if let Some(window) = &self.window {
             window.request_redraw();
