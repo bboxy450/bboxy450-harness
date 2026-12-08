@@ -1278,15 +1278,6 @@ impl HarnessView {
                 .as_ref()
                 .and_then(|m| m.cwd.file_name())
                 .map(|n| n.to_string_lossy().into_owned());
-            let base_header = super::face::header(
-                model.profile.clone(),
-                leaf.clone(),
-                &status,
-                tone,
-                self.profile_menu.is_some(),
-                usage,
-                &ink,
-            );
             let mut selectors = Vec::new();
             if let Some(config) = &model.agent_config {
                 for (category, title) in [("model", "Model"), ("thought_level", "Effort")] {
@@ -1309,12 +1300,18 @@ impl HarnessView {
                 }
             }
             // One row when it fits. A narrow view (a phone, a split pane) sheds what
-            // says least before it wraps: the wordmark beside the mark, then the folder.
-            let inline = |wordmark: bool, folder: bool| {
+            // says least before it wraps: the wordmark beside the mark, the folder,
+            // then the status text down to its first words and to the dot alone.
+            let build = |wordmark: bool, folder: bool, say: usize, chips: bool| {
+                let short: String = if status.chars().count() > say {
+                    status.chars().take(say.saturating_sub(1)).chain(['…']).collect()
+                } else {
+                    status.to_string()
+                };
                 let mut header = super::face::header(
                     model.profile.clone(),
                     leaf.clone().filter(|_| folder),
-                    &status,
+                    if say == 0 { "" } else { &short },
                     tone,
                     self.profile_menu.is_some(),
                     usage,
@@ -1324,40 +1321,55 @@ impl HarnessView {
                     if !wordmark {
                         panel.children.remove(1);
                     }
-                    let at = 1 + usize::from(wordmark) + usize::from(model.profile.is_some());
-                    panel.children.splice(at..at, selectors.clone());
-                    panel.gap = ui::Length::Px(6.);
+                    if chips {
+                        let at = 1 + usize::from(wordmark) + usize::from(model.profile.is_some());
+                        panel.children.splice(at..at, selectors.clone());
+                        panel.gap = ui::Length::Px(6.);
+                    }
                 }
                 header
             };
-            let mut one_row = None;
-            if !selectors.is_empty() {
-                for (wordmark, folder) in [(true, true), (false, true), (false, false)] {
-                    let candidate = inline(wordmark, folder);
+            const LADDER: [(bool, bool, usize); 5] = [
+                (true, true, 48),
+                (false, true, 48),
+                (false, false, 48),
+                (false, false, 14),
+                (false, false, 0),
+            ];
+            // the first rung of the ladder that fits `width`, else the last
+            let fit = |chips: bool| -> ui::style::Result<(c::Element, bool)> {
+                let mut last = None;
+                for (wordmark, folder, say) in LADDER {
+                    let candidate = build(wordmark, folder, say, chips);
                     let mut measured = candidate.clone();
                     super::face::zoom_text(&mut measured, zoom);
-                    if measured.natural(f32::INFINITY, ctx, &self.metrics)?.0[0] <= width {
-                        one_row = Some(candidate);
-                        break;
+                    let fits = measured.natural(f32::INFINITY, ctx, &self.metrics)?.0[0] <= width;
+                    last = Some(candidate);
+                    if fits {
+                        return Ok((last.unwrap(), true));
                     }
                 }
-            }
+                Ok((last.unwrap(), false))
+            };
             let mut header = if selectors.is_empty() {
-                base_header
-            } else if let Some(header) = one_row {
-                header
+                fit(false)?.0
             } else {
-                let controls = super::face::frame(
-                    super::face::Frame {
-                        fill: super::face::alpha(ink.seat, 0.06),
-                        padding: [0., 12., 8., 12.],
-                        gap: 8.,
-                        row: width >= 360.,
-                        ..Default::default()
-                    },
-                    selectors,
-                );
-                column(vec![base_header.into(), controls.into()], None)
+                match fit(true)? {
+                    (header, true) => header,
+                    _ => {
+                        let controls = super::face::frame(
+                            super::face::Frame {
+                                fill: super::face::alpha(ink.seat, 0.06),
+                                padding: [0., 12., 8., 12.],
+                                gap: 8.,
+                                row: width >= 360.,
+                                ..Default::default()
+                            },
+                            selectors.clone(),
+                        );
+                        column(vec![fit(false)?.0.into(), controls.into()], None)
+                    }
+                }
             };
             header = named("toolbar", header);
             super::face::zoom_text(&mut header, zoom);
