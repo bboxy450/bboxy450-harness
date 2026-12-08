@@ -1300,10 +1300,16 @@ impl HarnessView {
                 }
             }
             // One row when it fits. A narrow view (a phone, a split pane) sheds what
-            // says least before it wraps: the wordmark beside the mark, the folder,
-            // then the status text down to its first words and to the dot alone.
-            let build = |wordmark: bool, folder: bool, say: usize, chips: bool| {
-                let short: String = if status.chars().count() > say {
+            // says least before it wraps: the wordmark beside the mark, the status
+            // text down to a few letters, the folder, then the dot alone. A short
+            // rung is measured with a fixed allowance, and a short status as at least
+            // that, so "Running" becoming "Thinking" never takes the folder away.
+            let build = |wordmark: bool, folder: bool, say: usize, chips: bool, measure: bool| {
+                let short: String = if measure && say <= SHORT {
+                    "0".repeat(say)
+                } else if measure && status.chars().count() < SHORT {
+                    "0".repeat(SHORT)
+                } else if status.chars().count() > say {
                     status.chars().take(say.saturating_sub(1)).chain(['…']).collect()
                 } else {
                     status.to_string()
@@ -1329,19 +1335,20 @@ impl HarnessView {
                 }
                 header
             };
+            const SHORT: usize = 9;
             const LADDER: [(bool, bool, usize); 5] = [
                 (true, true, 48),
                 (false, true, 48),
-                (false, false, 48),
-                (false, false, 14),
+                (false, true, SHORT),
+                (false, false, SHORT),
                 (false, false, 0),
             ];
             // the first rung of the ladder that fits `width`, else the last
             let fit = |chips: bool| -> ui::style::Result<(c::Element, bool)> {
                 let mut last = None;
                 for (wordmark, folder, say) in LADDER {
-                    let candidate = build(wordmark, folder, say, chips);
-                    let mut measured = candidate.clone();
+                    let candidate = build(wordmark, folder, say, chips, false);
+                    let mut measured = build(wordmark, folder, say, chips, true);
                     super::face::zoom_text(&mut measured, zoom);
                     let fits = measured.natural(f32::INFINITY, ctx, &self.metrics)?.0[0] <= width;
                     last = Some(candidate);
@@ -4776,6 +4783,50 @@ mod onboarding_markdown_tests {
             find(&layout, "reasoning/test/toggle/label").unwrap().rect.x,
             find(&layout, "reasoning-copy").unwrap().rect.x
         );
+    }
+    #[test]
+    fn header_folder_does_not_follow_the_status_text() {
+        fn texts(node: &c::Layout, out: &mut Vec<String>) {
+            if let c::LayoutKind::Text { runs, .. } = &node.kind {
+                out.extend(runs.iter().map(|r| r.text.clone()));
+            }
+            for child in &node.children {
+                texts(child, out);
+            }
+        }
+        let model = Transcript {
+            session: Some(SessionId::new()),
+            profile: Some(("bboxy-term".into(), "acp:claude-agent-acp".into())),
+            meta: Some(SessionMeta {
+                vcs: None,
+                dream: None,
+                source: None,
+                session: SessionId::new(),
+                cwd: "/Users/x/bboxy450-term".into(),
+                profile: None,
+                fork: None,
+                protocol: PROTOCOL,
+                harness: "test".into(),
+                created_ms: 0,
+            }),
+            ..Default::default()
+        };
+        for width in [300., 360., 390., 430., 520.] {
+            let shown = ["Run", "Thinking about the header ladder for a while"].map(|say| {
+                let state = FrameState {
+                    ready: true,
+                    transcript: Arc::new(model.clone()),
+                    notice: Some(say.into()),
+                    ..Default::default()
+                };
+                let mut view = HarnessView::default();
+                view.render(&state, [width, 520.]).unwrap();
+                let mut runs = vec![];
+                texts(find(view.frame.layout.as_ref().unwrap(), "toolbar").unwrap(), &mut runs);
+                runs.iter().any(|run| run == "bboxy450-term")
+            });
+            assert_eq!(shown[0], shown[1], "folder flickers with the status at {width}");
+        }
     }
     #[test]
     fn header_dropdowns_fit_narrow_panes_and_keep_revision_fences() {
