@@ -1,5 +1,5 @@
 // Copyright 2026 Boxy (bboxy450) and contributors.
-// SPDX-License-Identifier: LicenseRef-bboxy450-Software-License-1.0-Draft
+// SPDX-License-Identifier: LicenseRef-Respectful-Slop-1.0-Draft
 // Project: bboxy450-harness — https://github.com/bboxy450/bboxy450-harness
 // License: https://github.com/bboxy450/bboxy450-harness/blob/main/LICENSE
 // Credit copied/adapted/translated reuse accurately; independent inspiration credit requested.
@@ -1484,7 +1484,7 @@ int private_patch_array(struct json_reader *r,const struct private_source_info *
 // END SOURCE_LOCK_VALIDATOR
 
 // Copyright 2026 Boxy (bboxy450) and contributors.
-// SPDX-License-Identifier: LicenseRef-bboxy450-Software-License-1.0-Draft
+// SPDX-License-Identifier: LicenseRef-Respectful-Slop-1.0-Draft
 // Project: bboxy450-harness — https://github.com/bboxy450/bboxy450-harness
 // License: https://github.com/bboxy450/bboxy450-harness/blob/main/LICENSE
 // Credit copied/adapted/translated reuse accurately; independent inspiration credit requested.
@@ -1970,7 +1970,7 @@ static __attribute__((unused)) int private_basis_read(const unsigned char *bytes
 }
 
 // Copyright 2026 Boxy (bboxy450) and contributors.
-// SPDX-License-Identifier: LicenseRef-bboxy450-Software-License-1.0-Draft
+// SPDX-License-Identifier: LicenseRef-Respectful-Slop-1.0-Draft
 // bboxy450-harness: https://github.com/bboxy450/bboxy450-harness
 // Retain origin/credit: https://github.com/bboxy450/bboxy450-harness/blob/main/ATTRIBUTION.md
 // Staged private-C interface only; no runtime approval or public wire extension.
@@ -2007,7 +2007,7 @@ int private_command_engine(const struct private_engine_context *,struct private_
 static int private_emit(const struct private_input *,const char *,struct private_engine_result *);
 
 // Copyright 2026 Boxy (bboxy450) and contributors.
-// SPDX-License-Identifier: LicenseRef-bboxy450-Software-License-1.0-Draft
+// SPDX-License-Identifier: LicenseRef-Respectful-Slop-1.0-Draft
 // Project: bboxy450-harness — https://github.com/bboxy450/bboxy450-harness
 // License: https://github.com/bboxy450/bboxy450-harness/blob/main/LICENSE
 // Credit copied/adapted/translated reuse accurately; independent inspiration credit requested.
@@ -2150,7 +2150,7 @@ static int private_revalidate_context(const struct private_engine_context *ctx) 
     return valid&&paid&&!private_failed;
 }
 // Copyright 2026 Boxy (bboxy450) and contributors.
-// SPDX-License-Identifier: LicenseRef-bboxy450-Software-License-1.0-Draft
+// SPDX-License-Identifier: LicenseRef-Respectful-Slop-1.0-Draft
 // Project: bboxy450-harness — https://github.com/bboxy450/bboxy450-harness
 // Policy: https://github.com/bboxy450/bboxy450-harness/blob/main/ATTRIBUTION.md
 // Finite selected-file corroboration. Parsed load commands establish bytes,
@@ -2372,7 +2372,7 @@ static __attribute__((unused)) void private_guards_dispose(void) {
 
 // BEGIN GIT_SIGNATURE_TEMP -- read_wire owns these shared B primitives.
 // Copyright 2026 Boxy (bboxy450) and contributors.
-// SPDX-License-Identifier: LicenseRef-bboxy450-Software-License-1.0-Draft
+// SPDX-License-Identifier: LicenseRef-Respectful-Slop-1.0-Draft
 // Origin: https://github.com/bboxy450/bboxy450-harness
 // Policy: https://github.com/bboxy450/bboxy450-harness/blob/main/ATTRIBUTION.md
 // Decision65960 section B: match Git's ACTUAL argv, never expand the matcher
@@ -2632,7 +2632,7 @@ static __attribute__((unused)) int private_git_sig_release(struct private_git_si
 
 // BEGIN COMMAND_ENGINE -- proof_review owns this marked section.
 // Copyright 2026 Boxy (bboxy450) and contributors.
-// SPDX-License-Identifier: LicenseRef-bboxy450-Software-License-1.0-Draft
+// SPDX-License-Identifier: LicenseRef-Respectful-Slop-1.0-Draft
 // Origin: https://github.com/bboxy450/bboxy450-harness
 // Retain origin/accurate reuse credit: https://github.com/bboxy450/bboxy450-harness/blob/main/ATTRIBUTION.md
 // This is the canonical private controller's staged fixed-profile engine,
@@ -5321,7 +5321,7 @@ refused:
 // END COMMAND_ENGINE
 
 // Copyright 2026 Boxy (bboxy450) and contributors.
-// SPDX-License-Identifier: LicenseRef-bboxy450-Software-License-1.0-Draft
+// SPDX-License-Identifier: LicenseRef-Respectful-Slop-1.0-Draft
 // Project: bboxy450-harness — https://github.com/bboxy450/bboxy450-harness
 // Policy: https://github.com/bboxy450/bboxy450-harness/blob/main/ATTRIBUTION.md
 // One retained copy of each shared pretest document. No admission from syntax.

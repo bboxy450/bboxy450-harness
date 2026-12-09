@@ -5,9 +5,17 @@
   "source_roots": [
     "."
   ],
-  "preserved": {},
+  "preserved": {
+    "tests/fixtures/dream-proof-tools/closure-boundary-vectors.json": "bff32c1afb483980952a6761918d4005c9f1e12b66f3d7aaaa88f1b9afe09740",
+    "tests/fixtures/dream-proof-tools/closure-boundary.schema.json": "d70948ec375dae099ea1dac0b92dfb30ff87d7fcac94c98f42caa1c0ba2da8ec",
+    "tests/fixtures/dream-read/proof-helper-probe.c": "077d63a18be3e36ef0c1289f263ffb87beb85954e059c3e929d970248d4c9a63",
+    "tests/fixtures/ir-v1/v1.3-dream-session.jsonl": "970d88fd7e9a4e20ae063cb391c618be172e6023ff691b196812e397fd91eb07",
+    "tests/fixtures/ir-v1/v1.3-recall.jsonl": "3ea85e96a7228a5cd04c24e5851cb068365e437b89be0f12ab6142b4188dc348",
+    "tests/fixtures/ir-v1/v1.3-receipt.jsonl": "101e9b668eb2df169ccbf3698cbece93679b4e0c221d5e5712f86d73ffc85b8b",
+    "tests/fixtures/ir-v1/v1.3-vcs.jsonl": "a2b5f30648b913c015efea7d2b691b9dd3e65441f30b4a51eb3ed31ba6f62365"
+  },
   "shared": {
-    "scripts/suite-licenses.py": "79a0e155620e9ea5939d78d4d69d0f3f6788345f78860b03410e54902e7ee783",
-    "scripts/test-suite-licenses.py": "91880bd05b8c10ae520ba24ba6e353ff0d7b630a32c4f7fc4db78ca42f951ef4"
+    "scripts/suite-licenses.py": "8046c863b3fb77a31e2d88cbf75879dc3bebc333a7416dfeaf90cee9c6e2205e",
+    "scripts/test-suite-licenses.py": "0d25a786cd4cb84d94db08295d675b4656ab3b8bbf4b155f8116effab1a6ae6a"
   }
 }

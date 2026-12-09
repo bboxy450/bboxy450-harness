@@ -20,6 +20,7 @@ import tomllib
 
 POLICY = "bboxy450 Software License 1.0-Draft"
 SPDX = "LicenseRef-bboxy450-Software-License-1.0-Draft"
+LEGACY_SPDX = "LicenseRef-Respectful-Slop-1.0-Draft"
 LICENSE_SHA256 = "8f1d16f0d3077c4c498b2bd8f6b413d00a5e6417e66348ecd1b2dcc7245679b2"
 DOCUMENTS = ("LICENSE", "NOTICE", "ATTRIBUTION.md")
 SUFFIXES = {".rs", ".py", ".sh", ".wgsl", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".css", ".html", ".c", ".h", ".cc", ".cpp", ".m", ".mm"}
@@ -98,7 +99,8 @@ def check(root, package_lists=False, selected=None):
         text = " ".join(regular(root, name).decode().split())
         if POLICY not in text or origin not in text:
             raise ValueError(f"{name}: controlling policy or canonical source credit is missing")
-    for name, expected in config.get("preserved", {}).items():
+    preserved = config.get("preserved", {})
+    for name, expected in preserved.items():
         if digest(regular(root, name)) != expected:
             raise ValueError(f"{name}: preserved upstream/prior license bytes changed")
     shared = config.get("shared", {})
@@ -112,7 +114,8 @@ def check(root, package_lists=False, selected=None):
         project = "bboxy450-term" if name in shared else source_project
         url = f"https://github.com/bboxy450/{project}"
         prefix = "\n".join(text.splitlines()[:14])
-        required = ("Copyright", SPDX, url, url + "/blob/main/LICENSE", url + "/blob/main/ATTRIBUTION.md", "Credit copied/adapted/translated reuse accurately")
+        license_id = LEGACY_SPDX if name in preserved and LEGACY_SPDX in prefix else SPDX
+        required = ("Copyright", license_id, url, url + "/blob/main/LICENSE", url + "/blob/main/ATTRIBUTION.md", "Credit copied/adapted/translated reuse accurately")
         if not all(piece in prefix for piece in required):
             raise ValueError(f"{name}: source-attached license/credit notice is missing")
         count += 1

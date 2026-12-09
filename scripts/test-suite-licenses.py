@@ -75,6 +75,20 @@ class LicensePolicy(unittest.TestCase):
         path.write_text("replacement upstream terms")
         self.fails("preserved upstream")
 
+    def test_legacy_fixture_header_requires_exact_preservation(self):
+        name = "src/check.py"
+        path = self.root / name
+        path.write_text(path.read_text().replace(policy.SPDX, policy.LEGACY_SPDX))
+        self.fails("source-attached")
+        manifest = self.root / "licensing.json"
+        config = json.loads(manifest.read_text())
+        config["preserved"] = {name: policy.digest(path.read_bytes())}
+        manifest.write_text(json.dumps(config))
+        self.assertEqual(policy.check(self.root)["source_files"], 1)
+        with path.open("a") as stream:
+            stream.write("# changed fixture bytes\n")
+        self.fails("preserved upstream/prior")
+
     def test_changed_shared_checker_is_rejected(self):
         config = json.loads((self.root / "licensing.json").read_text())
         config["shared"] = {"src/check.py": policy.digest((self.root / "src/check.py").read_bytes())}

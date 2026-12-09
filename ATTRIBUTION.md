@@ -49,6 +49,10 @@ The source-header rule includes test fixtures and executable formal models;
 keep the credit when extracting a regression witness or broken control.
 Native text-entry dispatch witnesses and their broken controls follow this policy too.
 
+The signed Dream proof inputs and locked IR fixtures retain their original
+license headers. Their hashes are recorded in `licensing.json` so the same
+bytes remain verifiable under the renamed suite license.
+
 ## Lineage and credits
 
 - Python completion wakes, their actor-log replay fence, and their verification
