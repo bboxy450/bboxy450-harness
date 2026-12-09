@@ -498,7 +498,7 @@ pub fn python_cell(
     raw: Option<&serde_json::Value>,
 ) -> Option<PythonCell> {
     use serde_json::Value;
-    let tool = mcp_tool(name).map_or(name, |(_, tool)| tool);
+    let tool = mcp_tool(name, input_raw).map_or(name, |(_, tool)| tool);
     if !matches!(tool, "python_execute" | "python_execution_get") {
         return None;
     }
@@ -723,11 +723,20 @@ fn unfence(out: &str) -> String {
         out.to_owned()
     }
 }
-/// `(server, tool)` of an MCP call in either harness spelling.
-fn mcp_tool(name: &str) -> Option<(&str, &str)> {
+/// `(server, tool)` of an MCP call from Claude or Codex.
+fn mcp_tool<'a>(name: &'a str, input_raw: &str) -> Option<(&'a str, &'a str)> {
     name.strip_prefix("mcp__")
         .and_then(|r| r.split_once("__"))
         .or_else(|| name.strip_prefix("mcp.").and_then(|r| r.split_once('.')))
+        .or_else(|| {
+            // Newer Codex ACP uses `server: tool` as its human-readable title.
+            let (server, tool) = name.split_once(": ")?;
+            let input: serde_json::Value = serde_json::from_str(input_raw).ok()?;
+            (input["server"].as_str() == Some(server)
+                && input["tool"].as_str() == Some(tool)
+                && input["arguments"].is_object())
+            .then_some((server, tool))
+        })
         .filter(|(s, t)| !s.is_empty() && !t.is_empty())
 }
 /// "ls -la": a command line, not a phrase ("List files")
@@ -818,7 +827,7 @@ pub fn describe<'a>(
             s("query")
                 .trim_start_matches("select:")
                 .split(',')
-                .map(|t| mcp_tool(t.trim()).map_or(t.trim(), |(_, tool)| tool))
+                .map(|t| mcp_tool(t.trim(), "").map_or(t.trim(), |(_, tool)| tool))
                 .collect::<Vec<_>>()
                 .join(", "),
             false,
@@ -840,7 +849,7 @@ pub fn describe<'a>(
         ),
         // one heading for every harness: Claude `mcp__s__t`, Codex `mcp.s.t` both read
         // `s.t`, then the call's first short string argument (a path, id or query)
-        n if let Some((server, tool)) = mcp_tool(n) => {
+        n if let Some((server, tool)) = mcp_tool(n, input_raw) => {
             // Only identifying arguments, never arbitrary payload values.
             let hint = [
                 "path",
@@ -1167,6 +1176,41 @@ mod gui_polish_output_tests {
         assert_eq!(lean.text(), "Emitted\n42\n\nseen\n");
         assert!(python_cell("mcp__bboxy__unrelated", "{}", &[], None).is_none());
     }
+    #[test]
+    fn codex_acp_mcp_titles_keep_their_tool_card() {
+        let input =
+            r#"{"server":"bboxy","tool":"python_execute","arguments":{"source":"emit(1)"}}"#;
+        let output = [OutputBlock::Json {
+            value: serde_json::json!({"execution_id":"01MB","status":"completed","result":1}),
+        }];
+        let tool = describe(
+            "bboxy: python_execute",
+            ToolKind::Execute,
+            input,
+            &output,
+            "/",
+        );
+        assert_eq!(tool.verb, "python");
+        assert_eq!(tool.target, "emit(1)");
+        assert_eq!(tool.out, "Emitted\n1");
+
+        let input =
+            r#"{"server":"bboxy","tool":"knowledge_fetch","arguments":{"locator":"tasks/sdk.md"}}"#;
+        let tool = describe("bboxy: knowledge_fetch", ToolKind::Execute, input, &[], "/");
+        assert_eq!(tool.verb, "bboxy.knowledge_fetch");
+        assert_eq!(tool.target, "tasks/sdk.md");
+        assert_eq!(tool.kind, "other");
+
+        let shell = describe(
+            "print: status",
+            ToolKind::Execute,
+            r#"{"command":"echo status"}"#,
+            &[],
+            "/",
+        );
+        assert_eq!(shell.kind, "execute");
+    }
+
     #[test]
     fn mcp_headings_match_across_harnesses() {
         for name in ["mcp__bboxy__message_ack", "mcp.bboxy.message_ack"] {
