@@ -1,5 +1,5 @@
 // Copyright 2026 Boxy (bboxy450) and contributors.
-// SPDX-License-Identifier: LicenseRef-Respectful-Slop-1.0-Draft
+// SPDX-License-Identifier: LicenseRef-bboxy450-Software-License-1.0-Draft
 // Project: bboxy450-harness — https://github.com/bboxy450/bboxy450-harness
 // License: https://github.com/bboxy450/bboxy450-harness/blob/main/LICENSE
 // Credit copied/adapted/translated reuse accurately; independent inspiration credit requested.
@@ -834,7 +834,7 @@ mod dream_c1_retained_fixture {
             let receipt = overlay.join("managed-receipts.jsonl");
             let server = overlay.join("mcp.py");
             private_file(&server, br#"# Copyright 2026 Boxy (bboxy450) and contributors.
-# SPDX-License-Identifier: LicenseRef-Respectful-Slop-1.0-Draft
+# SPDX-License-Identifier: LicenseRef-bboxy450-Software-License-1.0-Draft
 # Project: bboxy450-harness - https://github.com/bboxy450/bboxy450-harness
 # License: https://github.com/bboxy450/bboxy450-harness/blob/main/LICENSE
 # Credit copied/adapted/translated reuse accurately; independent inspiration credit requested.

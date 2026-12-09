@@ -19,8 +19,8 @@ landing controls for stale formal sources and missing receipts.
 
 ## Terms
 
-Project-owned contributions are under the Respectful Slop License 1.0-Draft
-(`LicenseRef-Respectful-Slop-1.0-Draft`, see `LICENSE`). When you reuse material from this
+Project-owned contributions are under the bboxy450 Software License 1.0-Draft
+(`LicenseRef-bboxy450-Software-License-1.0-Draft`, see `LICENSE`). When you reuse material from this
 project, credit it accurately as one of the following:
 
 - **Copied from**
@@ -37,7 +37,7 @@ Every source file starts with this header:
 
 ```
 // Copyright 2026 Boxy (bboxy450) and contributors.
-// SPDX-License-Identifier: LicenseRef-Respectful-Slop-1.0-Draft
+// SPDX-License-Identifier: LicenseRef-bboxy450-Software-License-1.0-Draft
 // Project: bboxy450-harness — https://github.com/bboxy450/bboxy450-harness
 // License: https://github.com/bboxy450/bboxy450-harness/blob/main/LICENSE
 // Credit copied/adapted/translated reuse accurately; independent inspiration credit requested.
@@ -191,7 +191,7 @@ no registry code or dynamically downloaded installer command is embedded.
 
 ## Shared suite license verification
 
-The license text is byte-identical to bboxy450-term's Respectful Slop License
+The license text is byte-identical to bboxy450-term's bboxy450 Software License
 1.0-Draft. `make test-licenses` checks the entire license, local Cargo metadata,
 source-attached credit, preserved prior terms and deliberate broken controls.
 `make check-license-packages` checks Cargo's real package file lists where present.

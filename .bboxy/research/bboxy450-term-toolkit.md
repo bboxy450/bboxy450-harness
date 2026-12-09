@@ -465,7 +465,7 @@ See `journey/implementation-journey.md` for an example. `number` is assigned by 
 
 **ATTRIBUTION.md**
 - Header lines: Project, Canonical source, Copyright, Policy URL, License URL, and "Slop respectfully. Keep the credit attached."
-- Followed by "Terms and adoption" (Respectful Slop License 1.0-Draft, `LicenseRef-Respectful-Slop-1.0-Draft`, `license-file = "LICENSE"`) and "Keep credit beside the material".
+- Followed by "Terms and adoption" (bboxy450 Software License 1.0-Draft, `LicenseRef-bboxy450-Software-License-1.0-Draft`, `license-file = "LICENSE"`) and "Keep credit beside the material".
 - Every source file starts with a 6-line header (`crates/bbt-rt/src/lib.rs:1-6`): Copyright, SPDX, Project+URL, License URL, credit request, Policy URL.
 - `make test-licenses` checks this.
 

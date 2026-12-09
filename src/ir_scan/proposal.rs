@@ -1,5 +1,5 @@
 // Copyright 2026 Boxy (bboxy450) and contributors.
-// SPDX-License-Identifier: LicenseRef-Respectful-Slop-1.0-Draft
+// SPDX-License-Identifier: LicenseRef-bboxy450-Software-License-1.0-Draft
 // Project: bboxy450-harness — https://github.com/bboxy450/bboxy450-harness
 // License: https://github.com/bboxy450/bboxy450-harness/blob/main/LICENSE
 // Credit copied/adapted/translated reuse accurately; independent inspiration credit requested.
@@ -162,7 +162,7 @@ pub(super) async fn write(scan: &Scan, schema: &Value, dir: &Path) -> io::Result
             validate_fragment(&fragment)?;
             let file = proposals.join(format!("{fingerprint}.schema.json"));
             std::fs::write(&file, serde_json::to_vec_pretty(&fragment)?)?;
-            let header = "// Copyright 2026 Boxy (bboxy450) and contributors.\n// SPDX-License-Identifier: LicenseRef-Respectful-Slop-1.0-Draft\n// Project: bboxy450-harness — https://github.com/bboxy450/bboxy450-harness\n// License: https://github.com/bboxy450/bboxy450-harness/blob/main/LICENSE\n// Credit copied/adapted/translated reuse accurately; independent inspiration credit requested.\n// Policy: https://github.com/bboxy450/bboxy450-harness/blob/main/ATTRIBUTION.md\n";
+            let header = "// Copyright 2026 Boxy (bboxy450) and contributors.\n// SPDX-License-Identifier: LicenseRef-bboxy450-Software-License-1.0-Draft\n// Project: bboxy450-harness — https://github.com/bboxy450/bboxy450-harness\n// License: https://github.com/bboxy450/bboxy450-harness/blob/main/LICENSE\n// Credit copied/adapted/translated reuse accurately; independent inspiration credit requested.\n// Policy: https://github.com/bboxy450/bboxy450-harness/blob/main/ATTRIBUTION.md\n";
             // A compiling no-op is not a projector. This is deliberately a task
             // skeleton, with the exact source identity retained as JSON literals.
             std::fs::write(proposals.join(format!("{fingerprint}.rs")), format!("{header}\n// Provider: {}\nmatch record.get(\"type\").and_then(serde_json::Value::as_str) {{\n    Some({}) => {{\n        // Map to the proposed typed variant and retain unconsumed keys in ext.\n        todo!(\"implement from the attached redacted fixture\");\n    }}\n    _ => preserve_native(record),\n}}\n", json!(entry.provider), json!(entry.record_type)))?;

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright 2026 Boxy (bboxy450) and contributors.
-# SPDX-License-Identifier: LicenseRef-Respectful-Slop-1.0-Draft
+# SPDX-License-Identifier: LicenseRef-bboxy450-Software-License-1.0-Draft
 # Project: bboxy450-term — https://github.com/bboxy450/bboxy450-term
 # License: https://github.com/bboxy450/bboxy450-term/blob/main/LICENSE
 # Credit copied/adapted/translated reuse accurately; independent inspiration credit requested.
@@ -18,9 +18,9 @@ import subprocess
 import sys
 import tomllib
 
-POLICY = "Respectful Slop License 1.0-Draft"
-SPDX = "LicenseRef-Respectful-Slop-1.0-Draft"
-LICENSE_SHA256 = "07c15c9bc6b7c6ca2b8ef48c57421f4317cacc3ba6b27272dbbbc1c99013daaa"
+POLICY = "bboxy450 Software License 1.0-Draft"
+SPDX = "LicenseRef-bboxy450-Software-License-1.0-Draft"
+LICENSE_SHA256 = "8f1d16f0d3077c4c498b2bd8f6b413d00a5e6417e66348ecd1b2dcc7245679b2"
 DOCUMENTS = ("LICENSE", "NOTICE", "ATTRIBUTION.md")
 SUFFIXES = {".rs", ".py", ".sh", ".wgsl", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".css", ".html", ".c", ".h", ".cc", ".cpp", ".m", ".mm"}
 IGNORED = {".git", ".bboxy", "target", "node_modules", ".venv", "__pycache__"}

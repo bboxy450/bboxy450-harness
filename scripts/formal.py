@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright 2026 Boxy (bboxy450) and contributors.
-# SPDX-License-Identifier: LicenseRef-Respectful-Slop-1.0-Draft
+# SPDX-License-Identifier: LicenseRef-bboxy450-Software-License-1.0-Draft
 # Project: bboxy450-harness — https://github.com/bboxy450/bboxy450-harness
 # License: https://github.com/bboxy450/bboxy450-harness/blob/main/LICENSE
 # Credit copied/adapted/translated reuse accurately; independent inspiration credit requested.
@@ -298,9 +298,9 @@ def source_pins(root=ROOT):
         if hashlib.sha256(raw).hexdigest()!=pin["sha256"]:
             raise ValueError("vendored SOURCE hash mismatch; re-copy " + pin["source"])
         if (upstream / ".git").exists():
-            actual=subprocess.check_output(["git", "show", "main:"+pin["source"]],cwd=upstream)
+            actual=subprocess.check_output(["git", "show", data["revision"]+":"+pin["source"]],cwd=upstream)
             if hashlib.sha256(actual).hexdigest()!=pin["sha256"]:
-                raise ValueError("upstream main SOURCE hash changed; re-copy " + pin["source"])
+                raise ValueError("pinned upstream SOURCE hash differs; inspect " + pin["source"])
 
 
 def evidence_receipt(target, root=ROOT, *, require_clean=True):

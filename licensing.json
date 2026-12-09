@@ -7,7 +7,7 @@
   ],
   "preserved": {},
   "shared": {
-    "scripts/suite-licenses.py": "d65dfe5c3a49efae22a20917bcfb99d7e1fc32f58acfca280216d262834bf863",
-    "scripts/test-suite-licenses.py": "8d4179210d141dca87dbd4450937b1c033f20b8e9ae8d7e6a748b4a3a2adb5dc"
+    "scripts/suite-licenses.py": "79a0e155620e9ea5939d78d4d69d0f3f6788345f78860b03410e54902e7ee783",
+    "scripts/test-suite-licenses.py": "91880bd05b8c10ae520ba24ba6e353ff0d7b630a32c4f7fc4db78ca42f951ef4"
   }
 }

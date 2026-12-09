@@ -1,6 +1,7 @@
 {
   "project": "bboxy450-term",
   "canonical": "https://github.com/bboxy450/bboxy450-term",
+  "revision": "041222793a2320ffb3b5c47535996feab218b52d",
   "pins": [
     {
       "source": "scripts/formal.py",
