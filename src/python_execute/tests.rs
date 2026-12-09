@@ -173,6 +173,29 @@ impl Rig {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn python_and_brokered_commands_own_terminal_sessions() {
+    let rig = Rig::start().await;
+    let result = rig
+        .run(
+            r#"
+import os
+import sys
+
+assert os.getsid(0) == os.getpgrp() == os.getpid()
+child = await commands.run([
+    sys.executable, "-c",
+    "import os; assert os.getsid(0) == os.getpgrp() == os.getpid()",
+], check=True)
+emit(child.code)
+"#,
+        )
+        .await;
+    assert_eq!(result["status"], "completed", "{result}");
+    assert_eq!(result["emitted"], json!([0]));
+    rig.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unavailable_chart_runtime_keeps_plain_python_ready() {
     let rig = Rig::start().await;
     let orientation = rig.call("python_execute_orient", json!({})).await;

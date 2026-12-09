@@ -206,6 +206,25 @@ fn check_sigchld(action: &libc::sigaction) -> io::Result<()> {
 }
 impl OwnedChild {
     pub(crate) fn spawn(mut command: Command) -> io::Result<Self> {
+        command.process_group(0);
+        Self::spawn_owned(command)
+    }
+
+    pub(crate) fn spawn_in_session(mut command: Command) -> io::Result<Self> {
+        // Piped commands need their own controlling-terminal boundary. setsid
+        // also creates the process group used by the same cancellation owner.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        Self::spawn_owned(command)
+    }
+
+    fn spawn_owned(mut command: Command) -> io::Result<Self> {
         let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
         if unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), action.as_mut_ptr()) } == -1 {
             return Err(io::Error::last_os_error());
@@ -213,7 +232,7 @@ impl OwnedChild {
         let action = unsafe { action.assume_init() };
         check_sigchld(&action)?;
         let reservation = reserve_group()?;
-        let child = command.process_group(0).kill_on_drop(true).spawn()?;
+        let child = command.kill_on_drop(true).spawn()?;
         let pgid = child.id().expect("new child is waitable");
         Ok(Self {
             group: OwnedGroup::new(pgid, reservation),

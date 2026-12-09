@@ -7480,6 +7480,7 @@ pub fn corpus() -> Vec<(Model, &'static str)> {
         (python_execution::model(4), "safety"),
         (python_execution::model(5), "safety"),
         (python_execution::model(6), "safety"),
+        (python_execution::model(7), "safety"),
         (python_execution::bounded_wait(0), "pass"),
         (python_execution::bounded_wait(1), "safety"),
         (python_execution::bounded_wait(2), "safety"),

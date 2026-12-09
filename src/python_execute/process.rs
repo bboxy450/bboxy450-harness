@@ -73,7 +73,7 @@ impl Service {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = crate::process::OwnedChild::spawn(command).map_err(|e| {
+        let mut child = crate::process::OwnedChild::spawn_in_session(command).map_err(|e| {
             fault(
                 "command_unavailable",
                 &self

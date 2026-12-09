@@ -1338,6 +1338,11 @@ expected = "safety"
 frontend = "project"
 
 [[model]]
+name = "BrokenHarnessPythonExecutionSharedTerminal"
+expected = "safety"
+frontend = "project"
+
+[[model]]
 name = "HarnessPythonSqlColdStart"
 expected = "pass"
 frontend = "project"

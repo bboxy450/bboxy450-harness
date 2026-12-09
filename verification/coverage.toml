@@ -196,6 +196,7 @@ models = [
     "BrokenHarnessPythonExecutionCancel",
     "BrokenHarnessPythonExecutionAdmission",
     "BrokenHarnessPythonExecutionRetarget",
+    "BrokenHarnessPythonExecutionSharedTerminal",
     "HarnessPythonWait",
     "HarnessPythonCompletionWake",
     "BrokenHarnessPythonCompletionWakeDuplicate",

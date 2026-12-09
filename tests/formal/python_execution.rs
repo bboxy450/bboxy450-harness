@@ -16,8 +16,9 @@ pub(super) fn model(control: u8) -> Model {
         "PythonExecutionCancel",
         "PythonExecutionAdmission",
         "PythonExecutionRetarget",
+        "PythonExecutionSharedTerminal",
     ][control as usize];
-    let mut m = base::<15>(
+    let mut m = base::<17>(
         suffix,
         control > 0,
         &[
@@ -36,6 +37,8 @@ pub(super) fn model(control: u8) -> Model {
             ("after_retirement_dispatch", 1, 0),
             ("complete_admission", 1, 0),
             ("cross_scope_effect", 1, 0),
+            ("shared_terminal", 1, 0),
+            ("seat_hung_up", 1, 0),
         ],
     );
     act(
@@ -60,8 +63,15 @@ pub(super) fn model(control: u8) -> Model {
         &mut m,
         "StartOwnedChild",
         all([eq(0, 1), eq(11, 0), Var(2).eq(Var(1))]),
-        &[(0, Int(2)), (7, Int(1))],
+        &[(0, Int(2)), (7, Int(1)), (15, Int(i64::from(control == 7)))],
     );
+    act(
+        &mut m,
+        "CommandHangsUpSharedTerminal",
+        all([eq(0, 2), eq(7, 1), eq(15, 1), eq(16, 0)]),
+        &[(16, Int(1))],
+    );
+    safe(&mut m, "CommandCannotHangUpSeatTerminal", eq(16, 0));
     act(
         &mut m,
         "NestedDispatch",
