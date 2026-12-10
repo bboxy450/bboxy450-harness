@@ -44,10 +44,9 @@ const CALLS: usize = 4096;
 /// A run's card lists at most this many calls and edits.
 const STEPS: usize = 24;
 const SOURCE: usize = 1024 * 1024;
-/// A run may take a day. Its default is an hour: long enough for a build or a
-/// sweep, and a runaway script still ends.
 const TIMEOUT: u64 = 24 * 60 * 60 * 1000;
-const DEFAULT_TIMEOUT: u64 = 60 * 60 * 1000;
+const DEFAULT_TIMEOUT: u64 = 10 * 60 * 60 * 1000;
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const CALLBACKS_PER_RUN: usize = 8;
 /// MCP requests wait at most 25 seconds, below the usual 30-second client deadline.
 /// The execution itself keeps its independent durable wall deadline.
@@ -660,13 +659,15 @@ impl Service {
         let current = run.clone();
         let started = std::time::Instant::now();
         let task = bbt_rt::handle().spawn(async move {
-            let result = service
-                .drive(
-                    &current,
-                    args.get("inputs").cloned().unwrap_or_else(|| json!({})),
-                    timeout,
-                )
-                .await;
+            let drive = service.drive(
+                &current,
+                args.get("inputs").cloned().unwrap_or_else(|| json!({})),
+                timeout,
+            );
+            let result = tokio::select! { biased;
+                result = drive => result,
+                () = service.progress_wakes(&current, PROGRESS_INTERVAL), if service.0.completion.is_some() => unreachable!(),
+            };
             let was_cancelled = current.cancel.is_cancelled();
             // Retire callback admission on every terminal outcome. A delayed
             // socket or a copied token cannot reopen a completed execution.
@@ -955,7 +956,7 @@ impl Service {
                     result["completion_wake"] = json!("pending");
                     result["hints"] = json!([{
                         "kind":"completion_wake",
-                        "reason":"End this turn and wait for the completion wake. It will include the execution ID, exit status and output tail."
+                        "reason":"Long runs report progress every 30 minutes. End this turn and wait for a wake. It will include the execution ID, exit status and output tail."
                     }]);
                 }
                 Ok(false) => {

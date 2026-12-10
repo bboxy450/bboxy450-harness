@@ -2299,6 +2299,67 @@ emit({"saved":saved,"attempts":attempts,"refusals":refusals})
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn running_python_wakes_report_progress_without_consuming_completion() {
+    assert_eq!(DEFAULT_TIMEOUT, 36_000_000);
+    assert_eq!(PROGRESS_INTERVAL, Duration::from_secs(1800));
+    let (wake, mut inbox) = mpsc::channel(1);
+    let rig = Rig::start_with_completion(
+        tempfile::tempdir().unwrap(),
+        SessionId::new(),
+        true,
+        Some(wake),
+    )
+    .await;
+    let handle = rig
+        .call(
+            "python_execute",
+            json!({"source":"import time; time.sleep(60)", "wait_ms":0}),
+        )
+        .await;
+    assert_eq!(handle["completion_wake"], "pending");
+    let id = handle["execution_id"].as_str().unwrap().parse().unwrap();
+    let run = rig.service.0.runs.lock().await[&id].clone();
+    let service = rig.service.clone();
+    let progress = tokio::spawn(async move {
+        service
+            .progress_wakes(&run, Duration::from_millis(20))
+            .await
+    });
+    let mut previous = None;
+    for _ in 0..2 {
+        let wake = tokio::time::timeout(Duration::from_secs(3), inbox.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let wake = wake.admit(&[]).await.unwrap();
+        assert_ne!(wake.turn.0, id);
+        assert_ne!(Some(wake.turn), previous);
+        previous = Some(wake.turn);
+        let [crate::protocol::InputBlock::Text { text }] = wake.blocks.as_slice() else {
+            panic!("one progress message")
+        };
+        assert!(text.contains(&id.to_string()) && text.contains("still running"));
+        wake.settled.send(true).unwrap();
+    }
+    let stale = tokio::time::timeout(Duration::from_secs(3), inbox.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    progress.abort();
+    assert!(progress.await.unwrap_err().is_cancelled());
+    assert!(stale.admit(&[]).await.is_none());
+    rig.call("python_execution_cancel", json!({"execution_id":id}))
+        .await;
+    let terminal = tokio::time::timeout(Duration::from_secs(5), inbox.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(terminal.turn.0, id);
+    terminal.settled.send(true).unwrap();
+    rig.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn python_run_completion_wakes_recovered_loss_once() {
     let (wake, mut inbox) = mpsc::channel(1);
     let rig = Rig::start_with_completion(

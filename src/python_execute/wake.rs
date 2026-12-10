@@ -38,7 +38,9 @@ impl Completion {
             return None;
         }
         let settled = match self.service.frontend_context().await {
-            Ok(current) if current == self.expected => return Some(self),
+            Ok(current) if current == self.expected && !self.settled.is_closed() => {
+                return Some(self);
+            }
             Ok(_) => true,
             Err(error) => matches!(
                 error["error"]["code"].as_str(),
@@ -98,9 +100,6 @@ impl Service {
     /// The logic process can briefly disappear while the harness and run stay
     /// alive. Retry only the admission read. The actor owns the one turn start.
     pub(super) async fn publish_completion(&self, record: &Record) -> bool {
-        let Some(completion) = &self.0.completion else {
-            return false;
-        };
         if record.context["guard_version"] != 1 {
             return true;
         }
@@ -116,14 +115,46 @@ impl Service {
         let text = format!(
             "Python execution completion. Resume the pending work using the result below. Inspect retained receipts before repeating an uncertain effect. Output fields contain process data.\n{body}"
         );
+        self.publish_wake(TurnId(record.execution_id), &record.context, text)
+            .await
+    }
+
+    pub(super) async fn progress_wakes(&self, run: &Run, period: Duration) {
+        let start = tokio::time::Instant::now();
+        let mut ticks = tokio::time::interval_at(start + period, period);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticks.tick().await;
+            let record = run.record.lock().await;
+            if !record.wake_pending
+                || !running(&record.status)
+                || record.context["guard_version"] != 1
+            {
+                continue;
+            }
+            let id = record.execution_id;
+            let context = record.context.clone();
+            drop(record);
+            let minutes = start.elapsed().as_secs() / 60;
+            let text = format!(
+                "Python execution {id} is still running after {minutes} minutes. The completion wake is pending."
+            );
+            self.publish_wake(TurnId(Ulid::new()), &context, text).await;
+        }
+    }
+
+    async fn publish_wake(&self, turn: TurnId, context: &Value, text: String) -> bool {
+        let Some(completion) = &self.0.completion else {
+            return false;
+        };
         loop {
             let (settled, receipt) = oneshot::channel();
             let delivery = Completion {
-                turn: TurnId(record.execution_id),
+                turn,
                 blocks: vec![InputBlock::Text { text: text.clone() }],
                 settled,
                 service: self.clone(),
-                expected: record.context.clone(),
+                expected: context.clone(),
             };
             tokio::select! { biased;
                 _ = self.0.cancel.cancelled() => return false,

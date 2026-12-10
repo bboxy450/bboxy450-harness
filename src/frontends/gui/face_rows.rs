@@ -1468,7 +1468,7 @@ impl Preparer {
             f::head(
                 f::Head {
                     key: format!("toolhead/{id}"),
-                    tool_kind: d.kind,
+                    tool_kind: if python.is_some() { "other" } else { d.kind },
                     verb: d.verb.clone(),
                     target: d.target.clone(),
                     mono: d.mono,

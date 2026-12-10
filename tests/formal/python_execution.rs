@@ -681,6 +681,12 @@ pub(super) fn completion_wake(broken: bool) -> Model {
                 &[(run, Int(outcome))],
             );
         }
+        act(
+            &mut m,
+            &format!("RunningProgress{label}"),
+            all([eq(run, 1), eq(4, 1), eq(5, 1).negate(), eq(6, 0)]),
+            &[(6, Int(1))],
+        );
         let start = m.actions.len();
         act(
             &mut m,
