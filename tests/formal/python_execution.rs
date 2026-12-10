@@ -724,6 +724,8 @@ pub(super) fn completion_wake(broken: bool) -> Model {
             &format!("WakeAtMostOnce{label}"),
             Var(starts).le(Int(1)),
         );
+        // After admission the receipt is processed independently of other turns.
+        m.weak_fair.push(vec![settle]);
         m.strong_fair.push(vec![start]);
         progress(
             &mut m,
