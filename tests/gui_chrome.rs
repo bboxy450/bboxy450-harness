@@ -89,6 +89,75 @@ fn style(n: &Layout) -> Option<&bbt_ui::ResolvedStyle> {
         _ => n.children.iter().find_map(style),
     }
 }
+#[test]
+fn the_addressed_input_uses_the_harness_send_appearance_and_a_touch_target() {
+    use bbt_ui::{
+        Context, Density, Theme, components as c,
+        modules::composer::{Address, Composer},
+    };
+    use bbt_ui_model::layout::{Rect, TextMeasure, TextStyle};
+
+    struct Metrics;
+    impl TextMeasure for Metrics {
+        fn width(&self, text: &str, style: &TextStyle) -> f32 {
+            text.chars().count() as f32 * style.size * 0.5
+        }
+    }
+    impl c::Measure for Metrics {
+        fn font_metrics(&self, style: &TextStyle) -> [f32; 2] {
+            [style.size * 0.8, style.size * 0.2]
+        }
+    }
+
+    let ctx = Context::new(Theme::Dark, Density::Comfortable);
+    let bounds = Rect::new(0., 0., 320., 0.);
+    for draft in ["", "A message"] {
+        let view = Composer {
+            to: vec![Address {
+                label: "Fixture Seat".into(),
+                ..Default::default()
+            }],
+            text: draft.into(),
+            focus: true,
+            ..Default::default()
+        };
+        let phase = face::ComposerPhase {
+            focused: true,
+            ..Default::default()
+        };
+        let harness = face::composer(
+            &view,
+            phase,
+            ctx,
+            bounds.w,
+            1.,
+            &Metrics,
+            &mut Clock::settled(),
+        )
+        .unwrap()
+        .layout(bounds, ctx, &Metrics)
+        .unwrap();
+        let phone = face::message_input(&view, ctx, bounds.w, &Metrics)
+            .unwrap()
+            .layout(bounds, ctx, &Metrics)
+            .unwrap();
+        let target = find(&phone, "composer/send").unwrap();
+        let original = find(&harness, "composer/send").unwrap();
+        let visual = find(target, "composer/send/visual").unwrap();
+        assert_eq!([target.rect.w, target.rect.h], [44., 44.]);
+        assert_eq!(
+            [visual.rect.w, visual.rect.h],
+            [original.rect.w, original.rect.h]
+        );
+        assert_eq!(style(visual).unwrap().fill, style(original).unwrap().fill);
+        assert_eq!(style(visual).unwrap().radii, style(original).unwrap().radii);
+        assert!(find(&phone, "composer/cancel").is_some());
+        assert!(find(&phone, "composer/recipient").is_some());
+        assert!(find(&phone, "composer/attach").is_none());
+        assert!(find(&phone, "composer/priority").is_none());
+    }
+}
+
 fn composer_rim(l: &Layout) -> bbt_ui::Rim {
     style(find(l, "composer").expect("composer"))
         .expect("a box")

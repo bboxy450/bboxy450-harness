@@ -2475,6 +2475,34 @@ pub fn swell_envelope(p: f32) -> f32 {
     }
 }
 
+#[derive(Clone, Copy)]
+enum InputBar {
+    Harness { zoom: f32 },
+    Message,
+}
+
+/// The harness input bar with a fixed recipient, regular Send and Cancel,
+/// and touch hit targets. Routing remains with the host.
+pub fn message_input(
+    view: &ui::modules::composer::Composer,
+    ctx: ui::Context,
+    width: f32,
+    m: &dyn c::Measure,
+) -> Result<c::Element, String> {
+    render_input(
+        view,
+        ComposerPhase {
+            focused: view.focus,
+            ..Default::default()
+        },
+        ctx,
+        width,
+        m,
+        &mut Clock::settled(),
+        InputBar::Message,
+    )
+}
+
 /// The composer: one rounded box with the draft, two quiet chips, a state hint and the round
 /// send button. Translated from harness.js composer() and lab.css .hx-comp/.hx-box/.hx-send
 /// (bboxy450-term lab/web, harness-spec.md; https://github.com/bboxy450/bboxy450-term/blob/main/ATTRIBUTION.md).
@@ -2500,6 +2528,18 @@ pub fn composer(
     m: &dyn c::Measure,
     anim: &mut Clock,
 ) -> Result<c::Element, String> {
+    render_input(view, phase, ctx, width, m, anim, InputBar::Harness { zoom })
+}
+
+fn render_input(
+    view: &ui::modules::composer::Composer,
+    phase: ComposerPhase,
+    ctx: ui::Context,
+    width: f32,
+    m: &dyn c::Measure,
+    anim: &mut Clock,
+    bar: InputBar,
+) -> Result<c::Element, String> {
     use ComposerState as S;
     use bbt_ui::widgets::text_area::TextArea;
     use bbt_ui_model::layout::Rect;
@@ -2510,17 +2550,21 @@ pub fn composer(
         focused,
         swell,
     } = phase;
-    let zoom = if zoom.is_finite() && zoom > 0. {
-        zoom
-    } else {
-        1.
+    let message = matches!(bar, InputBar::Message);
+    let zoom = match bar {
+        InputBar::Harness { zoom } if zoom.is_finite() && zoom > 0. => zoom,
+        _ => 1.,
     };
     let line_h = 20. * zoom;
     const MAX_LINES: f32 = 8.;
     let ink = ink(ctx);
     let has_text = !view.text.is_empty();
     let state = ComposerState::of(live, ask, has_text, focused);
-    let box_w = (width - 24.).clamp(1., 860.);
+    let box_w = if message {
+        width.max(1.)
+    } else {
+        (width - 24.).clamp(1., 860.)
+    };
     let side = ((width - box_w) / 2.).max(0.);
     let inner = (box_w - 22.).max(1.);
     let empty = !has_text && view.edit.as_ref().is_none_or(|e| e.preedit.is_none());
@@ -2549,14 +2593,18 @@ pub fn composer(
     } else {
         alpha(ink.dim, 0.7)
     };
+    let placeholder = match (bar, state) {
+        (InputBar::Message, _) => view.to.first().map_or_else(
+            || "Write a message".to_owned(),
+            |to| format!("Message {}", to.label),
+        ),
+        (_, S::Run) => "Queue a follow-up…".into(),
+        (_, S::Ask) => "Answer the approval above".into(),
+        _ => "Ask bboxy, @ a file, / a command".into(),
+    };
     let mut body = TextArea {
         value: view.text.clone(),
-        placeholder: match state {
-            S::Run => "Queue a follow-up…",
-            S::Ask => "Answer the approval above",
-            _ => "Ask bboxy, @ a file, / a command",
-        }
-        .into(),
+        placeholder,
         style: ui::Text {
             size: Some(13. * zoom),
             paint: paint(if empty { ph_ink } else { ink.fg }),
@@ -2575,7 +2623,12 @@ pub fn composer(
     // Grow with the draft up to MAX_LINES, then scroll so the caret stays in view. The box
     // height tweens over 160 ms; the caret stays in view at every intermediate height.
     let measured = body.layout(Rect::new(0., 0., inner, 0.), ctx, m)?;
-    let target_h = measured.rect.h.clamp(line_h, line_h * MAX_LINES);
+    let target_h = if message {
+        view.body_height.unwrap_or(line_h * 2.)
+    } else {
+        measured.rect.h
+    }
+    .clamp(line_h, line_h * MAX_LINES);
     let height = anim.tween("composer/height", target_h, 160., Ease::Out);
     fn caret(n: &c::Layout) -> Option<Rect> {
         if matches!(&n.kind, c::LayoutKind::Named(k) if k == "composer/text/caret") {
@@ -2613,28 +2666,44 @@ pub fn composer(
             ),
         )
     };
-    let mut tools = vec![
-        fixed(chip("composer/attach", "@ context")),
-        fixed(chip("composer/priority", "queue")),
-        spacer(),
-    ];
-    let hint = match state {
-        S::Run if has_text => "⏎ queue · esc interrupt",
-        S::Run => "esc interrupt",
-        S::Typing => "⏎ send · ⇧⏎ newline",
-        S::Ask => "1 allow · 2 always · 3 deny",
-        S::Idle | S::Focus => "",
-    };
-    if !hint.is_empty() {
-        let color = if state == S::Ask {
-            ink.ask
-        } else {
-            alpha(ink.dim, 0.7)
+    let mut tools = vec![];
+    if message {
+        let mut cancel = frame(
+            Frame {
+                row: true,
+                padding: [0., 8., 0., 8.],
+                ..Default::default()
+            },
+            vec![fixed(line("Cancel", 13., 400, ink.dim, false))],
+        );
+        if let c::Element::Box(b) = &mut cancel {
+            b.style.overrides.height = Some(ui::Length::Px(44.));
+        }
+        tools.extend([fixed(named("composer/cancel", cancel)), spacer()]);
+    } else {
+        tools.extend([
+            fixed(chip("composer/attach", "@ context")),
+            fixed(chip("composer/priority", "queue")),
+            spacer(),
+        ]);
+        let hint = match state {
+            S::Run if has_text => "⏎ queue · esc interrupt",
+            S::Run => "esc interrupt",
+            S::Typing => "⏎ send · ⇧⏎ newline",
+            S::Ask => "1 allow · 2 always · 3 deny",
+            S::Idle | S::Focus => "",
         };
-        tools.push(fixed(named(
-            "composer/hint",
-            line(hint, 10.5 * zoom, 400, color, false),
-        )));
+        if !hint.is_empty() {
+            let color = if state == S::Ask {
+                ink.ask
+            } else {
+                alpha(ink.dim, 0.7)
+            };
+            tools.push(fixed(named(
+                "composer/hint",
+                line(hint, 10.5 * zoom, 400, color, false),
+            )));
+        }
     }
     // .hx-send: a 26 px circle. Empty: card-hi with a dim arrow; with text: seat with an
     // on-accent arrow and a glow; running and empty: a stop square on a hairline inset.
@@ -2690,6 +2759,16 @@ pub fn composer(
             });
         }
     }
+    if message {
+        // The visible arrow stays 26 px. The surrounding 44 pt target is only for touch.
+        send = frame(
+            Frame {
+                padding: [9.; 4],
+                ..Default::default()
+            },
+            vec![fixed(named("composer/send/visual", send))],
+        );
+    }
     tools.push(fixed(named("composer/send", send)));
     let mut kids = vec![];
     if let Some(n) = view.notice.as_ref().filter(|n| n.kind != "sent") {
@@ -2699,10 +2778,28 @@ pub fn composer(
         )));
     }
     // Zero-height address slot: routing stays in the draft model, the row is not shown.
-    kids.push(c::Item {
-        element: named("composer/address", c::Element::Spacer),
-        extent: c::Extent::Fixed(0.),
-    });
+    if message && let Some(to) = view.to.first() {
+        kids.push(fixed(named(
+            "composer/address",
+            frame(
+                Frame {
+                    row: true,
+                    gap: 6.,
+                    padding: [0., 0., 6., 0.],
+                    ..Default::default()
+                },
+                vec![
+                    fixed(line("To", 12., 400, ink.dim, false)),
+                    fixed(chip("composer/recipient", &to.label)),
+                ],
+            ),
+        )));
+    } else {
+        kids.push(c::Item {
+            element: named("composer/address", c::Element::Spacer),
+            extent: c::Extent::Fixed(0.),
+        });
+    }
     kids.push(fixed(viewport));
     // The tools row sits 6 px under the draft (.hx-tools margin-top).
     kids.push(fixed(frame(
