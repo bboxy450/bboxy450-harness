@@ -745,7 +745,8 @@ impl Documents {
         }
         if let Some(preparation) = &self.image_preparation
             && (parse || doc.prepared_images.is_none())
-            && doc.stream.document().source.contains("![")
+            && (doc.stream.document().source.contains("![")
+                || doc.stream.document().source.contains("](artifact:"))
         {
             let mut markdown = doc.stream.document().clone();
             doc.images = (preparation.0)(&mut markdown);
