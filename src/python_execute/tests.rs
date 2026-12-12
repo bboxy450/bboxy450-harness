@@ -1902,6 +1902,54 @@ os.remove(os.path.join(sessions, "SQLB.jsonl"))
     rig.close().await;
 }
 
+// `servitor` is the one Python name for the servitor toolkit: new writes the kit's files and
+// never overwrites; build stores nothing when the compile fails. A scripted server stands in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn servitor_new_writes_a_kit_once_and_a_failed_build_stores_nothing() {
+    let rig = Rig::start().await;
+    let value = rig
+        .call(
+            "python_execute",
+            json!({"source":r#"
+import tempfile
+class Fake:
+    def __init__(self): self.calls = []
+    def servitor_orient(self): return {"guide": "Servitors guide"}
+    def servitor_new(self, name, kit):
+        self.calls.append(("new", name, kit))
+        return {"files": [{"path": f"{name}/Cargo.toml", "text": "not a manifest cargo accepts"},
+                          {"path": f"{name}/src/lib.rs", "text": "// " + kit}]}
+    def artifact_store(self, **arguments):
+        self.calls.append(("store", arguments)); return {"id": "A", "revision": 1}
+fake = Fake()
+root = os.path.join(tempfile.mkdtemp(), "clock")
+made = servitor.new("clock", kit="sim", path=root, server=fake)
+first = open(os.path.join(root, "src/lib.rs")).read()
+try:
+    servitor.new("clock", kit="game", path=root, server=fake); again = "overwrote"
+except FileExistsError:
+    again = "refused"
+try:
+    servitor.build(root, server=fake); built = "stored"
+except (RuntimeError, ValueError) as error:
+    built = str(error).splitlines()[0]
+shutil.rmtree(os.path.dirname(root))
+{"made": made == root, "first": first, "again": again, "kept": first == "// sim", "built": built,
+ "calls": [c[0] for c in fake.calls], "guide": servitor.orient(server=fake)}
+"#}),
+        )
+        .await;
+    assert_eq!(value["status"], "completed", "{value}");
+    let out = &value["result"];
+    assert_eq!(out["made"], true);
+    assert_eq!(out["again"], "refused");
+    assert_eq!(out["kept"], true);
+    assert_eq!(out["calls"], json!(["new", "new"]), "a failed build never reaches the store");
+    assert!(out["built"].as_str().unwrap().contains("Cargo.toml has no package name"), "{out}");
+    assert_eq!(out["guide"], "Servitors guide");
+    rig.close().await;
+}
+
 // The four invariants as checks over tool results, and the one close-out. Pure data
 // in, findings out; a scripted server stands in for the mux. The control is the same
 // stalled task with its owner alive: the finding must then be absent.

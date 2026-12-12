@@ -1590,6 +1590,72 @@ class Ios:
         return Data(_objects({"url": url, "pane": opened.get("pane")}))
 
 
+class Servitor:
+    """Build anything interactive or remote as a servitor: one WASM file with one named job.
+
+        path = servitor.new("clock", kit="game")     # game, screen, sim, cad, worker
+        built = servitor.build(path)                 # compile, store; {id, revision, play, wasm, bytes}
+        print(built.play)                            # [Play clock](artifact:ID:REVISION)
+        built = servitor.build(path, update=built)   # the same artifact, next revision
+
+    `servitor.orient()` is the guide. A failed build raises and stores nothing, so the
+    last working revision stays playable.
+    """
+    TARGET = "wasm32-unknown-unknown"
+
+    def __init__(self, server=None):
+        self._server = server
+
+    def _tools(self, server):
+        return server or self._server or bboxy
+
+    def orient(self, server=None):
+        """The guide: what a servitor is, what it is written against, where it runs."""
+        return Text(self._tools(server).servitor_orient()["guide"])
+
+    def new(self, name, kit="game", path=None, server=None):
+        """Write a new servitor crate from a kit and return its directory. Never overwrites."""
+        made = self._tools(server).servitor_new(name=name, kit=kit)
+        root = os.fspath(path) if path else name
+        os.mkdir(root)  # FileExistsError when anything is already there
+        for entry in made["files"]:
+            target = os.path.join(root, entry["path"].split("/", 1)[1])
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "x", encoding="utf-8") as out:
+                out.write(entry["text"])
+        return root
+
+    def build(self, path, update=None, server=None):
+        """Compile the crate at `path` and store its cartridge. `update` is an earlier
+        result (or {id, revision}): the same artifact moves to its next revision."""
+        path = os.fspath(path)
+        manifest = open(os.path.join(path, "Cargo.toml"), encoding="utf-8").read()
+        found = re.search(r'^name\s*=\s*"([^"]+)"', manifest, re.M)
+        if not found:
+            raise ValueError(f"{path}/Cargo.toml has no package name")
+        name = found.group(1)
+        built = sh(f"cargo build --release --target {self.TARGET} --target-dir target", cwd=path)
+        if not built.ok:
+            hint = (f"\nthe {self.TARGET} target is missing: rustup target add {self.TARGET}"
+                    if "target may not be installed" in built.err or "can't find crate for `core`" in built.err else "")
+            raise RuntimeError(f"servitor build failed; nothing was stored\n{built.err.rstrip()}{hint}")
+        wasm = os.path.join(path, "target", self.TARGET, "release", name.replace("-", "_") + ".wasm")
+        if not os.path.isfile(wasm):
+            raise RuntimeError(f'{wasm} was not produced: the crate needs [lib] crate-type = ["cdylib"]')
+        tools_ = self._tools(server)
+        if update is None:
+            saved = tools_.artifact_store(media_type="application/wasm", source_path=wasm)
+        else:
+            saved = tools_.artifact_update(id=update["id"], expected_revision=update["revision"], source_path=wasm)
+        return Data(_objects({
+            "id": saved["id"], "revision": saved["revision"], "name": name, "wasm": wasm,
+            "bytes": os.path.getsize(wasm),
+            "play": f"[Play {name}](artifact:{saved['id']}:{saved['revision']})",
+            "follow": f"[Play {name}](artifact:{saved['id']})",
+            "say": "Put the play link on its own line; say its job, how to watch it and how to dismiss it.",
+        }))
+
+
 mcp = MCP()
 tools = mcp
 # The host's own tools are plain functions: `await bboxy.orient()`.
@@ -1602,6 +1668,7 @@ sql = Sql(os.path.dirname(os.path.dirname(os.path.dirname(_launch["state"]))), _
           os.path.basename(os.path.dirname(os.path.dirname(_launch["state"]))))
 swarm = Swarm()
 ios = Ios()
+servitor = Servitor()
 inputs = _objects(_launch.get("inputs", {}))
 execution = _objects({**_launch["context"], "execution_id": _execution})
 workspace = execution.get("workspace")
