@@ -1617,12 +1617,20 @@ class Servitor:
         """Write a new servitor crate from a kit and return its directory. Never overwrites."""
         made = self._tools(server).servitor_new(name=name, kit=kit)
         root = os.fspath(path) if path else name
-        os.mkdir(root)  # FileExistsError when anything is already there
+        files = {}
         for entry in made["files"]:
-            target = os.path.join(root, entry["path"].split("/", 1)[1])
+            prefix, *parts = entry["path"].split("/")
+            if prefix != name or not parts or any(p in ("", ".", "..") for p in parts):
+                raise ValueError("invalid servitor template path")
+            target = os.path.join(root, *parts)
+            if target in files:
+                raise ValueError("duplicate servitor template path")
+            files[target] = entry["text"]
+        os.mkdir(root)  # FileExistsError when anything is already there
+        for target, text in files.items():
             os.makedirs(os.path.dirname(target), exist_ok=True)
             with open(target, "x", encoding="utf-8") as out:
-                out.write(entry["text"])
+                out.write(text)
         return root
 
     def build(self, path, update=None, server=None):
@@ -1634,14 +1642,24 @@ class Servitor:
         if not found:
             raise ValueError(f"{path}/Cargo.toml has no package name")
         name = found.group(1)
-        built = sh(f"cargo build --release --target {self.TARGET} --target-dir target", cwd=path)
+        built = sh(f"cargo build --lib --release --target {self.TARGET} --target-dir target "
+                   "--message-format=json-render-diagnostics", cwd=path)
         if not built.ok:
             hint = (f"\nthe {self.TARGET} target is missing: rustup target add {self.TARGET}"
                     if "target may not be installed" in built.err or "can't find crate for `core`" in built.err else "")
             raise RuntimeError(f"servitor build failed; nothing was stored\n{built.err.rstrip()}{hint}")
-        wasm = os.path.join(path, "target", self.TARGET, "release", name.replace("-", "_") + ".wasm")
-        if not os.path.isfile(wasm):
-            raise RuntimeError(f'{wasm} was not produced: the crate needs [lib] crate-type = ["cdylib"]')
+        # A previous .wasm can survive a manifest change. Only use this build's output.
+        manifest_path = os.path.realpath(os.path.join(path, "Cargo.toml"))
+        outputs = []
+        for line in built.out.splitlines():
+            event = json.loads(line)
+            if (event.get("reason") == "compiler-artifact"
+                    and os.path.realpath(event["manifest_path"]) == manifest_path
+                    and "cdylib" in event["target"]["crate_types"]):
+                outputs.extend(file for file in event["filenames"] if file.endswith(".wasm"))
+        if len(outputs) != 1 or not os.path.isfile(outputs[0]):
+            raise RuntimeError("expected one cdylib WASM output; nothing was stored")
+        wasm = outputs[0]
         tools_ = self._tools(server)
         if update is None:
             saved = tools_.artifact_store(media_type="application/wasm", source_path=wasm)

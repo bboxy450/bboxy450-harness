@@ -1923,6 +1923,15 @@ class Fake:
         self.calls.append(("store", arguments)); return {"id": "A", "revision": 1}
 fake = Fake()
 root = os.path.join(tempfile.mkdtemp(), "clock")
+class Invalid:
+    def servitor_new(self, name, kit):
+        return {"files": [{"path": "clock/../outside", "text": "invalid"}]}
+try:
+    servitor.new("clock", path=root, server=Invalid())
+except ValueError as error:
+    assert "template path" in str(error) and not os.path.exists(root)
+else:
+    raise AssertionError("invalid kit path accepted")
 made = servitor.new("clock", kit="sim", path=root, server=fake)
 first = open(os.path.join(root, "src/lib.rs")).read()
 try:
