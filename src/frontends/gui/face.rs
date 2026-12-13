@@ -2551,6 +2551,10 @@ fn render_input(
         swell,
     } = phase;
     let message = matches!(bar, InputBar::Message);
+    let field = view
+        .to
+        .first()
+        .filter(|to| message && matches!(to.kind.as_str(), "rename" | "answer"));
     let zoom = match bar {
         InputBar::Harness { zoom } if zoom.is_finite() && zoom > 0. => zoom,
         _ => 1.,
@@ -2593,14 +2597,18 @@ fn render_input(
     } else {
         alpha(ink.dim, 0.7)
     };
-    let placeholder = match (bar, state) {
-        (InputBar::Message, _) => view.to.first().map_or_else(
-            || "Write a message".to_owned(),
-            |to| format!("Message {}", to.label),
-        ),
-        (_, S::Run) => "Queue a follow-up…".into(),
-        (_, S::Ask) => "Answer the approval above".into(),
-        _ => "Ask bboxy, @ a file, / a command".into(),
+    let placeholder = if let Some(field) = field {
+        field.label.clone()
+    } else {
+        match (bar, state) {
+            (InputBar::Message, _) => view.to.first().map_or_else(
+                || "Write a message".to_owned(),
+                |to| format!("Message {}", to.label),
+            ),
+            (_, S::Run) => "Queue a follow-up…".into(),
+            (_, S::Ask) => "Answer the approval above".into(),
+            _ => "Ask bboxy, @ a file, / a command".into(),
+        }
     };
     let mut body = TextArea {
         value: view.text.clone(),
@@ -2693,7 +2701,9 @@ fn render_input(
             S::Ask => "1 allow · 2 always · 3 deny",
             S::Idle | S::Focus => "",
         };
-        if !hint.is_empty() {
+        if !hint.is_empty()
+            && (!cfg!(any(target_os = "ios", target_os = "macos")) || width >= 460. * zoom.max(1.))
+        {
             let color = if state == S::Ask {
                 ink.ask
             } else {
@@ -2769,6 +2779,22 @@ fn render_input(
             vec![fixed(named("composer/send/visual", send))],
         );
     }
+    // Hosts paint the live meter here without rebuilding the text layout.
+    if cfg!(any(target_os = "ios", target_os = "macos")) {
+        tools.push(c::Item {
+            element: named(
+                "composer/mic",
+                frame(
+                    Frame {
+                        padding: [13., 0., 13., 0.],
+                        ..Default::default()
+                    },
+                    vec![],
+                ),
+            ),
+            extent: c::Extent::Fixed(44.),
+        });
+    }
     tools.push(fixed(named("composer/send", send)));
     let mut kids = vec![];
     if let Some(n) = view.notice.as_ref().filter(|n| n.kind != "sent") {
@@ -2789,7 +2815,13 @@ fn render_input(
                     ..Default::default()
                 },
                 vec![
-                    fixed(line("To", 12., 400, ink.dim, false)),
+                    fixed(line(
+                        if field.is_some() { "Edit" } else { "To" },
+                        12.,
+                        400,
+                        ink.dim,
+                        false,
+                    )),
                     fixed(chip("composer/recipient", &to.label)),
                 ],
             ),
