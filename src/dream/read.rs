@@ -559,15 +559,18 @@ fn selected_logs(input: &Dir, m: &w::Input, b: &mut Budget) -> Result<BundleLogs
         let mut eof = false;
         let mut count = b.counters.envelopes;
         loop {
-            // This is a finite continuation, not a whole-log work unit. Each
-            // boundary performs at most64 chunks/preflights/typed records and
-            // yields after400us, under the unchanged outer1ms/9ms Budget guard.
+            // Keep large preflights and typed decodes in separate paid units.
+            // Small records still batch for up to 64 steps or 400 microseconds.
             b.unit(|| {
                 let started = cpu_ns();
                 if control.observe_interval(started, started) == u64::MAX {
                     return Err(c::Code::ResourceLimit);
                 }
-                for _ in 0..64 {
+                for step in 0..64 {
+                    let large = line.len() >= reader.capacity() && line.last() == Some(&b'\n');
+                    if large && step != 0 {
+                        break;
+                    }
                     if let Some(parsed_shape) = shape.take() {
                         if count >= 65536 {
                             return Err(c::Code::ResourceLimit);
@@ -624,7 +627,7 @@ fn selected_logs(input: &Dir, m: &w::Input, b: &mut Budget) -> Result<BundleLogs
                         line.extend_from_slice(&available[..n]);
                         reader.consume(n);
                     }
-                    if control.observe_interval(started, cpu_ns()) >= 400_000 {
+                    if control.observe_interval(started, cpu_ns()) >= 400_000 || large {
                         break;
                     }
                 }
@@ -861,7 +864,10 @@ impl ProofClock {
 impl Drop for ProofClock {
     fn drop(&mut self) {
         if Rc::strong_count(&self.helper_summary) == 1 {
-            self.helper_summary.borrow().emit();
+            let summary = self.helper_summary.borrow();
+            summary.emit_native();
+            summary.emit_lifetime();
+            summary.emit_retirement();
             eprintln!(
                 "dream-read helper_fixture_failure={:?} control={:?}",
                 *self.failure.borrow(),
@@ -911,7 +917,7 @@ struct HelperSummary {
     totals: super::c1::HelperMetrics,
 }
 impl HelperSummary {
-    fn emit(&self) {
+    fn emit_native(&self) {
         eprintln!(
             "dream-read helper_cost profile=read-helper-native/1 cost_known={} proof_app_max_cpu_ns={}",
             self.cost_known, self.proof_app_max_cpu
@@ -953,6 +959,9 @@ impl HelperSummary {
             self.retirement_unknown,
             self.retirement_conservative_debt
         );
+    }
+
+    fn emit_lifetime(&self) {
         let m = &self.totals;
         eprintln!(
             "dream-read helper_lifetime profile=read-helper-native/1 decision=66280 settled={} charge_ns={} max_charge_ns={} debt_ns={} controller_cpu_ns={} pipe_cpu_ns={} observed_direct_cpu_ns={} observed_descendant_cpu_ns={} rolled_descendant_cpu_ns={} reaped_rollup_cpu_ns={} descendants={} verified_descendants={} coverage_known={} first_failure_line={} first_failure_sample_stage={}",
@@ -1005,6 +1014,10 @@ impl HelperSummary {
             m.escaped_kill_errno,
             m.child_cost_unproven
         );
+    }
+
+    fn emit_retirement(&self) {
+        let m = &self.totals;
         eprintln!(
             "dream-read helper_child_rollup decision=66280 proven={} child_terminal_user_ticks={} child_terminal_system_ticks={} leader_child_user_ticks={} leader_child_system_ticks={} child_edge_closed={} child_edge_result={} child_edge_errno={} read_after_child_exit={} leader_own_wait4_billed_once=true",
             m.child_rollup_proven,
@@ -2626,8 +2639,10 @@ fn compute(
     // Fixed diagnostics are ordinary measured settlement work, including on a
     // failed proof. Their later cost belongs to terminal accounting, not the
     // immutable descriptor's earlier capture cutoff.
+    cleanup_unit(&control, || helper_summary.borrow().emit_native());
+    cleanup_unit(&control, || helper_summary.borrow().emit_lifetime());
+    cleanup_unit(&control, || helper_summary.borrow().emit_retirement());
     cleanup_unit(&control, || {
-        helper_summary.borrow().emit();
         let mut b = b.borrow_mut();
         b.announce(c::Phase::Settling);
         let (heap_live, peak) = heaps();
