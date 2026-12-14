@@ -4680,7 +4680,9 @@ fn cold_ungranted_probe_eof_control() {
             assert!(boot::monotonic_ns().unwrap() < original_readiness);
             pid.set(held.child.id());
             drop(held.lease.take());
-            std::panic::panic_any(ExpectedColdProbeRevocation);
+            // Exercise the same unwinding and lease cleanup without formatting
+            // a panic report for the expected control inside the timed unit.
+            std::panic::resume_unwind(Box::new(ExpectedColdProbeRevocation));
         })
     }));
     match result {
