@@ -1958,7 +1958,7 @@ impl Runner {
     fn launch(job: &Job, probe: bool, held: impl FnOnce(&mut Self, u64)) -> Self {
         let approved = approved_runner();
         let job_deadline = Instant::now() + Duration::from_secs(30);
-        // Fixed pre-birth units: files/buffers, lease/IDs, binding, custody/
+        // Fixed pre-birth units: buffers, lease/IDs, binding, custody/
         // channel, then command. No CPU sample spans a previously paid unit.
         let prepare_at = parent_cpu();
         let job_deadline_ns = boot::monotonic_ns()
@@ -1966,7 +1966,6 @@ impl Runner {
             .checked_add(30_000_000_000)
             .unwrap();
         let stderr = job.path.join("worker.stderr");
-        private_file(&stderr, b"");
         let stderr_bytes = Vec::with_capacity(64 * 1024);
         let reader_stop = Arc::new(AtomicBool::new(false));
         let expected_schema = w::schema_hash();
@@ -2291,7 +2290,7 @@ impl Runner {
         }
     }
     fn save_stderr(&self) {
-        std::fs::write(&self.stderr, &self.stderr_bytes).unwrap();
+        save_private_stderr(&self.stderr, &self.stderr_bytes).unwrap();
     }
     fn finish_stderr(&mut self) {
         let until = Instant::now() + Duration::from_secs(2);
@@ -2634,6 +2633,17 @@ impl RunnerSettlement {
         self
     }
 }
+fn save_private_stderr(path: &Path, captured: &[u8]) -> std::io::Result<()> {
+    File::options()
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?
+        .write_all(captured)
+}
+
 fn retain_read_failure(
     stderr: &Path,
     pid: u32,
@@ -2643,12 +2653,7 @@ fn retain_read_failure(
     if captured.len() > 64 * 1024 {
         return Err(std::io::Error::other("failure stderr exceeds64KiB"));
     }
-    let stderr_result = File::options()
-        .write(true)
-        .truncate(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(stderr)
-        .and_then(|mut file| file.write_all(captured));
+    let stderr_result = save_private_stderr(stderr, captured);
     record["stderr_persisted"] = stderr_result.is_ok().into();
     record["stderr_errno"] = stderr_result.err().and_then(|e| e.raw_os_error()).into();
     let bytes = serde_json::to_vec(&record)?;
@@ -3803,7 +3808,6 @@ fn read_bootstrap_failure_receipt_keeps_actual_poll_reap_and_private_home() {
     );
     let root = home.path().to_owned();
     let stderr = root.join("worker.stderr");
-    private_file(&stderr, b"");
     struct OwnedControl(Child, bool);
     impl Drop for OwnedControl {
         fn drop(&mut self) {
