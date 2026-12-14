@@ -1675,17 +1675,24 @@ fn bounded_parent_hash(path: &Path) -> w::Hex {
     use sha2::{Digest, Sha256};
     let mut file = File::open(path).unwrap();
     let mut digest = Sha256::new();
-    let mut buf = [0u8; 65536];
+    // Keep the 64 KiB ceiling, but yield early on slower reads or hashing.
+    let mut buf = [0u8; 16 * 1024];
     loop {
         let at = parent_cpu();
-        let n = file.read(&mut buf).unwrap();
-        digest.update(&buf[..n]);
-        parent_paid(at);
-        if n == 0 {
-            break;
+        for _ in 0..4 {
+            let n = file.read(&mut buf).unwrap();
+            if n == 0 {
+                let hash = w::Hex(format!("{:x}", digest.finalize()));
+                parent_paid(at);
+                return hash;
+            }
+            digest.update(&buf[..n]);
+            if parent_cpu().checked_sub(at).unwrap() >= 250_000 {
+                break;
+            }
         }
+        parent_paid(at);
     }
-    w::Hex(format!("{:x}", digest.finalize()))
 }
 fn approved_runner() -> &'static ApprovedRunner {
     static APPROVED: std::sync::OnceLock<ApprovedRunner> = std::sync::OnceLock::new();
