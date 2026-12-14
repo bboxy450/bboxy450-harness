@@ -553,13 +553,13 @@ fn selected_logs(input: &Dir, m: &w::Input, b: &mut Budget) -> Result<BundleLogs
         // credits until the event and any copied transcript state are gone.
         let mut pending = Paced::new(None::<Envelope>, &b.control, Drain::drain_step);
         let mut seq = 0;
-        let mut last_hash = w::hash([]);
+        let mut closed_hash = None;
         let memory = b.control.memory.clone();
         let mut shape = None;
         let mut eof = false;
         let mut count = b.counters.envelopes;
         loop {
-            // Keep large preflights and typed decodes in separate paid units.
+            // Charge large preflight, decode and validation in separate units.
             // Small records still batch for up to 64 steps or 400 microseconds.
             b.unit(|| {
                 let started = cpu_ns();
@@ -572,26 +572,36 @@ fn selected_logs(input: &Dir, m: &w::Input, b: &mut Budget) -> Result<BundleLogs
                         break;
                     }
                     if let Some(parsed_shape) = shape.take() {
-                        if count >= 65536 {
-                            return Err(c::Code::ResourceLimit);
-                        }
                         let parsed_shape: storage::Shape = parsed_shape;
-                        result
-                            .credits
-                            .try_reserve(1)
-                            .map_err(|_| c::Code::ResourceLimit)?;
-                        let credit = memory.reserve(parsed_shape.typed(line.len())?)?;
-                        let event = Envelope::from_line(
-                            std::str::from_utf8(&line).map_err(|_| c::Code::MalformedIr)?,
-                        )
-                        .map_err(|_| c::Code::MalformedIr)?;
-                        result.credits.push(credit);
-                        *pending = Some(event);
+                        if pending.is_none() {
+                            if count >= 65536 {
+                                return Err(c::Code::ResourceLimit);
+                            }
+                            result
+                                .credits
+                                .try_reserve(1)
+                                .map_err(|_| c::Code::ResourceLimit)?;
+                            let credit = memory.reserve(parsed_shape.typed(line.len())?)?;
+                            let event = Envelope::from_line(
+                                std::str::from_utf8(&line).map_err(|_| c::Code::MalformedIr)?,
+                            )
+                            .map_err(|_| c::Code::MalformedIr)?;
+                            result.credits.push(credit);
+                            *pending = Some(event);
+                            if large {
+                                shape = Some(parsed_shape);
+                                break;
+                            }
+                        }
                         let event = pending.as_ref().unwrap();
                         seq += 1;
                         super::inspect::validate_event(event, source, seq)?;
                         law.observe(event).map_err(|_| c::Code::MalformedIr)?;
-                        last_hash = w::hash(line.strip_suffix(b"\n").ok_or(c::Code::MalformedIr)?);
+                        if seq == source.closed_seq.0 {
+                            closed_hash = Some(w::hash(
+                                line.strip_suffix(b"\n").ok_or(c::Code::MalformedIr)?,
+                            ));
+                        }
                         for blob in super::inspect::blobs(&event.event)? {
                             if let Some(old) = seen.insert(blob.sha256.clone(), blob.clone())
                                 && old != *blob
@@ -643,7 +653,7 @@ fn selected_logs(input: &Dir, m: &w::Input, b: &mut Budget) -> Result<BundleLogs
             input.unchanged(&name, reader.get_ref(), &meta)?;
             if !line.is_empty()
                 || seq != source.closed_seq.0
-                || last_hash != source.closed_line_sha256
+                || closed_hash.as_ref() != Some(&source.closed_line_sha256)
                 || !log
                     .last()
                     .is_some_and(|e| matches!(e.event, Event::SessionClosed))
