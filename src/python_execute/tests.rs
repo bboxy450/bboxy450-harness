@@ -2713,3 +2713,66 @@ os.environ["PATH"] = path
         "xcrun is not on PATH: install Xcode and run `xcode-select --install`"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cron_prompts_arrive_as_wakes_without_stacking_and_persist() {
+    let (wake, mut inbox) = mpsc::channel(4);
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let session = SessionId::new();
+    let rig = Rig::start_with_completion(dir, session, true, Some(wake)).await;
+    let bad = rig
+        .call("cron", json!({"schedule":"61 * * * *","prompt":"x"}))
+        .await;
+    assert_eq!(bad["error"]["code"], "invalid_schedule", "{bad}");
+    let added = rig
+        .call(
+            "cron",
+            json!({"schedule":"* * * * *","prompt":"check the build"}),
+        )
+        .await;
+    let id = added["id"].as_str().expect("job id").to_owned();
+    assert!(added["next"].is_string(), "{added}");
+    let listed = rig.call("cron", json!({})).await;
+    assert_eq!(listed["jobs"][0]["id"], id.as_str());
+
+    let firing = cron::Firing::default();
+    rig.service.fire_due(&firing).await;
+    let delivered = tokio::time::timeout(Duration::from_secs(5), inbox.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    // While the first prompt waits for an idle boundary, the next minute skips.
+    rig.service.fire_due(&firing).await;
+    assert!(inbox.try_recv().is_err());
+    let delivered = delivered.admit(&[]).await.unwrap();
+    let [crate::protocol::InputBlock::Text { text }] = delivered.blocks.as_slice() else {
+        panic!("one cron prompt")
+    };
+    assert!(
+        text.contains(&id) && text.ends_with("check the build"),
+        "{text}"
+    );
+    delivered.settled.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !firing.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    rig.service.fire_due(&firing).await;
+    let second = tokio::time::timeout(Duration::from_secs(5), inbox.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    second.settled.send(true).unwrap();
+
+    let root = sessions.join(session.to_string()).join("python");
+    let saved = Service::load_cron(&root).await;
+    assert_eq!(saved.len(), 1);
+    let removed = rig.call("cron", json!({"delete":id})).await;
+    assert_eq!(removed["jobs"], json!([]), "{removed}");
+    assert!(Service::load_cron(&root).await.is_empty());
+    rig.close().await;
+}

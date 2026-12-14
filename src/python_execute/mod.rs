@@ -9,6 +9,7 @@
 //! discovery/execution split: https://developers.cloudflare.com/agents/tools/codemode/how-it-works/
 //! and https://gofastmcp.com/servers/transforms/code-mode. This implementation
 //! uses owned full CPython and existing rmcp clients; no upstream code is copied.
+mod cron;
 mod process;
 mod server;
 mod wake;
@@ -192,6 +193,7 @@ struct Inner {
     connections: Arc<Semaphore>,
     executions: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     completion: Option<mpsc::Sender<Completion>>,
+    cron: Mutex<Vec<cron::Job>>,
 }
 impl Run {
     fn capture(&self) -> Capture {
@@ -308,6 +310,7 @@ impl Service {
             .listener
             .take()
             .ok_or_else(|| io::Error::other("runtime listener already consumed"))?;
+        let cron = Mutex::new(Self::load_cron(&root).await);
         let service = Self(Arc::new(Inner {
             endpoint,
             root,
@@ -321,7 +324,12 @@ impl Service {
             connections: Arc::new(Semaphore::new(256)),
             executions: Mutex::new(vec![]),
             completion,
+            cron,
         }));
+        if service.0.completion.is_some() {
+            let service = service.clone();
+            services.spawn(async move { service.cron_loop().await });
+        }
         for record in service.recover().await? {
             let service = service.clone();
             services.spawn(async move {
@@ -825,6 +833,7 @@ impl Service {
             "python_execution_get" => &["execution_id", "cursor", "wait_ms", "detail"],
             "python_execution_cancel" => &["execution_id", "op_id"],
             "python_execute_orient" => &[],
+            "cron" => &["schedule", "prompt", "delete"],
             _ => return envelope(fault("tool_unavailable", "unknown Python runtime tool")),
         };
         let Some(object) = args.as_object() else {
@@ -925,6 +934,7 @@ impl Service {
                 Err(e) => Err(e),
             },
             "python_execute_orient" => Ok(self.orientation(context.clone()).await),
+            "cron" => self.cron(&args).await,
             _ => Err(fault("tool_unavailable", "unknown Python runtime tool")),
         };
         let mut result = result.unwrap_or_else(|e| e);

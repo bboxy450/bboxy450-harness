@@ -143,7 +143,7 @@ impl Service {
         }
     }
 
-    async fn publish_wake(&self, turn: TurnId, context: &Value, text: String) -> bool {
+    pub(super) async fn publish_wake(&self, turn: TurnId, context: &Value, text: String) -> bool {
         let Some(completion) = &self.0.completion else {
             return false;
         };
