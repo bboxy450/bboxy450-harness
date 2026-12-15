@@ -2008,6 +2008,374 @@ rm -rf "$dir"; echo stopped
         return Text(self._ssh(host, self._script(self.DOWN, name)).strip())
 
 
+class Loop:
+    """A bounded keep-or-discard loop: a locked scorer, one editable surface,
+    one change at a time, kept as a commit or reset. A program over Git and
+    the ordinary commands; the ledger in the worktree is its only state.
+
+        result = loop.run(worktree, surface=["candidate.py"], locked=["score.py"],
+                          oracle=["python3", "score.py"], propose=propose,
+                          budget={"iterations": 20, "plateau": 5})
+        loop.step(worktree, ...)     # one iteration, or settle an interrupted one
+        loop.ledger(worktree)        # every attempt, kept or discarded
+
+    The oracle's last stdout line is JSON with a numeric `metric`. `propose` is
+    a callable `propose(state) -> description` that edits files, or an argv
+    whose stdin is the prompt and whose last stdout line is the description.
+
+    Inspired by karpathy/autoresearch (https://github.com/karpathy/autoresearch):
+    the locked scorer, the single editable file, the human-edited program and
+    keep-or-reset by Git. No code copied. Credit policy:
+    https://github.com/bboxy450/bboxy450-harness/blob/main/ATTRIBUTION.md
+    """
+    LEDGER = ".loop/ledger.jsonl"
+    BUDGET = ("iterations", "seconds", "oracle_seconds", "propose_seconds", "plateau", "min_delta")
+
+    @staticmethod
+    def _git(cwd, *arguments):
+        import subprocess
+        done = subprocess.run(["git", "-C", cwd, *arguments], capture_output=True, text=True)
+        if done.returncode:
+            raise RuntimeError(f"loop_git_failed: git {' '.join(arguments[:2])}: {(done.stderr or done.stdout).strip()}")
+        return done.stdout
+
+    @staticmethod
+    def _within(path, roots):
+        return any(path == root or path.startswith(root + "/") for root in roots)
+
+    @staticmethod
+    def _paths(name, value, required=True):
+        if isinstance(value, str) or not isinstance(value, (list, tuple)) or (required and not value):
+            raise ValueError(f"loop needs {name}=[...]: a list of paths inside the worktree")
+        paths = [os.path.normpath(str(path)) for path in value]
+        for path in paths:
+            if os.path.isabs(path) or path == "." or path.startswith("..") or Loop._within(path, [".loop"]):
+                raise ValueError(f"loop {name} path {path!r} must be relative, inside the worktree and outside .loop")
+        return paths
+
+    def _rows(self, cwd):
+        path = os.path.join(cwd, self.LEDGER)
+        if not os.path.exists(path):
+            return None, []
+        with open(path, encoding="utf-8") as file:
+            rows = [json.loads(line) for line in file if line.strip()]
+        return rows[0], rows[1:]
+
+    def ledger(self, cwd):
+        """Every iteration row, oldest first; iteration 0 is the baseline."""
+        return Rows(_objects(self._rows(os.path.realpath(cwd))[1]))
+
+    def _changed(self, cwd):
+        fields, paths, at = self._git(cwd, "status", "--porcelain=v1", "-z", "-uall").split("\0"), [], 0
+        while at < len(fields):
+            entry, at = fields[at], at + 1
+            if entry:
+                paths.append(entry[3:])
+                if entry[0] in "RC":
+                    paths.append(fields[at])
+                    at += 1
+        return sorted(set(paths))
+
+    @staticmethod
+    def _identity(cwd, locked):
+        import hashlib
+        digest = hashlib.sha256()
+        for root in sorted(locked):
+            full = os.path.join(cwd, root)
+            files = sorted(os.path.join(folder, name) for folder, _, names in os.walk(full) for name in names) \
+                if os.path.isdir(full) else [full]
+            for file in files:
+                digest.update(os.path.relpath(file, cwd).encode() + b"\0")
+                try:
+                    with open(file, "rb") as handle:
+                        digest.update(hashlib.sha256(handle.read()).digest())
+                except OSError:
+                    digest.update(b"missing")
+        return "sha256:" + digest.hexdigest()
+
+    @staticmethod
+    def _command(cwd, argv, seconds, input=None):
+        """Run one command to its own deadline. A host command that times out
+        ends the whole run; here a timeout is a verdict, so the loop holds the
+        clock itself."""
+        import subprocess
+        started = time.monotonic()
+        child = subprocess.Popen([os.fspath(part) for part in argv], cwd=cwd, text=True, errors="replace",
+                                 stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        late = False
+        try:
+            out, err = child.communicate(input, timeout=seconds or None)
+        except subprocess.TimeoutExpired:
+            late = True
+            child.kill()
+            try:
+                out, err = child.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                out = err = ""
+        return Object(code=child.returncode, out=out or "", err=err or "", timed_out=late), \
+            round(time.monotonic() - started, 3)
+
+    def _score(self, cwd, oracle, seconds):
+        """(reason, metric, extra, seconds, error): a reason means no score."""
+        import math
+        done, spent = self._command(cwd, oracle, seconds)
+        if done.timed_out:
+            return "timeout", None, {}, spent, ""
+        if done.code != 0:
+            return "crash", None, {}, spent, done.err[-400:]
+        try:
+            data = json.loads(done.out.strip().splitlines()[-1])
+            metric = data["metric"]
+            if isinstance(metric, bool) or not isinstance(metric, (int, float)) or not math.isfinite(metric):
+                raise ValueError(metric)
+        except Exception:
+            return "no_metric", None, {}, spent, done.out[-400:]
+        return None, metric, {key: value for key, value in data.items() if key != "metric"}, spent, ""
+
+    @staticmethod
+    def _program(cwd, program):
+        import hashlib
+        if program is None:
+            return "", None, []
+        path = program if os.path.isabs(program) else os.path.join(cwd, program)
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8") as file:
+                text = file.read()
+        else:
+            text, offset, etag = "", None, None
+            while True:
+                page = bboxy.knowledge_fetch(locator=program, **(
+                    {} if offset is None else {"body_offset": offset, "etag": etag}))
+                text += page.get("body") or ""
+                offset, etag = page.get("next"), page.get("etag")
+                if offset is None:
+                    break
+        section = re.search(r"^## Banned[ \t]*\n(.*?)(?=^## |\Z)", text, re.S | re.M)
+        banned = [line.strip().lstrip("-* ").strip() for line in section.group(1).splitlines()
+                  if line.strip()] if section else []
+        return text, "sha256:" + hashlib.sha256(text.encode()).hexdigest(), banned
+
+    def _propose(self, cwd, propose, state, seconds):
+        """(description, failure, seconds)."""
+        started = time.monotonic()
+        if callable(propose):
+            try:
+                said, failure = propose(Object(_objects(state))), None
+            except Exception as error:
+                said, failure = "", f"{type(error).__name__}: {error}"
+            spent = round(time.monotonic() - started, 3)
+        else:
+            prompt = "\n\n".join(part for part in [
+                state["program"],
+                "## Banned\n" + "\n".join(f"- {item}" for item in state["banned"]) if state["banned"] else "",
+                "## Last attempts\n" + "\n".join(json.dumps(row, ensure_ascii=False) for row in state["ledger_tail"]),
+                f"## This iteration\nIteration {state['iteration']}; the incumbent metric is {state['best']['metric']} "
+                f"({state['direction']} is better). Make one change, only inside: {', '.join(state['surface'])}. "
+                "Print a one-line description of the change as the last line.",
+            ] if part)
+            done, spent = self._command(cwd, propose, seconds, prompt)
+            said = (done.out.strip().splitlines() or [""])[-1]
+            failure = "timeout" if done.timed_out else None if done.code == 0 else \
+                f"exit {done.code}: {done.err[-400:]}".strip()
+        return " ".join(str(said or "").split())[:200], failure, spent
+
+    def _append(self, cwd, rows, subject, trailer):
+        os.makedirs(os.path.join(cwd, ".loop"), exist_ok=True)
+        with open(os.path.join(cwd, self.LEDGER), "a", encoding="utf-8") as file:
+            for row in rows:
+                file.write(json.dumps(row, ensure_ascii=False) + "\n")
+        self._git(cwd, "add", "-f", "--", self.LEDGER)
+        self._git(cwd, "commit", "-q", "-m", f"{subject}\n\n{trailer}", "--", self.LEDGER)
+
+    def _discard(self, cwd):
+        self._git(cwd, "reset", "-q", "--hard")
+        self._git(cwd, "clean", "-qfd")
+
+    def run(self, cwd, **plan):
+        """Iterate until the budget or a stop rule ends it. Returns
+        `{status, stop_reason, best: {metric, commit, iteration}, iterations,
+        kept, discarded, seconds, experiments_per_hour, ledger}`."""
+        return self._drive(cwd, None, **plan)
+
+    def step(self, cwd, **plan):
+        """Exactly one iteration, or the settlement of an interrupted one: the
+        unit a `cron` wake runs for a slow oracle. Same arguments as `run`."""
+        return self._drive(cwd, 1, **plan)
+
+    def _drive(self, cwd, limit, *, surface=None, oracle=None, locked=None, propose=None, budget=None,
+               direction="min", program=None, fast_fail=None, task=None):
+        cwd = os.path.realpath(cwd)
+        surface, locked = self._paths("surface", surface), self._paths("locked", locked)
+        clash = [path for path in surface if self._within(path, locked)] + \
+            [path for path in locked if self._within(path, surface)]
+        if clash:
+            raise ValueError(f"loop surface and locked overlap at {clash[0]!r}: the scorer cannot be editable")
+        if not isinstance(oracle, (list, tuple)) or not oracle:
+            raise ValueError("loop needs oracle=[argv]: a command whose last stdout line is JSON {\"metric\": number}")
+        if direction not in ("min", "max"):
+            raise ValueError("loop direction is 'min' or 'max'")
+        if not callable(propose) and (not isinstance(propose, (list, tuple)) or not propose):
+            raise ValueError("loop needs propose=: a callable propose(state) -> description, or an argv list")
+        budget = dict(budget or {})
+        if set(budget) - set(self.BUDGET) or not (budget.get("iterations") or budget.get("seconds")):
+            raise ValueError("loop needs a budget: pass budget={'iterations': N} or {'seconds': N}; "
+                             f"other keys: {', '.join(self.BUDGET[2:])}")
+        try:
+            top = os.path.realpath(self._git(cwd, "rev-parse", "--show-toplevel").strip())
+            home = os.path.realpath(self._git(cwd, "rev-parse", "--absolute-git-dir").strip())
+            common = os.path.realpath(os.path.join(cwd, self._git(cwd, "rev-parse", "--git-common-dir").strip()))
+        except (RuntimeError, OSError):
+            top = home = common = None
+        if top != cwd or home == common:
+            raise ValueError(f"loop_not_a_worktree: {cwd} is not the root of a linked Git worktree. Pass one the loop "
+                             "may reset: workspace_prepare gives one, or `git worktree add <path> -b <branch>`")
+        missing = [path for path in locked if not os.path.exists(os.path.join(cwd, path))]
+        if missing:
+            raise ValueError(f"loop locked path {missing[0]!r} does not exist in {cwd}")
+        lock = open(os.path.join(home, "loop.lock"), "a+")
+        try:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                lock.seek(0)
+                return Data({"status": "already_running", "stop_reason": "already_running",
+                             "holder": lock.read().strip()})
+            lock.truncate(0)
+            lock.write(_execution)
+            lock.flush()
+            return self._locked(cwd, home, limit, surface, oracle, locked, propose, budget, direction, program,
+                                fast_fail, f"Task: {task}" if task else f"Asked: operator {time.strftime('%Y-%m-%d')}")
+        finally:
+            lock.close()
+
+    def _locked(self, cwd, home, limit, surface, oracle, locked, propose, budget, direction, program, fast_fail,
+                trailer):
+        now = lambda: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        marker = os.path.join(home, "loop.open")
+        header, rows = self._rows(cwd)
+        done = 0
+        if os.path.exists(marker) and header is not None:
+            # An iteration was cut short: drop its candidate and record it once.
+            with open(marker) as file:
+                opened = int(file.read().strip() or 0)
+            if opened > rows[-1]["iteration"]:
+                if re.match(rf"loop keep {opened}:", self._git(cwd, "log", "-1", "--format=%s")):
+                    self._git(cwd, "reset", "-q", "--hard", "HEAD~1")
+                self._discard(cwd)
+                row = {"iteration": opened, "at": now(), "execution": _execution, "program": None,
+                       "description": "", "verdict": "discard", "reason": "interrupted", "metric": None,
+                       "best_before": None, "changed": [], "oracle_seconds": 0, "propose_seconds": 0,
+                       "commit": None, "locked": header["locked"]}
+                self._append(cwd, [row], f"loop {opened}: discard interrupted", trailer)
+                rows.append(row)
+                done = 1
+            os.remove(marker)
+        dirty = self._changed(cwd)
+        if dirty:
+            raise ValueError(f"loop_dirty: {cwd} has uncommitted changes ({', '.join(dirty[:3])}); "
+                             "commit or discard them first: the loop resets this worktree")
+        identity = self._identity(cwd, locked)
+        if header is None:
+            reason, metric, extra, spent, error = self._score(cwd, oracle, budget.get("oracle_seconds"))
+            self._discard(cwd)
+            if reason:
+                raise ValueError(f"loop_no_baseline: the oracle did not score the untouched tree ({reason}) {error}".strip())
+            header = {"loop": 1, "at": now(), "locked": identity, "direction": direction,
+                      "surface": surface, "oracle": [str(part) for part in oracle]}
+            rows = [{"iteration": 0, "at": now(), "execution": _execution, "program": None,
+                     "description": "baseline", "verdict": "keep", "reason": "baseline", "metric": metric,
+                     "best_before": None, "changed": [], "oracle_seconds": spent, "propose_seconds": 0,
+                     "commit": self._git(cwd, "rev-parse", "HEAD").strip(), "locked": identity,
+                     **({"oracle": extra} if extra else {})}]
+            self._append(cwd, [header, rows[0]], "loop 0: baseline", trailer)
+        stop = None
+        if header["locked"] != identity:
+            stop = "oracle_changed_between_runs"
+        elif header["direction"] != direction:
+            raise ValueError(f"loop direction is {header['direction']!r} in this ledger; a new direction is a new loop")
+        while stop is None:
+            text, pinned, banned = self._program(cwd, program)
+            best = [row for row in rows if row["verdict"] == "keep"][-1]
+            tried = [row for row in rows if row["iteration"] > 0]
+            flat = 0
+            for row in reversed(tried):
+                if row["verdict"] == "keep" or row["program"] != pinned and row["reason"] != "interrupted":
+                    break
+                flat += 1
+            if budget.get("iterations") and len(tried) >= budget["iterations"]:
+                stop = "iterations"
+            elif budget.get("seconds") and sum(r["oracle_seconds"] + r["propose_seconds"] for r in rows) >= budget["seconds"]:
+                stop = "seconds"
+            elif budget.get("plateau") and flat >= budget["plateau"]:
+                stop = "plateau"
+            if stop or (limit is not None and done >= limit):
+                break
+            number = rows[-1]["iteration"] + 1
+            with open(marker, "w") as file:
+                file.write(str(number))
+            row = {"iteration": number, "at": now(), "execution": _execution, "program": pinned,
+                   "description": "", "verdict": "discard", "reason": None, "metric": None,
+                   "best_before": best["metric"], "changed": [], "oracle_seconds": 0, "propose_seconds": 0,
+                   "commit": None, "locked": identity}
+            row["description"], failure, row["propose_seconds"] = self._propose(cwd, propose, {
+                "iteration": number, "best": {key: best[key] for key in ("metric", "commit", "iteration")},
+                "program": text, "banned": banned, "ledger_tail": rows[-5:], "surface": surface,
+                "direction": direction, "cwd": cwd}, budget.get("propose_seconds"))
+            changed = row["changed"] = self._changed(cwd)
+            if failure:
+                row["reason"], row["error"] = "proposer_failed", failure
+            elif self._identity(cwd, locked) != identity:
+                row["reason"] = "oracle_changed"
+            elif not changed:
+                row["reason"] = "no_change"
+            elif not all(self._within(path, surface) for path in changed):
+                row["reason"] = "out_of_surface"
+            else:
+                if fast_fail:
+                    check, spent = self._command(cwd, fast_fail, budget.get("oracle_seconds"))
+                    row["oracle_seconds"] = spent
+                    if check.code != 0:
+                        row["reason"], row["error"] = "fast_fail", check.err[-400:]
+                if row["reason"] is None:
+                    reason, metric, extra, spent, error = self._score(cwd, oracle, budget.get("oracle_seconds"))
+                    row["oracle_seconds"] = round(row["oracle_seconds"] + spent, 3)
+                    row["metric"] = metric
+                    if extra:
+                        row["oracle"] = extra
+                    if error:
+                        row["error"] = error
+                    gain = None if reason else (best["metric"] - metric if direction == "min" else metric - best["metric"])
+                    row["reason"] = reason or ("better" if gain > (budget.get("min_delta") or 0) else "not_better")
+            if row["reason"] == "better":
+                # Stage what the proposer changed, which the check above held to the surface.
+                self._git(cwd, "add", "-f", "--", *changed)
+                self._git(cwd, "commit", "-q", "-m",
+                          f"loop keep {number}: {row['description'] or 'candidate'}\n\nmetric {row['metric']}\n\n{trailer}")
+                row["verdict"], row["commit"] = "keep", self._git(cwd, "rev-parse", "HEAD").strip()
+            self._discard(cwd)
+            self._append(cwd, [row], f"loop {number}: {row['verdict']} {row['reason']}", trailer)
+            os.remove(marker)
+            rows.append(row)
+            done += 1
+            if self._identity(cwd, locked) != identity:
+                # An ignored scorer file changed: a reset cannot bring it back.
+                stop = "oracle_not_restored"
+        best = [row for row in rows if row["verdict"] == "keep"][-1]
+        tried = [row for row in rows if row["iteration"] > 0]
+        seconds = round(sum(row["oracle_seconds"] + row["propose_seconds"] for row in rows), 3)
+        last = rows[-1]
+        return Data(_objects({
+            "status": "stopped" if stop else "running", "stop_reason": stop,
+            "best": {key: best[key] for key in ("metric", "commit", "iteration")},
+            "iterations": len(tried), "kept": sum(row["verdict"] == "keep" for row in tried),
+            "discarded": sum(row["verdict"] == "discard" for row in tried), "seconds": seconds,
+            "experiments_per_hour": round(len(tried) * 3600 / seconds, 1) if seconds else None,
+            "last": {key: last[key] for key in ("iteration", "verdict", "reason", "metric", "description")},
+            "ledger": self.LEDGER,
+        }))
+
+
 class Servitor:
     """Build anything interactive or remote as a servitor: one WASM file with one named job.
 
@@ -2107,6 +2475,7 @@ focus = Focus()
 swarm = Swarm()
 ios = Ios()
 desktop = Desktop()
+loop = Loop()
 servitor = Servitor()
 inputs = _objects(_launch.get("inputs", {}))
 execution = _objects({**_launch["context"], "execution_id": _execution})

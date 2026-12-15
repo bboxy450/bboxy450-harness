@@ -2744,6 +2744,158 @@ os.environ["PATH"] = path
     );
 }
 
+// A loop is a program over Git and the ordinary commands. The fixture walks one
+// through every verdict: worse, crash, out of surface, an edit to the scorer,
+// an improvement, no change, a failing proposer and a timeout. Then it proves
+// that the budget survives a rerun, an interrupted iteration is settled once,
+// a second runner is refused, and the program is pinned per iteration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loop_keeps_or_discards_one_change_at_a_time_and_survives_a_restart() {
+    let rig = Rig::start().await;
+    let value = rig
+        .call(
+            "python_execute",
+            json!({"source": r#"
+import json, os, shutil, subprocess, tempfile
+root = os.path.realpath(tempfile.mkdtemp()); main = root + "/main"; wt = root + "/wt"
+def g(cwd, *a):
+    return subprocess.run(["git", "-C", cwd, *a], check=True, capture_output=True, text=True).stdout.strip()
+os.mkdir(main); g(main, "init", "-q", "-b", "main")
+for key, text in [("user.name", "Loop Fixture"), ("user.email", "loop@fixture.invalid"), ("commit.gpgsign", "false")]:
+    g(main, "config", key, text)
+SCORE = """import json, re, sys, time
+value = re.search("VALUE = (.+)", open("candidate.py").read()).group(1)
+if value == "boom": sys.exit("exploded")
+if value == "slow": time.sleep(30)
+print("noise"); print(json.dumps({"metric": float(value), "unit": "points"}))
+"""
+A = "Lower VALUE.\n\n## Banned\n- doubling\n"
+open(main + "/candidate.py", "w").write("VALUE = 10\n"); open(main + "/score.py", "w").write(SCORE)
+open(root + "/program.md", "w").write(A)
+g(main, "add", "."); g(main, "commit", "-qm", "start"); g(main, "worktree", "add", "-q", wt, "-b", "loop")
+seen = {}
+def write(text): open(wt + "/candidate.py", "w").write(f"VALUE = {text}\n")
+def worse(s): write(12); return "raise it"
+def crash(s): write("boom"); return "break it"
+def outside(s): open(wt + "/notes.txt", "w").write("x"); return "wander"
+def cheat(s): open(wt + "/score.py", "w").write("print('{\"metric\": 0}')\n"); write(1); return "edit the scorer"
+def better(s):
+    seen["state"] = [s.iteration, s.best.metric, s.banned, s.surface, len(s.ledger_tail), "Lower VALUE" in s.program]
+    write(7); return "lower it\nsecond line"
+def nothing(s): return "think"
+def broken(s): raise KeyError("no idea")
+def slow(s): write("slow"); return "stall"
+script = [worse, crash, outside, cheat, better, nothing, broken, slow]
+def propose(s): return script[s.iteration - 1](s)
+plan = dict(surface=["candidate.py"], locked=["score.py"], oracle=["python3", "score.py"], program=root + "/program.md")
+first = loop.run(wt, propose=propose, budget={"iterations": 8, "oracle_seconds": 2}, **plan)
+rows = loop.ledger(wt)
+verdicts = [[r.iteration, r.verdict, r.reason, r.metric] for r in rows]
+detail = [rows[2].error.strip(), rows[7].error, rows[5].oracle, rows[5].description, rows[5].commit == first.best.commit]
+wins = g(wt, "log", "--format=%s", "--", "candidate.py").splitlines()
+commits = len(g(wt, "log", "--format=%s", "--", ".loop/ledger.jsonl").splitlines())
+tidy = [g(wt, "status", "--porcelain"), open(wt + "/score.py").read() == SCORE, open(wt + "/candidate.py").read(),
+        "Asked: operator 2" in g(wt, "log", "-1", "--format=%B")]
+again = loop.run(wt, propose=propose, budget={"iterations": 8}, **plan)
+def raised(action):
+    try: action()
+    except Exception as error: return str(error)
+refused = [raised(lambda: loop.run(main, propose=propose, budget={"iterations": 1}, **plan)).split(":")[0],
+           raised(lambda: loop.run(wt, propose=propose, **plan)),
+           raised(lambda: loop.run(wt, propose=propose, budget={"iterations": 1}, surface=["score.py"], locked=["score.py"], oracle=["true"]))]
+class Cut(BaseException): pass
+def cut(s): write(3); raise Cut()
+try: loop.run(wt, propose=cut, budget={"iterations": 20}, **plan)
+except Cut: pass
+torn = g(wt, "status", "--porcelain")
+settled = loop.step(wt, propose=nothing, budget={"iterations": 20}, **plan)
+open(root + "/program.md", "w").write("Try B.\n")
+busy = {}
+def nested(s): busy["second"] = loop.step(wt, propose=nothing, budget={"iterations": 20}, **plan); return "nested"
+loop.step(wt, propose=nested, budget={"iterations": 20}, **plan)
+open(root + "/program.md", "w").write(A)
+argv = ["python3", "-c", "import sys; p = sys.stdin.read(); open('candidate.py', 'w').write('VALUE = 5\\n'); print('chatter'); print('five' if '- doubling' in p and 'Iteration 11' in p else 'no prompt')"]
+kept = loop.step(wt, propose=argv, budget={"iterations": 20}, task="tasks/2026-12-15-example.den", **plan)
+flat = loop.run(wt, propose=nothing, budget={"iterations": 20, "plateau": 2}, **plan)
+spent = loop.run(wt, propose=nothing, budget={"seconds": 0.001}, **plan)
+p = [r.program for r in loop.ledger(wt)]
+open(wt + "/score.py", "w").write(SCORE + "\n# changed\n"); g(wt, "commit", "-qam", "a new scorer")
+moved = loop.run(wt, propose=nothing, budget={"iterations": 20}, **plan)
+out = {"first": first, "size": len(json.dumps(first)), "verdicts": verdicts, "detail": detail, "wins": wins,
+       "commits": commits, "tidy": tidy, "seen": seen["state"], "again": [again.stop_reason, again.iterations],
+       "refused": refused, "torn": torn, "settled": [settled.status, settled.last.reason, settled.iterations],
+       "busy": [busy["second"].status, busy["second"].holder == execution.execution_id],
+       "kept": [list(kept.last.values()), "Task: tasks/2026-12-15-example.den" in g(wt, "log", "-1", "--format=%B", kept.best.commit)],
+       "flat": [flat.stop_reason, flat.iterations, flat.kept, flat.discarded, flat.best.metric],
+       "spent": spent.stop_reason, "programs": [p[8] == p[11], p[9], p[10] != p[8], p[8][:7]],
+       "moved": [moved.stop_reason, moved.iterations]}
+shutil.rmtree(root)
+out
+"#}),
+        )
+        .await;
+    assert_eq!(value["status"], "completed", "{value}");
+    let out = &value["result"];
+    // Every verdict in order; a missing score is null, never zero.
+    assert_eq!(
+        out["verdicts"],
+        json!([
+            [0, "keep", "baseline", 10.0],
+            [1, "discard", "not_better", 12.0],
+            [2, "discard", "crash", null],
+            [3, "discard", "out_of_surface", null],
+            [4, "discard", "oracle_changed", null],
+            [5, "keep", "better", 7.0],
+            [6, "discard", "no_change", null],
+            [7, "discard", "proposer_failed", null],
+            [8, "discard", "timeout", null]
+        ])
+    );
+    assert_eq!(
+        out["detail"],
+        json!(["exploded", "KeyError: 'no idea'", {"unit": "points"}, "lower it second line", true])
+    );
+    // The surface's history is the stack of wins; the ledger's is every attempt.
+    assert_eq!(out["wins"], json!(["loop keep 5: lower it second line", "start"]));
+    assert_eq!(out["commits"], 9);
+    assert_eq!(out["tidy"], json!(["", true, "VALUE = 7\n", true]));
+    assert_eq!(out["first"]["status"], "stopped");
+    assert_eq!(out["first"]["stop_reason"], "iterations");
+    assert_eq!(out["first"]["best"]["metric"], 7.0);
+    assert_eq!(out["first"]["best"]["iteration"], 5);
+    assert_eq!(out["first"]["kept"], 1);
+    assert_eq!(out["first"]["discarded"], 7);
+    assert!(out["size"].as_u64().unwrap() < 2000, "{out}");
+    assert_eq!(
+        out["seen"],
+        json!([5, 10.0, ["doubling"], ["candidate.py"], 5, true])
+    );
+    // A new run cannot reset the budget: it is counted from the ledger.
+    assert_eq!(out["again"], json!(["iterations", 8]));
+    assert_eq!(out["refused"][0], "loop_not_a_worktree");
+    assert_eq!(
+        out["refused"][1],
+        "loop needs a budget: pass budget={'iterations': N} or {'seconds': N}; other keys: oracle_seconds, propose_seconds, plateau, min_delta"
+    );
+    assert_eq!(
+        out["refused"][2],
+        "loop surface and locked overlap at 'score.py': the scorer cannot be editable"
+    );
+    // A cut iteration leaves a torn tree; the next call settles it in one row.
+    assert_eq!(out["torn"], "M candidate.py");
+    assert_eq!(out["settled"], json!(["running", "interrupted", 9]));
+    assert_eq!(out["busy"], json!(["already_running", true]));
+    assert_eq!(
+        out["kept"],
+        json!([[11, "keep", "better", 5.0, "five"], true])
+    );
+    assert_eq!(out["flat"], json!(["plateau", 13, 2, 11, 5.0]));
+    assert_eq!(out["spent"], "seconds");
+    // Program A, then B, then A again: each row names the text it ran under.
+    assert_eq!(out["programs"], json!([true, null, true, "sha256:"]));
+    assert_eq!(out["moved"], json!(["oracle_changed_between_runs", 13]));
+}
+
 // The desktop of another machine is a program over ssh and the VNC protocol. A
 // scripted `ssh` stands in for the machine and a VNC server in the test for its
 // screen: the witness is the pixels read back, every pointer and key event the
