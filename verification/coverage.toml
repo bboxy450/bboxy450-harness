@@ -427,6 +427,8 @@ sources = [
     "src/dream/c1_wire.rs",
     "src/dream/c1.rs",
     "src/dream/inspect.rs",
+    # Cron shares idle wake delivery. Schedule parsing, time and job storage remain implementation-only.
+    "src/python_execute/cron.rs",
     "src/python_execute/mod.rs",
     "src/python_execute/process.rs",
     "src/python_execute/server.rs",
