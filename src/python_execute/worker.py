@@ -14,13 +14,17 @@ import json
 import linecache
 import os
 import re
+import select
+import shlex
 import shutil
 import socket
 import sqlite3
+import struct
 import sys
 import tempfile
 import time
 import urllib.parse
+import zlib
 import traceback
 
 _launch = json.loads(sys.stdin.readline())
@@ -1627,6 +1631,383 @@ class Ios:
         return Data(_objects({"url": url, "pane": opened.get("pane")}))
 
 
+class _Screen:
+    """One RFB 3.8 connection (RFC 6143) to a desktop: raw pixels in, pointer,
+    keys and clipboard text out. Made by `desktop.connect` and `desktop.up`."""
+    KEYS = {"enter": 0xff0d, "return": 0xff0d, "tab": 0xff09, "esc": 0xff1b, "escape": 0xff1b,
+            "backspace": 0xff08, "delete": 0xffff, "insert": 0xff63, "space": 0x20, "plus": 0x2b,
+            "home": 0xff50, "left": 0xff51, "up": 0xff52, "right": 0xff53, "down": 0xff54,
+            "pageup": 0xff55, "pagedown": 0xff56, "end": 0xff57,
+            "shift": 0xffe1, "ctrl": 0xffe3, "control": 0xffe3, "alt": 0xffe9, "option": 0xffe9,
+            "meta": 0xffe7, "super": 0xffeb, "cmd": 0xffeb, "win": 0xffeb,
+            **{f"f{n}": 0xffbd + n for n in range(1, 13)}}
+    BUTTONS = {"left": 1, "middle": 2, "right": 4}
+
+    def __init__(self, source, sink, close, where, host=None, name=None, display=None):
+        self._in, self._out, self._close, self.where = source, sink, close, where
+        self.host, self.session, self.display = host, name, display
+        self._waiting, self._clip, self._at = False, "", (0, 0)
+        try:
+            self._handshake()
+        except BaseException:
+            close()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def __repr__(self):
+        return f"<desktop {self.title!r} {self.width}x{self.height} at {self.where}>"
+
+    def close(self):
+        """Leave the desktop as it is and drop the connection."""
+        self._close()
+
+    def _read(self, count, timeout=30):
+        data = bytearray()
+        while len(data) < count:
+            if not select.select([self._in], [], [], timeout)[0]:
+                raise RuntimeError(f"desktop_lost: {self.where} sent nothing for {timeout} s")
+            part = os.read(self._in, min(count - len(data), 1 << 20))
+            if not part:
+                raise RuntimeError(f"desktop_lost: {self.where} closed the connection")
+            data += part
+        return bytes(data)
+
+    def _write(self, data):
+        view = memoryview(data)
+        while view:
+            try:
+                view = view[os.write(self._out, view):]
+            except OSError as error:
+                raise RuntimeError(f"desktop_lost: {self.where}: {error}") from None
+
+    def _reason(self):
+        return self._read(struct.unpack(">I", self._read(4))[0]).decode("utf-8", "replace")
+
+    def _handshake(self):
+        banner = self._read(12)
+        if not banner.startswith(b"RFB 003."):
+            raise RuntimeError(f"{self.where} is not a VNC server: it said {banner[:12]!r}")
+        minor = 8 if int(banner[8:11]) >= 8 else 7 if int(banner[8:11]) == 7 else 3
+        self._write(b"RFB 003.00%d\n" % minor)
+        if minor == 3:
+            kinds = list(struct.unpack(">I", self._read(4)))
+            if kinds == [0]:
+                raise RuntimeError(f"{self.where} refused the connection: {self._reason()}")
+        else:
+            kinds = list(self._read(self._read(1)[0]))
+            if not kinds:
+                raise RuntimeError(f"{self.where} refused the connection: {self._reason()}")
+        if 1 not in kinds:
+            raise RuntimeError(
+                f"desktop_auth_unsupported: {self.where} offers security types {kinds}; only None (1) is "
+                "spoken. Bind the server to the machine's loopback without a password; ssh is the lock")
+        if minor != 3:
+            self._write(b"\x01")
+        if minor == 8 and struct.unpack(">I", self._read(4))[0]:
+            raise RuntimeError(f"{self.where} refused the connection: {self._reason()}")
+        self._write(b"\x01")  # shared: whoever is watching stays connected
+        self.width, self.height = struct.unpack(">HH", self._read(4))
+        self._read(16)
+        self.title = self._reason()
+        self._pixels = bytearray(self.width * self.height * 4)
+        # 32 bits a pixel as R, G, B, unused: the byte order a PNG wants.
+        self._write(b"\x00\x00\x00\x00" + struct.pack(">BBBBHHHBBB3x", 32, 24, 0, 1, 255, 255, 255, 0, 8, 16))
+        self._write(struct.pack(">BxHii", 2, 2, 0, -223))
+
+    def _message(self):
+        """Read one server message; true when it was a framebuffer update."""
+        kind = self._read(1)[0]
+        if kind == 0:
+            for _ in range(struct.unpack(">xH", self._read(3))[0]):
+                x, y, w, h, encoding = struct.unpack(">HHHHi", self._read(12))
+                if encoding == -223:
+                    self.width, self.height = w, h
+                    self._pixels = bytearray(w * h * 4)
+                elif encoding == 0:
+                    data = self._read(w * h * 4)
+                    if x + w > self.width or y + h > self.height:
+                        raise RuntimeError(f"{self.where} sent a rectangle outside its own screen")
+                    for row in range(h):
+                        start = ((y + row) * self.width + x) * 4
+                        self._pixels[start:start + w * 4] = data[row * w * 4:(row + 1) * w * 4]
+                else:
+                    raise RuntimeError(f"{self.where} sent encoding {encoding}, which was not asked for")
+            return True
+        if kind == 1:
+            self._read(6 * struct.unpack(">xHH", self._read(5))[1])
+        elif kind == 3:
+            self._clip = self._read(struct.unpack(">3xI", self._read(7))[0]).decode("latin-1")
+        elif kind != 2:
+            raise RuntimeError(f"{self.where} sent message type {kind}, which RFB 3.8 does not define")
+        return False
+
+    def _ask(self, incremental):
+        self._write(struct.pack(">BBHHHH", 3, incremental, 0, 0, self.width, self.height))
+
+    def _refresh(self):
+        """Bring the local copy of the screen up to date. A full request also
+        answers a change request still open, so one update settles both."""
+        self._ask(0)
+        while not self._message():
+            pass
+        self._waiting = False
+        while select.select([self._in], [], [], 0)[0]:
+            self._message()
+
+    @property
+    def size(self):
+        return (self.width, self.height)
+
+    def wait(self, timeout=5):
+        """Wait until the screen changes: true when it did, false after `timeout`
+        seconds. Use it after an action instead of sleeping."""
+        if not self._waiting:
+            self._ask(1)
+            self._waiting = True
+        deadline = time.monotonic() + timeout
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([self._in], [], [], left)[0]:
+                return False
+            if self._message():
+                self._waiting = False
+                return True
+
+    def shot(self, path=None):
+        """Write the screen as a PNG and return its path."""
+        self._refresh()
+        w, h, stride = self.width, self.height, self.width * 3
+        rgb = bytearray(w * h * 3)
+        for channel in range(3):
+            rgb[channel::3] = self._pixels[channel::4]
+        rows = b"".join(b"\x00" + rgb[start:start + stride] for start in range(0, len(rgb), stride))
+
+        def chunk(kind, data):
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+        path = os.path.abspath(os.path.expanduser(os.fspath(path))) if path else os.path.join(
+            tempfile.mkdtemp(prefix="desktop-shot-"), "screen.png")
+        with open(path, "wb") as file:
+            file.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+                       + chunk(b"IDAT", zlib.compress(rows, 6)) + chunk(b"IEND", b""))
+        return Text(path)
+
+    def pixel(self, x, y, fresh=True):
+        """The colour at a point as `(r, g, b)`: a check that needs no image model."""
+        if fresh:
+            self._refresh()
+        x, y = self._point((x, y))
+        start = (y * self.width + x) * 4
+        return tuple(self._pixels[start:start + 3])
+
+    def _point(self, point, y=None):
+        x, y = (point, y) if y is not None else point
+        x, y = int(x), int(y)
+        if not (0 <= x < self.width and 0 <= y < self.height):
+            raise ValueError(f"({x}, {y}) is outside the {self.width}x{self.height} screen: take a new shot")
+        return x, y
+
+    def _pointer(self, x, y, buttons=0):
+        self._at = (x, y)
+        self._write(struct.pack(">BBHH", 5, buttons, x, y))
+
+    def move(self, point, y=None):
+        self._pointer(*self._point(point, y))
+
+    def tap(self, point, y=None, button="left", count=1):
+        """Click at `(x, y)` in pixels of the last shot; `count=2` double-clicks."""
+        x, y = self._point(point, y)
+        self._pointer(x, y)
+        for _ in range(count):
+            self._pointer(x, y, self.BUTTONS[button])
+            self._pointer(x, y)
+
+    def drag(self, start, end, button="left", steps=8):
+        """Press at `start`, move to `end` in `steps` moves, release."""
+        (x1, y1), (x2, y2) = self._point(start), self._point(end)
+        self._pointer(x1, y1)
+        for step in range(steps + 1):
+            self._pointer(x1 + (x2 - x1) * step // steps, y1 + (y2 - y1) * step // steps, self.BUTTONS[button])
+        self._pointer(x2, y2)
+
+    def scroll(self, dy=0, dx=0, at=None):
+        """Turn the wheel `dy` notches down (negative: up) and `dx` right, at a
+        point or where the pointer is."""
+        x, y = self._point(at) if at else self._at
+        for notches, forward, back in ((dy, 16, 8), (dx, 64, 32)):
+            for _ in range(abs(int(notches))):
+                self._pointer(x, y, forward if notches > 0 else back)
+                self._pointer(x, y)
+
+    def _press(self, symbol, down):
+        self._write(struct.pack(">BBxxI", 4, down, symbol))
+
+    def _symbol(self, name):
+        if name.lower() in self.KEYS:
+            return self.KEYS[name.lower()]
+        if len(name) != 1:
+            raise ValueError(f"{name!r} is not a key: one character, or one of " + ", ".join(sorted(self.KEYS)))
+        code = ord(name)
+        return {10: 0xff0d, 13: 0xff0d, 9: 0xff09}.get(code, code if code < 0x100 else 0x01000000 | code)
+
+    def type(self, text):
+        """Type text into whatever has focus; a newline is Enter, a tab is Tab."""
+        for character in text:
+            symbol = self._symbol(character)
+            self._press(symbol, 1)
+            self._press(symbol, 0)
+
+    def key(self, chord):
+        """Press one key or a chord: `"enter"`, `"ctrl+s"`, `"ctrl+shift+t"`, `"alt+f4"`."""
+        symbols = [self._symbol(part) for part in chord.split("+")]
+        for symbol in symbols:
+            self._press(symbol, 1)
+        for symbol in reversed(symbols):
+            self._press(symbol, 0)
+
+    def clipboard(self, text=None):
+        """With text: offer it to the desktop as its clipboard. Without: the text
+        the desktop last copied while this connection was open."""
+        if text is None:
+            self.wait(0.2)
+            return self._clip
+        data = text.encode("latin-1", "replace")
+        self._write(struct.pack(">B3xI", 6, len(data)) + data)
+
+    def start(self, command):
+        """Start a program on a desktop made by `desktop.up`, detached: `d.start("xterm")`."""
+        if not self.display:
+            raise RuntimeError("start needs a desktop made by desktop.up: this one was only connected to")
+        desktop._ssh(self.host, f"DISPLAY={self.display} nohup sh -c {shlex.quote(command)} >/dev/null 2>&1 &\n")
+
+
+class Desktop:
+    """The graphical desktop of another machine or a VM, for an agent: a program
+    over `ssh` and the VNC protocol (RFB), with nothing to install here. The VNC
+    server listens on the machine's own loopback and ssh carries it, so no VNC
+    port is open on any network and ssh is the only credential.
+
+        d = desktop.up("build-box")            # a private 1280x800 X display there
+        d.start("xterm"); d.wait()
+        d.tap((200, 150)); d.type("make test\n"); d.key("ctrl+l")
+        d.shot("screen.png"); d.pixel(10, 10)   # look, or check one colour
+        desktop.down("build-box")
+
+        d = desktop.connect("vm-host", 5901)    # a screen that already exists: a VM console
+        d = desktop.connect(port=5901)          # the same on this machine (QEMU, UTM)
+
+    `host` is anything `ssh host` reaches without a prompt. `up` needs `Xvfb` and
+    `x11vnc` there and keeps its state in one directory on that machine, so any
+    seat can find the same desktop by name. This Mac's own screen is not a target.
+    """
+    SSH = ("-o", "BatchMode=yes", "-o", "ConnectTimeout=10")
+    UP = """set -eu
+for tool in Xvfb x11vnc; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "desktop_missing_tool: $tool is not installed on this machine" >&2; exit 3; }
+done
+dir="${XDG_RUNTIME_DIR:-/tmp}/bboxy-desktop-NAME"
+alive() { [ -f "$dir/$1.pid" ] && [ "$(ps -p "$(cat "$dir/$1.pid")" -o comm= 2>/dev/null)" = "$1" ]; }
+if alive Xvfb && alive x11vnc; then cat "$dir/display" "$dir/port"; exit 0; fi
+mkdir -p "$dir"; chmod 700 "$dir"
+n=90; while [ -e "/tmp/.X11-unix/X$n" ] || [ -e "/tmp/.X$n-lock" ]; do n=$((n+1)); done
+nohup Xvfb ":$n" -screen 0 SIZEx24 -nolisten tcp >"$dir/Xvfb.log" 2>&1 &
+echo $! >"$dir/Xvfb.pid"
+i=0; while [ ! -e "/tmp/.X11-unix/X$n" ] && [ $i -lt 10 ]; do sleep 1; i=$((i+1)); done
+port=$((5900+n))
+nohup x11vnc -display ":$n" -localhost -nopw -forever -shared -rfbport "$port" -quiet >"$dir/x11vnc.log" 2>&1 &
+echo $! >"$dir/x11vnc.pid"
+i=0; while ! grep -q "PORT=$port" "$dir/x11vnc.log" 2>/dev/null && [ $i -lt 10 ]; do sleep 1; i=$((i+1)); done
+alive Xvfb && alive x11vnc || { echo "the desktop did not start:" >&2; tail -5 "$dir/Xvfb.log" "$dir/x11vnc.log" >&2; exit 4; }
+echo ":$n" >"$dir/display"; echo "$port" >"$dir/port"; cat "$dir/display" "$dir/port"
+"""
+    DOWN = """dir="${XDG_RUNTIME_DIR:-/tmp}/bboxy-desktop-NAME"
+[ -d "$dir" ] || { echo absent; exit 0; }
+for tool in x11vnc Xvfb; do
+  pid=$(cat "$dir/$tool.pid" 2>/dev/null || true)
+  # Only a process that is still the one started: a reused pid is left alone.
+  [ -n "$pid" ] && [ "$(ps -p "$pid" -o comm= 2>/dev/null)" = "$tool" ] && kill "$pid"
+done
+rm -rf "$dir"; echo stopped
+"""
+
+    def _host(self, host):
+        if not isinstance(host, str) or not host or host.startswith("-") or any(c.isspace() for c in host):
+            raise ValueError(f"{host!r} is not an ssh host")
+        program = shutil.which("ssh")
+        if not program:
+            raise RuntimeError("ssh is not on PATH")
+        return program
+
+    def _ssh(self, host, script):
+        result = Shell(_rpc_sync("command", {
+            "argv": [self._host(host), *self.SSH, host, "sh", "-s"], "cwd": None,
+            "input_base64": base64.b64encode(script.encode()).decode(), "timeout_ms": 60_000}))
+        if not result.ok:
+            raise RuntimeError((result.err or result.out).strip() or f"ssh {host} exited {result.code}")
+        return result.out
+
+    def _script(self, script, name, size="0x0"):
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,30}", name):
+            raise ValueError(f"{name!r} is not a desktop name: lower-case letters, digits and hyphens")
+        if not re.fullmatch(r"[1-9]\d{2,4}x[1-9]\d{2,4}", size) and size != "0x0":
+            raise ValueError(f"{size!r} is not a size like 1280x800")
+        return script.replace("NAME", name).replace("SIZE", size)
+
+    def connect(self, host=None, port=5900, name=None, display=None):
+        """Attach to a VNC server on `host`'s loopback through ssh, or with no host
+        to one on this machine. Starts nothing and stops nothing."""
+        port = int(port)
+        if host is None:
+            if sys.platform == "darwin" and port == 5900:
+                raise RuntimeError("port 5900 on this Mac is its own Screen Sharing: "
+                                   "the operator's desktop is not a target")
+            link = socket.create_connection(("127.0.0.1", port), timeout=10)
+            link.settimeout(None)
+            return _Screen(link.fileno(), link.fileno(), link.close, f"127.0.0.1:{port}")
+        import subprocess
+        errors = tempfile.TemporaryFile()
+        process = subprocess.Popen([self._host(host), *self.SSH, "-W", f"127.0.0.1:{port}", host],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, bufsize=0)
+
+        def close():
+            for pipe in (process.stdin, process.stdout):
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+            if process.poll() is None:
+                process.terminate()
+            process.wait()
+            errors.close()
+
+        try:
+            return _Screen(process.stdout.fileno(), process.stdin.fileno(), close, f"{host}:{port}",
+                           host=host, name=name, display=display)
+        except RuntimeError as error:
+            # _Screen closed the link; ssh's own words say why it never opened.
+            raise RuntimeError(f"{error}\n{self._why(host)}".rstrip()) from None
+
+    def _why(self, host):
+        result = Shell(_rpc_sync("command", {"argv": [self._host(host), *self.SSH, host, "true"], "cwd": None,
+                                             "input_base64": None, "timeout_ms": 20_000}))
+        return "" if result.ok else (result.err or result.out).strip()
+
+    def up(self, host, name="main", size="1280x800"):
+        """Make sure the named private desktop exists on `host` and connect to it.
+        The first call starts `Xvfb` and `x11vnc` there; later calls find them."""
+        display, port = self._ssh(host, self._script(self.UP, name, size)).split()[-2:]
+        return self.connect(host, int(port), name=name, display=display)
+
+    def down(self, host, name="main"):
+        """Stop the desktop `up` started on `host` and nothing else: `stopped` or `absent`."""
+        return Text(self._ssh(host, self._script(self.DOWN, name)).strip())
+
+
 class Servitor:
     """Build anything interactive or remote as a servitor: one WASM file with one named job.
 
@@ -1725,6 +2106,7 @@ attention = Attention()
 focus = Focus()
 swarm = Swarm()
 ios = Ios()
+desktop = Desktop()
 servitor = Servitor()
 inputs = _objects(_launch.get("inputs", {}))
 execution = _objects({**_launch["context"], "execution_id": _execution})

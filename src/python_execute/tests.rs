@@ -2744,6 +2744,254 @@ os.environ["PATH"] = path
     );
 }
 
+// The desktop of another machine is a program over ssh and the VNC protocol. A
+// scripted `ssh` stands in for the machine and a VNC server in the test for its
+// screen: the witness is the pixels read back, every pointer and key event the
+// server received, the PNG, each refusal, and that `down` names only its own desktop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_drives_a_remote_screen_through_ssh_and_vnc() {
+    let rig = Rig::start().await;
+    let bin = rig._dir.path().join("bin");
+    tokio::fs::create_dir(&bin).await.unwrap();
+    let ssh = bin.join("ssh");
+    tokio::fs::write(&ssh, r#"#!/usr/bin/env python3
+import os, re, socket, sys, threading
+here = os.path.dirname(os.path.abspath(__file__))
+args = sys.argv[1:]
+while args and args[0] == "-o":
+    args = args[2:]
+def log(line):
+    with open(os.path.join(here, "log"), "a") as file:
+        file.write(line + "\n")
+def refuse(host):
+    if host == "down-host":
+        sys.stderr.write("ssh: connect to host down-host port 22: Connection refused\n")
+        sys.exit(255)
+if args[0] == "-W":
+    target, host = args[1], args[2]
+    log(f"W {host} {target}")
+    refuse(host)
+    link = socket.create_connection(("127.0.0.1", int(target.rpartition(":")[2])))
+    def out():
+        while True:
+            data = link.recv(65536)
+            if not data:
+                os._exit(0)
+            os.write(1, data)
+    threading.Thread(target=out, daemon=True).start()
+    while True:
+        data = os.read(0, 65536)
+        if not data:
+            os._exit(0)
+        link.sendall(data)
+host, command = args[0], args[1:]
+if command == ["true"]:
+    log(f"true {host}")
+    refuse(host)
+    sys.exit(0)
+script = sys.stdin.read()
+where = re.search(r"bboxy-desktop-[a-z0-9-]+", script)
+if "nohup Xvfb" in script:
+    depth = re.search("-screen 0 ([0-9x]+)", script).group(1)
+    log(f"up {host} {where.group(0)} {depth}")
+    if host == "bare":
+        sys.stderr.write("desktop_missing_tool: Xvfb is not installed on this machine\n")
+        sys.exit(3)
+    print(":90"); print(open(os.path.join(here, "port")).read())
+elif "rm -rf" in script:
+    log(f"down {host} {where.group(0)}"); print("stopped")
+else:
+    log(f"run {host} {script.strip()}")
+"#)
+        .await
+        .unwrap();
+    tokio::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755))
+        .await
+        .unwrap();
+    let value = rig
+        .call(
+            "python_execute",
+            json!({"inputs":{"bin":bin},"source":r#"
+import os, socket, struct, sys, threading, time, zlib
+class FakeVnc:
+    """A VNC server with a 4x3 screen that turns from red to green on a click."""
+    def __init__(self, kinds=b"\x01"):
+        self.log, self.kinds, self.clicked = [], kinds, False
+        self.listener = socket.socket(); self.listener.bind(("127.0.0.1", 0)); self.listener.listen(4)
+        self.port = self.listener.getsockname()[1]
+        threading.Thread(target=self.serve, daemon=True).start()
+    def serve(self):
+        while True:
+            link, _ = self.listener.accept()
+            threading.Thread(target=self.session, args=(link,), daemon=True).start()
+    def session(self, link):
+        def read(count):
+            data = b""
+            while len(data) < count:
+                part = link.recv(count - len(data))
+                if not part: raise EOFError
+                data += part
+            return data
+        def frame():
+            colour = b"\x00\xff\x00\x00" if self.clicked else b"\xff\x00\x00\x00"
+            link.sendall(struct.pack(">BxHHHHHi", 0, 1, 0, 0, 4, 3, 0) + colour * 12)
+        try:
+            link.sendall(b"RFB 003.008\n"); read(12)
+            link.sendall(bytes([len(self.kinds)]) + self.kinds)
+            if read(1) != b"\x01": return
+            link.sendall(struct.pack(">I", 0)); read(1)
+            link.sendall(struct.pack(">HH16xI", 4, 3, 4) + b"fake")
+            waiting = False
+            while True:
+                kind = read(1)[0]
+                if kind == 0: read(19)
+                elif kind == 2: read(4 * struct.unpack(">xH", read(3))[0])
+                elif kind == 3:
+                    incremental = read(9)[0]
+                    waiting = bool(incremental)
+                    if not incremental: frame()
+                elif kind == 4:
+                    down, symbol = struct.unpack(">BxxI", read(7)); self.log.append(["key", down, symbol])
+                elif kind == 5:
+                    buttons, x, y = struct.unpack(">BHH", read(5)); self.log.append(["pointer", buttons, x, y])
+                    if buttons == 1 and not self.clicked:
+                        self.clicked = True
+                        if waiting: waiting = False; frame()
+                elif kind == 6:
+                    text = read(struct.unpack(">3xI", read(7))[0]); self.log.append(["cut", text.decode("latin-1")])
+                    link.sendall(struct.pack(">B3xI", 3, len(text)) + text)
+        except (EOFError, OSError):
+            pass
+        finally:
+            link.close()
+path = os.environ["PATH"]
+os.environ["PATH"] = inputs.bin + os.pathsep + path
+def raised(action):
+    try:
+        action()
+    except (RuntimeError, ValueError) as error:
+        return str(error)
+fake = FakeVnc()
+with open(os.path.join(inputs.bin, "port"), "w") as file:
+    file.write(str(fake.port))
+d = desktop.up("box")
+seen = [d.title, list(d.size), d.display, d.host, list(d.pixel(1, 1)), d.wait(0.2)]
+d.start("xterm")
+d.tap((2, 1)); changed = d.wait(5); after = list(d.pixel(1, 1))
+d.type("aB\n"); d.key("ctrl+s"); d.scroll(1, at=(1, 1)); d.drag((0, 0), (3, 2), steps=1)
+d.clipboard("hi"); clip = d.clipboard()
+png = open(d.shot(os.path.join(inputs.bin, "s.png")), "rb").read()
+size = struct.unpack(">II", png[16:24]); length = struct.unpack(">I", png[33:37])[0]
+rows = zlib.decompress(png[41:41 + length])
+outside = raised(lambda: d.tap((9, 9)))
+plain = raised(lambda: desktop.connect("box", fake.port).start("xterm"))
+d.close(); time.sleep(0.2)
+events = list(fake.log)
+direct = desktop.connect(port=fake.port); local = list(direct.pixel(0, 0, fresh=True)); direct.close()
+locked = FakeVnc(kinds=b"\x02\x1e")
+auth = raised(lambda: desktop.connect(port=locked.port)).replace(str(locked.port), "PORT")
+own = raised(lambda: desktop.connect(port=5900)) if sys.platform == "darwin" else None
+bare = raised(lambda: desktop.up("bare"))
+lost = raised(lambda: desktop.connect("down-host", 5901))
+odd = [raised(lambda: desktop.up("-oProxyCommand=x")), raised(lambda: desktop.up("box", name="A b")),
+       raised(lambda: desktop.up("box", size="big")), raised(lambda: d.key("nope"))]
+down = desktop.down("box")
+log = [line.replace(str(fake.port), "PORT") for line in open(os.path.join(inputs.bin, "log")).read().splitlines()]
+{"seen": seen, "changed": changed, "after": after, "clip": clip, "png": [png[:8].hex(), list(size), rows.hex()],
+ "outside": outside, "plain": plain, "events": events, "local": local, "auth": auth, "own": own, "bare": bare,
+ "lost": lost, "odd": odd, "down": down, "log": log}
+"#}),
+        )
+        .await;
+    assert_eq!(value["status"], "completed", "{value}");
+    let out = &value["result"];
+    // Red before the click, green after it, and `wait` saw exactly that change.
+    assert_eq!(
+        out["seen"],
+        json!(["fake", [4, 3], ":90", "box", [255, 0, 0], false])
+    );
+    assert_eq!(out["changed"], true);
+    assert_eq!(out["after"], json!([0, 255, 0]));
+    assert_eq!(out["local"], json!([0, 255, 0]));
+    assert_eq!(out["clip"], "hi");
+    // A real PNG: 4x3, each row one filter byte and four green pixels.
+    assert_eq!(
+        out["png"],
+        json!(["89504e470d0a1a0a", [4, 3], "0000ff0000ff0000ff0000ff00".repeat(3)])
+    );
+    // Every event the server received, in order: a click, "aB" and Enter,
+    // Ctrl+S, one wheel notch down, a drag, the clipboard offer.
+    assert_eq!(
+        out["events"],
+        json!([
+            ["pointer", 0, 2, 1], ["pointer", 1, 2, 1], ["pointer", 0, 2, 1],
+            ["key", 1, 97], ["key", 0, 97], ["key", 1, 66], ["key", 0, 66],
+            ["key", 1, 0xff0d], ["key", 0, 0xff0d],
+            ["key", 1, 0xffe3], ["key", 1, 115], ["key", 0, 115], ["key", 0, 0xffe3],
+            ["pointer", 16, 1, 1], ["pointer", 0, 1, 1],
+            ["pointer", 0, 0, 0], ["pointer", 1, 0, 0], ["pointer", 1, 3, 2], ["pointer", 0, 3, 2],
+            ["cut", "hi"]
+        ])
+    );
+    assert_eq!(
+        out["outside"],
+        "(9, 9) is outside the 4x3 screen: take a new shot"
+    );
+    assert_eq!(
+        out["plain"],
+        "start needs a desktop made by desktop.up: this one was only connected to"
+    );
+    // Controls: a server that wants a password, this Mac's own screen, a machine
+    // without the tools, a machine ssh cannot reach, and arguments that are not names.
+    assert_eq!(
+        out["auth"],
+        "desktop_auth_unsupported: 127.0.0.1:PORT offers security types [2, 30]; only None (1) is spoken. Bind the server to the machine's loopback without a password; ssh is the lock"
+    );
+    if cfg!(target_os = "macos") {
+        assert_eq!(
+            out["own"],
+            "port 5900 on this Mac is its own Screen Sharing: the operator's desktop is not a target"
+        );
+    }
+    assert_eq!(
+        out["bare"],
+        "desktop_missing_tool: Xvfb is not installed on this machine"
+    );
+    assert_eq!(
+        out["lost"],
+        "desktop_lost: down-host:5901 closed the connection\nssh: connect to host down-host port 22: Connection refused"
+    );
+    assert_eq!(out["odd"][0], "'-oProxyCommand=x' is not an ssh host");
+    assert_eq!(
+        out["odd"][1],
+        "'A b' is not a desktop name: lower-case letters, digits and hyphens"
+    );
+    assert_eq!(out["odd"][2], "'big' is not a size like 1280x800");
+    assert!(
+        out["odd"][3]
+            .as_str()
+            .unwrap()
+            .starts_with("'nope' is not a key: one character, or one of alt, backspace,")
+    );
+    assert_eq!(out["down"], "stopped");
+    // What reached ssh: the desktop is named, sized and loopback-only by the
+    // script, every screen goes through `-W`, and `down` names the same desktop.
+    assert_eq!(
+        out["log"],
+        json!([
+            "up box bboxy-desktop-main 1280x800x24",
+            "W box 127.0.0.1:PORT",
+            "run box DISPLAY=:90 nohup sh -c xterm >/dev/null 2>&1 &",
+            "W box 127.0.0.1:PORT",
+            "up bare bboxy-desktop-main 1280x800x24",
+            "W down-host 127.0.0.1:5901",
+            "true down-host",
+            "down box bboxy-desktop-main"
+        ])
+    );
+    rig.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cron_prompts_arrive_as_wakes_without_stacking_and_persist() {
     let (wake, mut inbox) = mpsc::channel(4);
