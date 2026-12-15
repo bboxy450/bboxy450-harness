@@ -1156,6 +1156,43 @@ def display(plot, inputs=(), update=None):
     return _display_reference(_stage_artifact(svg, write))
 
 
+class Attention:
+    """Own-seat message overrides. Destinations are message paths, not file watches."""
+    def get(self):
+        return bboxy.attention_get()
+
+    def list(self):
+        return self.get()["policy"]["rules"]
+
+    def set(self, destination, mode, *, kind="conversation"):
+        return bboxy.attention_set({"destination": destination, "class": kind, "mode": mode})
+
+    def watch(self, destination, *, kind="conversation"):
+        return self.set(destination, "wake", kind=kind)
+
+    def forget(self, destination, *, kind="conversation"):
+        """Remove just this override and inherit the receiver defaults."""
+        return self.set(destination, "default", kind=kind)
+
+
+class Focus:
+    """One current goal per Python session. Does not change delivery or task ownership."""
+    def get(self):
+        return store.get("focus")
+
+    def set(self, goal):
+        if not isinstance(goal, str) or not goal.strip():
+            raise ValueError("focus needs a nonempty goal")
+        store["focus"] = goal.strip()
+        return self.get()
+
+    def clear(self):
+        try:
+            del store["focus"]
+        except KeyError:
+            pass
+
+
 class Swarm:
     """A swarm judged by four invariants that hold at every scale, and the one
     close-out that ends a task. Both are programs over the ordinary tools.
@@ -1684,6 +1721,8 @@ store = Store(_launch["state"])
 den = Den()
 sql = Sql(os.path.dirname(os.path.dirname(os.path.dirname(_launch["state"]))), _launch["context"],
           os.path.basename(os.path.dirname(os.path.dirname(_launch["state"]))))
+attention = Attention()
+focus = Focus()
 swarm = Swarm()
 ios = Ios()
 servitor = Servitor()

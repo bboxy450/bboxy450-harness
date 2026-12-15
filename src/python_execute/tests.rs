@@ -1344,6 +1344,36 @@ async fn progress_tokens_receive_optional_notifications_and_control_remains_avai
     rig.close().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attention_routes_by_class_and_focus_survives_a_fresh_worker() {
+    let rig = Rig::start().await;
+    let first = rig
+        .run(
+            r#"
+from unittest.mock import Mock
+bboxy = Mock()
+bboxy.attention_get.return_value = {"policy": {"rules": []}}
+assert attention.list() == []
+attention.watch("channels/builds", kind="event")
+attention.set("channels/builds", "digest")
+attention.forget("channels/builds", kind="event")
+assert [c.args[0] for c in bboxy.attention_set.call_args_list] == [
+    {"destination": "channels/builds", "class": kind, "mode": mode}
+    for kind, mode in [("event", "wake"), ("conversation", "digest"), ("event", "default")]
+]
+assert focus.get() is None
+assert focus.set("  fix latency ") == "fix latency"
+"#,
+        )
+        .await;
+    assert_eq!(first["status"], "completed", "{first}");
+    let second = rig
+        .run("assert focus.get() == 'fix latency'\nfocus.clear()\nfocus.clear()\nassert focus.get() is None")
+        .await;
+    assert_eq!(second["status"], "completed", "{second}");
+    rig.close().await;
+}
+
 // One call fetches and keeps; a later call, in a fresh interpreter, filters. The
 // data stays in the session's files and the result names only what was written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
