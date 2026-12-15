@@ -542,6 +542,23 @@ async fn exits_tracebacks_tool_errors_and_argument_errors_say_what_happened() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn servers_are_function_namespaces_with_search_describe_and_plain_data() {
     let rig = Rig::start().await;
+    // Run the advertised discovery example against this fixture's live catalogue.
+    let tools = server::catalogue();
+    let description = tools
+        .iter()
+        .find(|t| t["name"] == "python_execute")
+        .unwrap()["description"]
+        .as_str()
+        .unwrap();
+    let example = description
+        .split('`')
+        .nth(1)
+        .unwrap()
+        .replace("task status", "echo");
+    let discovery = rig.run(&example).await;
+    let first = &discovery["emitted"][0][0];
+    assert_eq!(first["name"], "echo", "{discovery}");
+    assert!(first["signature"].as_str().unwrap().starts_with("echo("));
     let value = rig
         .run(
             r#"
