@@ -38,3 +38,6 @@ pub fn native_label(body: &crate::protocol::Item) -> Option<String> {
 
 #[cfg(feature = "acp")]
 pub mod acp;
+
+#[cfg(test)]
+mod eval;

@@ -386,3 +386,7 @@ test-dream-mcp: test-dream-read-closure-codec test-dream-read-private-controls t
 	cargo test --offline --locked --release --jobs 2 --target-dir '$(TARGET_DIR)' --lib selected_helper_process_tests -- --test-threads=1
 	cargo test --offline --locked --release --jobs 2 --target-dir '$(TARGET_DIR)' --lib dream::read::helper_tests -- --test-threads=1
 	DREAM_READ_RUNNER="$(absolute_target_dir)/dream-read-native-profile/worker" cargo test --offline --locked --release --jobs 2 --target-dir '$(TARGET_DIR)' --test dream_read --test dream_audit_broken --test dream_trust --test dream_seal --test dream_sinks --test dream_recall -- --test-threads=1 --nocapture
+
+.PHONY: test-native-eval eval-native
+test-native-eval eval-native:
+	cargo test --offline --locked --jobs 2 --no-default-features --target-dir "$(TARGET_DIR)" --lib frontends::eval::$(if $(filter eval-native,$@),live,controls) -- --exact $(if $(filter eval-native,$@),--ignored --nocapture)
