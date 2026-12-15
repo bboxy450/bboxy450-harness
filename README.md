@@ -372,3 +372,27 @@ Q2's separate current-source approval, real Git→GPG component test, qualifying
 publication, corrupt-proof negative and four-job product gates remain required.
 The real complete Basis fit and joined qualification remain unproven. See the
 fixture README for source review limits and upstream license mapping.
+
+### Native harness evaluations
+
+Run `make test-native-eval` offline. It disables default features (including ACP),
+runs the real Python service and MCP tests, and checks scripted positive and
+negative turns with GUI replay. The held-out answer is outside the trial root.
+A text-only claim must fail. The recovery case requires a missing read followed
+by a successful read and write. This comes from observed same-turn tool
+recovery in local ACP metadata. No original sessions are used as prompts.
+`make test-gui-replay-lean LEAN=/path/to/lean` (Lean 4.35.0) proves the
+sequence guard under delayed redelivery within a session, excluding telemetry,
+reset and ephemeral events. This is an abstraction of the GUI reducer.
+
+For an opt-in live batch set OPENROUTER_API_KEY and run `make eval-native`
+from a clean signed checkout. EVAL_TRIALS defaults to 4. The runner checks
+the free quota and zero prices, prefers GLM and moves past unavailable routes.
+Each isolated process gets at most four requests and 150 seconds per turn.
+Only scratch read/write tools are available to live models. Ordinary sessions
+retain Python and MCP. Inspect target/native-eval.jsonl for the per-case
+source, model, outcome, tool pattern, file check, GUI replay and protocol laws.
+The runner exits 75 if unavailable and 1 for failed grades (Make maps both
+to 2). Compare the same model and case numbers across commits. Keep rate
+limits separate from grades and report incomplete trials. Exact bytes are a
+strict editing contract, not a general measure of code equivalence.

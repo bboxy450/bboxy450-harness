@@ -165,6 +165,10 @@ async fn trial(
     let mut replay = Transcript::default();
     for e in &events {
         replay.apply(e);
+        // Durable redelivery must not apply an item or end a turn twice.
+        if model == "scripted" && e.seq.is_some() {
+            replay.apply(e);
+        }
     }
     let consistent = gui.turns.len() == 1
         && gui.turns == replay.turns

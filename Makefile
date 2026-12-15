@@ -38,6 +38,8 @@ help:
 	  'make test-formal-parity         Native/Java TLC graph and verdict parity' \
 	  'make land                       Signed rebase, focused gates, source-bound evidence and main push' \
 	  'make test-land                  Private controls for formal landing failures' \
+	  'make test-native-eval           Confined trials, GUI replay and Python MCP without ACP' \
+	  'make eval-native                Live free OpenRouter batch (OPENROUTER_API_KEY)' \
 	  'make test-python-execute         Real CPython, commands, current-context MCP and durable recovery' \
 	  'make test-python-signatures      Python MCP schema signature regressions; no Rust build' \
 	  'make fetch-dream-proof-tools    Authenticate seven fixed upstream source archives (HTTPS)' \
@@ -388,5 +390,13 @@ test-dream-mcp: test-dream-read-closure-codec test-dream-read-private-controls t
 	DREAM_READ_RUNNER="$(absolute_target_dir)/dream-read-native-profile/worker" cargo test --offline --locked --release --jobs 2 --target-dir '$(TARGET_DIR)' --test dream_read --test dream_audit_broken --test dream_trust --test dream_seal --test dream_sinks --test dream_recall -- --test-threads=1 --nocapture
 
 .PHONY: test-native-eval eval-native
-test-native-eval eval-native:
-	cargo test --offline --locked --jobs 2 --no-default-features --target-dir "$(TARGET_DIR)" --lib frontends::eval::$(if $(filter eval-native,$@),live,controls) -- --exact $(if $(filter eval-native,$@),--ignored --nocapture)
+test-native-eval: test-python-signatures
+	cargo nextest run --offline --locked --jobs 2 --no-default-features --target-dir "$(TARGET_DIR)" --lib -E 'test(frontends::eval::controls) | test(trial_launch_tests) | test(python_execute::tests)'
+
+eval-native:
+	python3 -I scripts/eval-native.py "$(TARGET_DIR)"
+
+.PHONY: test-gui-replay-lean
+LEAN ?= lean
+test-gui-replay-lean:
+	"$(LEAN)" verification/GuiReplay.lean
