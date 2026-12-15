@@ -1144,9 +1144,13 @@ impl SessionActor {
     }
     async fn request_context(&self) -> std::io::Result<(Vec<serde_json::Value>, usize)> {
         let (tail, prefix) = crate::context::replay(&self.store.events, &self.store.blobs).await?;
+        let workspace = if self.tools.is_trial() {
+            "Use only relative file paths without a leading slash, dot segments or parent traversal.".to_owned()
+        } else {
+            format!("Working directory: {}", self.config.meta.cwd.display())
+        };
         let mut system = format!(
-            "You are bboxy450-harness, a coding assistant. Use the provided tools. Working directory: {}\nBuild a world agents can take apart, understand, change and put back together. Subtract before you add; minimize concepts, not lines.",
-            self.config.meta.cwd.display()
+            "You are bboxy450-harness, a coding assistant. Use the provided tools. {workspace}\nBuild a world agents can take apart, understand, change and put back together. Subtract before you add; minimize concepts, not lines.",
         );
         if !self.append_system_prompt.is_empty() {
             system.push('\n');
@@ -1969,6 +1973,10 @@ mod trial_launch_tests {
         .unwrap();
         assert!(!actor.auto.enabled);
         assert!(actor.tools.is_trial());
+        let (messages, _) = actor.request_context().await.unwrap();
+        let system = messages[0]["content"].as_str().unwrap();
+        assert!(system.contains("relative file paths"));
+        assert!(!system.contains(&meta.cwd.display().to_string()));
         assert_eq!(actor.tools.definitions().len(), 2);
         let gateway = actor.gateway.clone();
         // Public gateway admissions and actual actor dispatch, rather than a
