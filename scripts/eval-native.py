@@ -43,12 +43,18 @@ def build(target):
     return binary
 
 
-def run(binary, target, provider, model, credential, key, n, research, game=None):
+def run(binary, target, provider, model, credential, key, n, research, game=None, jev=None):
     env = dict(HOME=str(target), PATH="/usr/bin:/bin", EVAL_PROVIDER=provider,
                EVAL_MODEL=model, EVAL_TRIAL=str(n), EVAL_RESEARCH=str(int(research)))
     if game:
         env["EVAL_GAME_DIR"] = str(game)
     env[credential] = key
+    if jev:
+        # EVAL_TURN_CHECK=1: the Jev turn check, its key and nothing else.
+        env["BBOXY450_HARNESS_DECISION_MODEL"] = json.dumps({
+            "url": "https://api.typesafe.ai/v1/systemone", "model": "jev-1.14.0",
+            "api_key_env": "TYPESAFE_API_KEY"})
+        env["TYPESAFE_API_KEY"] = jev
     result = subprocess.run([binary, "frontends::eval::live", "--exact",
                              "--ignored", "--nocapture"], env=env,
                             capture_output=True, text=True, timeout=755 if game else 165)
@@ -57,7 +63,7 @@ def run(binary, target, provider, model, credential, key, n, research, game=None
     if len(rows) != 1:
         raise RuntimeError(f"{model}: missing or duplicate eval row (exit {result.returncode})")
     row, = rows
-    row.update(provider=provider, exit=result.returncode,
+    row.update(provider=provider, exit=result.returncode, turn_check=bool(jev),
                utc=datetime.datetime.now(datetime.timezone.utc).isoformat())
     return row
 
@@ -71,6 +77,8 @@ def main():
     key = os.environ.pop(credential)
     os.environ.pop("ANTHROPIC_API_KEY", None)
     os.environ.pop("OPENROUTER_API_KEY", None)
+    jev = os.environ.pop("TYPESAFE_API_KEY") if os.environ.get("EVAL_TURN_CHECK") == "1" else None
+    os.environ.pop("TYPESAFE_API_KEY", None)
     target = Path(sys.argv[1]).resolve()
     target.mkdir(parents=True, exist_ok=True)
     with (target / "eval-native.lock").open("w") as lock:
@@ -116,7 +124,7 @@ def main():
                         for name, data in inputs.items():
                             (game / name).write_bytes(data)
                     started = time.monotonic()
-                    row = run(binary, target, provider, model, credential, key, n, research, game)
+                    row = run(binary, target, provider, model, credential, key, n, research, game, jev)
                     row["source"] = head
                     if game:
                         row["hashes"] = {name: hashlib.sha256(data).hexdigest()
