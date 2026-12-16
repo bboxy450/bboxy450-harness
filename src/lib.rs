@@ -41,3 +41,4 @@ pub mod context;
 
 pub mod mcp;
 pub mod python_execute;
+pub mod screen;

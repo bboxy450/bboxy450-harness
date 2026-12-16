@@ -18,6 +18,8 @@ fn main() {
 fn ordinary_main() {
     let code = if std::env::args().nth(1).as_deref() == Some("gui") {
         gui()
+    } else if std::env::args().nth(1).as_deref() == Some("screen") {
+        bboxy450_harness::screen::main(std::env::args().skip(2))
     } else {
         bbt_rt::handle().block_on(bboxy450_harness::frontends::headless::cli())
     };

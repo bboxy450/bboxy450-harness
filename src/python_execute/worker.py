@@ -2010,9 +2010,12 @@ class Desktop:
         d = desktop.connect("vm-host", 5901)    # a screen that already exists: a VM console
         d = desktop.connect(port=5901)          # the same on this machine (QEMU, UTM)
 
+        d = desktop.local()                     # this Mac's own screen, once macOS allows it
+
     `host` is anything `ssh host` reaches without a prompt. `up` needs `Xvfb` and
     `x11vnc` there and keeps its state in one directory on that machine, so any
-    seat can find the same desktop by name. This Mac's own screen is not a target.
+    seat can find the same desktop by name. `local` is the operator's own screen:
+    use it only for what the operator asked this seat to do there.
     """
     SSH = ("-o", "BatchMode=yes", "-o", "ConnectTimeout=10")
     UP = """set -eu
@@ -2067,14 +2070,47 @@ rm -rf "$dir"; echo stopped
             raise ValueError(f"{size!r} is not a size like 1280x800")
         return script.replace("NAME", name).replace("SIZE", size)
 
+    def local(self, _fake=None):
+        """This Mac's own screen: what the operator sees, and the pointer and keys
+        they use. The harness serves it to this call alone, over a pipe, and stops
+        when the screen is closed. macOS asks the operator once to allow screen
+        recording and control for the app; until then this raises with the setting
+        to change. One pixel of a shot is one point of a click."""
+        import subprocess
+        program = _launch.get("harness")
+        if not program or not os.path.isfile(program):
+            raise RuntimeError("desktop_local_unavailable: this run does not know its harness binary")
+        errors = tempfile.TemporaryFile()
+        process = subprocess.Popen([program, "screen", *(["--fake", _fake] if _fake else [])],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, bufsize=0)
+
+        def close():
+            for pipe in (process.stdin, process.stdout):
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.terminate()
+                process.wait()
+            errors.close()
+
+        try:
+            return _Screen(process.stdout.fileno(), process.stdin.fileno(), close, "this Mac")
+        except RuntimeError as error:
+            # The server's own reason, without the client's framing around it.
+            raise RuntimeError(str(error).split("refused the connection: ", 1)[-1]) from None
+
     def connect(self, host=None, port=5900, name=None, display=None):
         """Attach to a VNC server on `host`'s loopback through ssh, or with no host
         to one on this machine. Starts nothing and stops nothing."""
         port = int(port)
         if host is None:
             if sys.platform == "darwin" and port == 5900:
-                raise RuntimeError("port 5900 on this Mac is its own Screen Sharing: "
-                                   "the operator's desktop is not a target")
+                raise RuntimeError("port 5900 on this Mac is its own Screen Sharing, which wants the "
+                                   "operator's password: use desktop.local() for this Mac's screen")
             link = socket.create_connection(("127.0.0.1", port), timeout=10)
             link.settimeout(None)
             return _Screen(link.fileno(), link.fileno(), link.close, f"127.0.0.1:{port}")

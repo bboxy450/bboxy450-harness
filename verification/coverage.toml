@@ -438,6 +438,9 @@ sources = [
     "src/mcp/python_broker.rs",
     "src/frontends/gui/input.rs",
     "src/frontends/gui/attachments.rs",
+    # The local screen server is a stateless byte protocol over one pipe: implementation-only,
+    # witnessed by tests/desktop_local.rs and python_execute desktop_local_screen_answers_the_sdk_client.
+    "src/screen.rs",
     "src/store/intake.rs",
     "src/onboarding.rs",
     "src/frontends/gui/setup.rs",

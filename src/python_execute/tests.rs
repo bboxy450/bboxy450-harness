@@ -3338,7 +3338,7 @@ log = [line.replace(str(fake.port), "PORT") for line in open(os.path.join(inputs
     if cfg!(target_os = "macos") {
         assert_eq!(
             out["own"],
-            "port 5900 on this Mac is its own Screen Sharing: the operator's desktop is not a target"
+            "port 5900 on this Mac is its own Screen Sharing, which wants the operator's password: use desktop.local() for this Mac's screen"
         );
     }
     assert_eq!(
@@ -3378,6 +3378,58 @@ log = [line.replace(str(fake.port), "PORT") for line in open(os.path.join(inputs
         ])
     );
     rig.close().await;
+}
+
+
+// `desktop.local()` is the SDK's RFB client on the harness's own screen server.
+// Here that server runs on a fake screen behind a loopback socket, and the SDK
+// reads, clicks and types on it as on any desktop. The control is a host that is
+// not the harness: it has no screen server to start, and says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_local_screen_answers_the_sdk_client() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let (link, _) = listener.accept().unwrap();
+        let screen: Box<dyn crate::screen::Screen> = Box::new(crate::screen::Fake::new(32, 16));
+        let _ = crate::screen::serve(Ok(screen), link.try_clone().unwrap(), link, "this machine");
+    });
+    let rig = Rig::start().await;
+    let value = rig
+        .call(
+            "python_execute",
+            json!({"inputs":{"port":port},"source":r#"
+d = desktop.connect(port=inputs.port)
+seen = [d.title, list(d.size), list(d.pixel(10, 5)), d.wait(0.3)]
+d.tap((10, 5)); changed = d.wait(5)
+after = [list(d.pixel(10, 5)), list(d.pixel(13, 8)), list(d.pixel(14, 5)), list(d.pixel(9, 5))]
+d.type("a"); typed = list(d.pixel(0, 0, fresh=True))
+d.close()
+try:
+    desktop.local()
+except RuntimeError as error:
+    alone = str(error)
+{"seen": seen, "changed": changed, "after": after, "typed": typed, "alone": alone}
+"#}),
+        )
+        .await;
+    assert_eq!(value["status"], "completed", "{value}");
+    let out = &value["result"];
+    assert_eq!(
+        out["seen"],
+        json!(["this machine", [32, 16], [16, 32, 48], false])
+    );
+    assert_eq!(out["changed"], true);
+    // The click painted its 4x4 block and nothing beside it.
+    assert_eq!(
+        out["after"],
+        json!([[255, 255, 255], [255, 255, 255], [16, 32, 48], [16, 32, 48]])
+    );
+    assert_eq!(out["typed"], json!([0x61, 0, 1]));
+    assert_eq!(
+        out["alone"],
+        "desktop_local_unavailable: this run does not know its harness binary"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
