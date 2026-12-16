@@ -874,3 +874,81 @@ async fn image_marker_is_one_thing_with_its_attachment() {
     assert_eq!(f.view.attachment_count(), 0);
     f.close().await;
 }
+// A file of any format reaches the agent. Outside the workspace it is copied
+// into the attachments folder under its own name and the message links the
+// copy; inside, a binary or oversized file is linked in place. Small workspace
+// text is still inlined, and a credential path is still refused wherever it is.
+#[test]
+fn any_file_is_saved_and_linked_when_it_is_not_inlined() {
+    let workspace = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let saved = tempfile::tempdir().unwrap();
+    let text = |a: &attachments::Attachment| match &a.block {
+        InputBlock::Text { text } => text.clone(),
+        _ => panic!("expected a text block"),
+    };
+    let linked = |a: &attachments::Attachment| {
+        let text = text(a);
+        let line = text.lines().next().unwrap().to_owned();
+        std::path::PathBuf::from(line.strip_prefix("Attached file: ").expect(&text))
+    };
+    let binary = [0u8, 159, 146, 150, 0, 7];
+    let outside = elsewhere.path().join("report.pdf");
+    std::fs::write(&outside, binary).unwrap();
+    let first = attachments::read_file_saving(workspace.path(), &outside, saved.path()).unwrap();
+    let second = attachments::read_file_saving(workspace.path(), &outside, saved.path()).unwrap();
+    let (one, two) = (linked(&first), linked(&second));
+    assert!(one.starts_with(saved.path().canonicalize().unwrap()) || one.starts_with(saved.path()));
+    assert_eq!(one.file_name().unwrap(), "report.pdf");
+    assert_eq!(first.label, "report.pdf");
+    assert_eq!(std::fs::read(&one).unwrap(), binary);
+    assert_ne!(one, two, "the same name twice never overwrites");
+    assert_eq!(std::fs::read(&two).unwrap(), binary);
+
+    let notes = elsewhere.path().join("notes.txt");
+    std::fs::write(&notes, "outside text").unwrap();
+    let copied =
+        linked(&attachments::read_file_saving(workspace.path(), &notes, saved.path()).unwrap());
+    assert_eq!(std::fs::read_to_string(copied).unwrap(), "outside text");
+
+    let inside = workspace.path().join("blob.bin");
+    std::fs::write(&inside, binary).unwrap();
+    let kept = attachments::read_file_saving(workspace.path(), &inside, saved.path()).unwrap();
+    assert_eq!(
+        linked(&kept),
+        inside.canonicalize().unwrap(),
+        "linked in place, not copied"
+    );
+    let large = workspace.path().join("large.log");
+    std::fs::write(&large, vec![b'a'; attachments::MAX_FILE_BYTES + 1]).unwrap();
+    let kept = attachments::read_file_saving(workspace.path(), &large, saved.path()).unwrap();
+    assert_eq!(linked(&kept), large.canonicalize().unwrap());
+
+    std::fs::write(workspace.path().join("small.txt"), "inline me").unwrap();
+    let small = attachments::read_file_saving(
+        workspace.path(),
+        &workspace.path().join("small.txt"),
+        saved.path(),
+    )
+    .unwrap();
+    assert_eq!(
+        text(&small),
+        "Attached workspace file: small.txt\ninline me"
+    );
+
+    for private in [workspace.path().join(".env"), elsewhere.path().join(".ssh")] {
+        let file = if private.ends_with(".ssh") {
+            std::fs::create_dir(&private).unwrap();
+            private.join("id")
+        } else {
+            private
+        };
+        std::fs::write(&file, "PRIVATE").unwrap();
+        assert!(attachments::read_file_saving(workspace.path(), &file, saved.path()).is_err());
+    }
+    assert_eq!(
+        std::fs::read_dir(saved.path()).unwrap().count(),
+        3,
+        "nothing else was saved"
+    );
+}

@@ -206,8 +206,68 @@ pub fn candidates(root: &Path, query: &str) -> Result<Vec<String>, String> {
     found.truncate(64);
     Ok(found)
 }
+/// The most of one file this harness copies beside its sessions.
+pub const MAX_SAVED_BYTES: u64 = 1024 * 1024 * 1024;
+/// Where a file from outside the workspace is kept so the agent can open it.
+pub fn saved_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map_or_else(std::env::temp_dir, PathBuf::from)
+        .join(".bboxy450-harness")
+        .join("attachments")
+}
+fn private(path: &Path) -> bool {
+    path.components().any(|c| {
+        c.as_os_str().to_str().is_none_or(|name| {
+            [".git", ".env", ".ssh", ".aws", ".gnupg", ".kube"]
+                .iter()
+                .any(|private| name.eq_ignore_ascii_case(private))
+        })
+    })
+}
+/// A file of any format that is not inlined: the message carries its path and
+/// the agent reads it with its own tools.
+fn linked(path: &Path, bytes: u64) -> Attachment {
+    let label = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into(),
+    );
+    Attachment {
+        id: OpId::new().to_string(),
+        label,
+        block: InputBlock::Text {
+            text: format!(
+                "Attached file: {}\n({bytes} bytes, not inlined: open it from that path.)",
+                path.display()
+            ),
+        },
+        preview: None,
+        custody: None,
+        marker: None,
+    }
+}
 pub fn read_file(root: &Path, path: &Path) -> Result<Attachment, String> {
-    let path = admitted(root, path)?;
+    read_file_saving(root, path, &saved_dir())
+}
+/// A PNG is an image block and a small UTF-8 workspace file is inlined, as
+/// before. Every other file is linked by path: in place when it is inside the
+/// workspace, else as a private copy under `saved`.
+pub fn read_file_saving(root: &Path, path: &Path, saved: &Path) -> Result<Attachment, String> {
+    let (path, inside) = match admitted(root, path) {
+        Ok(path) => (path, true),
+        Err(_) => {
+            let path = path
+                .canonicalize()
+                .map_err(|_| "Selected file is unavailable")?;
+            let workspace = root.canonicalize().map_err(|_| "Workspace unavailable")?;
+            if path.starts_with(&workspace) || private(&path) {
+                return Err(
+                    "Git internals and private credential paths are excluded from attachment intake"
+                        .into(),
+                );
+            }
+            (path, false)
+        }
+    };
     // O_NOFOLLOW closes the final-component replacement race. Canonical ancestors
     // must remain stable under this local, same-user workspace contract.
     use std::os::unix::fs::OpenOptionsExt;
@@ -216,7 +276,8 @@ pub fn read_file(root: &Path, path: &Path) -> Result<Attachment, String> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&path)
         .map_err(|_| "Selected file unavailable")?;
-    if !file.metadata().map_err(|_| "File unavailable")?.is_file() {
+    let meta = file.metadata().map_err(|_| "File unavailable")?;
+    if !meta.is_file() {
         return Err("Select a regular file".into());
     }
     let png = path
@@ -232,32 +293,51 @@ pub fn read_file(root: &Path, path: &Path) -> Result<Attachment, String> {
         .take(limit as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| "Could not read selected file")?;
-    if bytes.len() > limit {
-        return Err(format!("Attachment exceeds the {} KiB limit", limit / 1024));
-    }
     let label = path
         .strip_prefix(root.canonicalize().map_err(|_| "Workspace unavailable")?)
         .unwrap_or(&path)
         .display()
         .to_string();
     if png {
+        if bytes.len() > limit {
+            return Err(format!("Attachment exceeds the {} KiB limit", limit / 1024));
+        }
         return image(bytes, label);
     }
-    let text = String::from_utf8(bytes)
-        .map_err(|_| "Only UTF-8 text files and PNG images are supported")?;
-    if text.contains('\0') {
-        return Err("Binary files are unsupported; select UTF-8 text or PNG".into());
+    let inline = inside && bytes.len() <= limit && !bytes.contains(&0);
+    if let Some(text) = inline.then(|| String::from_utf8(bytes).ok()).flatten() {
+        return Ok(Attachment {
+            id: OpId::new().to_string(),
+            label: label.clone(),
+            block: InputBlock::Text {
+                text: format!("Attached workspace file: {label}\n{text}"),
+            },
+            preview: None,
+            custody: None,
+            marker: None,
+        });
     }
-    Ok(Attachment {
-        id: OpId::new().to_string(),
-        label: label.clone(),
-        block: InputBlock::Text {
-            text: format!("Attached workspace file: {label}\n{text}"),
-        },
-        preview: None,
-        custody: None,
-        marker: None,
-    })
+    if inside {
+        return Ok(linked(&path, meta.len()));
+    }
+    if meta.len() > MAX_SAVED_BYTES {
+        return Err("Attachment exceeds the 1 GiB limit".into());
+    }
+    // One fresh folder per file keeps its name, so its format stays readable,
+    // and two files of one name never meet.
+    use std::os::unix::fs::DirBuilderExt;
+    let folder = saved.join(OpId::new().to_string());
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&folder)
+        .map_err(|_| "Attachment folder unavailable")?;
+    let copy = folder.join(path.file_name().ok_or("Select a regular file")?);
+    let kept = std::fs::copy(&path, &copy).map_err(|_| {
+        let _ = std::fs::remove_dir_all(&folder);
+        "Could not save the attachment"
+    })?;
+    Ok(linked(&copy, kept))
 }
 pub fn image(bytes: Vec<u8>, label: String) -> Result<Attachment, String> {
     if bytes.len() > crate::store::intake::MAX_IMAGE_BYTES {
