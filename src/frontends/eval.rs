@@ -199,6 +199,41 @@ async fn trial(
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
+    if model == "scripted" && research {
+        use crate::engine::history::{check_wire, to_wire};
+        let widths = |log: &[Envelope]| {
+            let messages = to_wire(log);
+            check_wire(&messages).unwrap();
+            messages
+                .iter()
+                .filter_map(|m| m["tool_calls"].as_array().map(Vec::len))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(widths(&events), [1, 1, 1, 1]);
+        // Start the first two reads together. Finish the second before the first.
+        let mut parallel = events.clone();
+        let positions: Vec<_> = events
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                matches!(
+                    e.event,
+                    Event::ItemStarted {
+                        kind: ItemKind::ToolCall,
+                        ..
+                    } | Event::ItemCompleted {
+                        body: Item::ToolCall { .. },
+                        ..
+                    }
+                )
+                .then_some(i)
+            })
+            .collect();
+        for (to, from) in [(1, 2), (2, 3), (3, 1)] {
+            parallel[positions[to]].event = events[positions[from]].event.clone();
+        }
+        assert_eq!(widths(&parallel), [2, 1, 1]);
+    }
     let laws = crate::protocol::laws::check_transcript(&events).is_ok();
     let mut replay = Transcript::default();
     for e in &events {
@@ -237,6 +272,18 @@ async fn trial(
             }
         })
         .collect();
+    let failure = match gui.turns.values().next() {
+        Some(TurnState::Ended {
+            reason: StopReason::Error { message, .. },
+            ..
+        }) => match message.as_str() {
+            "opaque reasoning contradicts tool history" => Some("snapshot_mismatch"),
+            "unpaired tool history" => Some("unpaired"),
+            "provider request refused (HTTP 400)" => Some("http_400"),
+            _ => Some("other"),
+        },
+        _ => None,
+    };
     let ending = match gui.turns.values().next() {
         Some(TurnState::Ended {
             reason: StopReason::EndTurn,
@@ -332,7 +379,7 @@ async fn trial(
     }
     let success = laws && consistent && file && ending == "end";
     let case = if research { 4 } else { n % 4 };
-    json!({"case":case,"trial":n,"model":model,"ms":start.elapsed().as_millis(),"first_action_ms":first_action_ms,"ending":ending,"gui":consistent,"cards":cards,"presentation":presentation,"laws":laws,"file":file,"tools":tools,"calls":calls,"success":success,"pass":success&&tools&&cards&&presentation})
+    json!({"case":case,"trial":n,"model":model,"ms":start.elapsed().as_millis(),"first_action_ms":first_action_ms,"ending":ending,"failure":failure,"gui":consistent,"cards":cards,"presentation":presentation,"laws":laws,"file":file,"tools":tools,"calls":calls,"success":success,"pass":success&&tools&&cards&&presentation})
 }
 
 fn call(name: &str, args: serde_json::Value) -> Vec<u8> {

@@ -56,6 +56,10 @@ pub fn tagged(log: &[Envelope]) -> Vec<(Seq, WireMessage)> {
     let mut assistant = json!({"role":"assistant","content":""});
     let mut origin = Seq(0);
     let mut results = vec![];
+    // All calls in a native round start before any result is committed.
+    // Keep the start order but close the group before the next model response,
+    // including rounds with no assistant text between tool calls.
+    let mut pending = std::collections::BTreeSet::new();
     fn flush(
         out: &mut Vec<(Seq, Value)>,
         assistant: &mut Value,
@@ -118,6 +122,7 @@ pub fn tagged(log: &[Envelope]) -> Vec<(Seq, WireMessage)> {
                         output,
                         ..
                     } => {
+                        pending.insert(*item);
                         if assistant.get("tool_calls").is_none() {
                             assistant["tool_calls"] = json!([]);
                         }
@@ -127,6 +132,9 @@ pub fn tagged(log: &[Envelope]) -> Vec<(Seq, WireMessage)> {
                     }
                     _ => {}
                 }
+            }
+            Event::ItemCompleted { item, .. } if pending.remove(item) && pending.is_empty() => {
+                flush(&mut out, &mut assistant, &mut origin, &mut results);
             }
             Event::TurnEnded { .. } => flush(&mut out, &mut assistant, &mut origin, &mut results),
             _ => {}
