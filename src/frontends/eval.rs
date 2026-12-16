@@ -319,6 +319,18 @@ async fn trial(
             reason: StopReason::MaxRounds,
             ..
         }) => "round_limit".into(),
+        Some(TurnState::Ended {
+            reason: StopReason::MaxTokens,
+            ..
+        }) => "token_limit".into(),
+        Some(TurnState::Ended {
+            reason: StopReason::Cancelled,
+            ..
+        }) => "cancelled".into(),
+        Some(TurnState::Ended {
+            reason: StopReason::Interrupted,
+            ..
+        }) => "interrupted".into(),
         _ => "unexpected".to_owned(),
     };
     let mut reads = std::collections::BTreeSet::new();
@@ -354,6 +366,9 @@ async fn trial(
     }
     if let Some(dir) = game {
         // This is a delivery receipt only. Never compile or run provider output here.
+        // Private synthetic replay, kept out of the public results.
+        let mut replay_file = fs::File::create_new(dir.join("session.jsonl")).unwrap();
+        std::io::Write::write_all(&mut replay_file, log.as_bytes()).unwrap();
         let mut files = Vec::new();
         for name in ["cards.rs", "rules.rs"] {
             if let Ok(bytes) = fs::read(cwd.join(name))
@@ -607,7 +622,7 @@ async fn live() {
             assert!(model.starts_with("claude-"));
             let key = Secret::new(std::env::var("ANTHROPIC_API_KEY").unwrap(), &set);
             let mut api = Anthropic::new("", key, set.clone(), options).unwrap();
-            api.max_tokens = Some(if game { 5000 } else { 1200 });
+            api.max_tokens = Some(if game { 12000 } else { 1200 });
             let api = Arc::new(api);
             (api.clone(), Box::new(move || api.request_count()))
         } else {
