@@ -815,6 +815,9 @@ impl TrialCapability {
             let (mut file, existed) = cap.write_file(path, fence)?;
             let before = trial_read(&file)?;
             fence()?;
+            if existed && before == content {
+                return Ok((TRIAL_UNCHANGED.to_owned(), vec![]));
+            }
             use std::io::{Seek, Write};
             file.rewind().map_err(|_| "trial seek failed")?;
             file.write_all(content.as_bytes())
@@ -824,14 +827,10 @@ impl TrialCapability {
             let unified = trial_safe_text(&diff(Path::new(path), &before, content), &ctx.redactor);
             Ok((
                 // The GUI keeps the diff. The model already supplied the complete file.
-                if existed && before == content {
-                    TRIAL_UNCHANGED.to_owned()
-                } else {
-                    format!(
-                        "Write succeeded ({} bytes). If the task is complete, reply now without more tools.",
-                        content.len()
-                    )
-                },
+                format!(
+                    "Write succeeded ({} bytes). If the task is complete, reply now without more tools.",
+                    content.len()
+                ),
                 vec![Item::FileChange {
                     path: PathBuf::from(path),
                     change: if existed {
@@ -1142,6 +1141,47 @@ mod trial_tests {
         assert!(!ctx.cwd.join("fixed").exists());
         cap.finish().await;
     }
+    #[tokio::test]
+    async fn unchanged_trial_write_preserves_mtime_and_emits_no_edit() {
+        let (_temp, cap, ctx) = fixture().await;
+        let registry = Registry::trial(cap.clone());
+        let path = ctx.cwd.join("output");
+        let write = |content: &str| {
+            registry.run(
+                "write",
+                json!({"path":"output","content":content}),
+                ctx.clone(),
+                Some(Permit::approval("write".into(), 1)),
+            )
+        };
+        let created = write("").await;
+        assert!(matches!(
+            &created.changes[..],
+            [Item::FileChange {
+                change: ChangeKind::Add,
+                ..
+            }]
+        ));
+        let changed = write("β\n").await;
+        assert!(matches!(
+            &changed.changes[..],
+            [Item::FileChange {
+                change: ChangeKind::Modify,
+                ..
+            }]
+        ));
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        let before = file.metadata().unwrap().modified().unwrap();
+        let repeated = write("β\n").await;
+        assert!(!repeated.failed);
+        assert!(repeated.changes.is_empty());
+        assert_eq!(file.metadata().unwrap().modified().unwrap(), before);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "β\n");
+        cap.finish().await;
+    }
+
     #[tokio::test]
     async fn confined_real_write_read_and_descriptor_substitution_preserve_external_bytes() {
         let (temp, cap, ctx) = fixture().await;
