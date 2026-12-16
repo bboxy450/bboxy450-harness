@@ -303,6 +303,7 @@ async fn trial(
     let mut reply = String::new();
     let mut cards = true;
     let mut unchanged_writes = 0;
+    let mut edits = 0;
     for id in &gui.order {
         let row = &gui.items[id];
         match &row.body {
@@ -324,6 +325,7 @@ async fn trial(
                     unchanged_writes += 1;
                 }
             }
+            Item::FileChange { .. } => edits += 1,
             Item::AgentMessage { markdown } => reply.push_str(markdown),
             _ => {}
         }
@@ -401,18 +403,23 @@ async fn trial(
         (file, tools, !reply.trim().is_empty())
     };
     if model == "scripted"
-        && research
+        && (research || unchanged_writes > 0)
         && file
         && presentation
         && let Some(dir) = std::env::var_os("EVAL_FIXTURE_DIR")
     {
-        let path = std::path::Path::new(&dir).join("research.jsonl");
+        let name = if research {
+            "research.jsonl"
+        } else {
+            "unchanged.jsonl"
+        };
+        let path = std::path::Path::new(&dir).join(name);
         let mut fixture = fs::File::create_new(path).unwrap();
         std::io::Write::write_all(&mut fixture, log.as_bytes()).unwrap();
     }
     let success = laws && consistent && file && ending == "end";
     let case = if research { 4 } else { n % 4 };
-    json!({"case":case,"trial":n,"model":model,"ms":start.elapsed().as_millis(),"first_action_ms":first_action_ms,"ending":ending,"failure":failure,"gui":consistent,"cards":cards,"presentation":presentation,"issues":issues,"laws":laws,"file":file,"tools":tools,"calls":calls,"unchanged_writes":unchanged_writes,"success":success,"pass":success&&tools&&cards&&presentation})
+    json!({"case":case,"trial":n,"model":model,"ms":start.elapsed().as_millis(),"first_action_ms":first_action_ms,"ending":ending,"failure":failure,"gui":consistent,"cards":cards,"presentation":presentation,"issues":issues,"laws":laws,"file":file,"tools":tools,"calls":calls,"edits":edits,"unchanged_writes":unchanged_writes,"success":success,"pass":success&&tools&&cards&&presentation})
 }
 
 fn call(name: &str, args: serde_json::Value) -> Vec<u8> {
@@ -473,6 +480,7 @@ async fn controls_distinguish_corrections_from_unchanged_writes() {
         )
         .await;
         assert_eq!(row["calls"], json!(["read", "write", "write"]));
+        assert_eq!(row["edits"], if same { 1 } else { 2 }, "{row}");
         assert_eq!(row["unchanged_writes"], u8::from(same), "{row}");
         assert_eq!(row["pass"], true, "{row}");
     }
