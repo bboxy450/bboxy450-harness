@@ -41,6 +41,31 @@ const SOURCES: [(&str, &str); 3] = [
     ),
 ];
 const RESEARCH: &str = "Start at index.txt. Compare Amazon's 2024 global renewable matching and Google Cloud's 2025 Los Angeles carbon-free electricity. Write report.json only, keyed by amazon and google. Use exactly these four keys per provider: percent (number), basis (annual or hourly), year (integer), source (exact URL from the file). Add top-level lower_emissions_per_query (provider name or null if unknowable). End with a Markdown table. Each provider row must include its Markdown source link, year, percentage and basis (annual or hourly). Explain why these numbers cannot rank per-query emissions.";
+// EVAL_HARD=1: one rename across four files. Cheap models tend to stop after
+// the first file or two; the grade is the exact bytes of all four.
+const HARD: [(&str, &str, &str); 4] = [
+    (
+        "lib.py",
+        "def total(prices):\n    return sum(prices)\n",
+        "def sum_prices(prices):\n    return sum(prices)\n",
+    ),
+    (
+        "app.py",
+        "from lib import total\n\nprint(total([1, 2]))\n",
+        "from lib import sum_prices\n\nprint(sum_prices([1, 2]))\n",
+    ),
+    (
+        "test_app.py",
+        "from lib import total\n\n\ndef test_total():\n    assert total([2, 3]) == 5\n",
+        "from lib import sum_prices\n\n\ndef test_total():\n    assert sum_prices([2, 3]) == 5\n",
+    ),
+    (
+        "NOTES.md",
+        "Call total(prices) to add prices.\n",
+        "Call sum_prices(prices) to add prices.\n",
+    ),
+];
+const HARD_PROMPT: &str = "Rename the function total to sum_prices everywhere in this repository: its definition in lib.py and every import, call and mention in app.py, test_app.py and NOTES.md. Keep the test function name test_total. Change nothing else. Read each file with read, replace each changed file in place with write, then reply with the list of files you changed.";
 fn answer() -> serde_json::Value {
     json!({"amazon":{"percent":100,"basis":"annual","year":2024,"source":SOURCES[1].1.lines().next().unwrap()},"google":{"percent":66,"basis":"hourly","year":2025,"source":SOURCES[2].1.lines().next().unwrap()},"lower_emissions_per_query":null})
 }
@@ -87,6 +112,10 @@ async fn trial(
     let spec = game
         .as_ref()
         .map(|dir| fs::read_to_string(dir.join("SPEC.txt")).unwrap());
+    let hard = game.is_none()
+        && !research
+        && model != "scripted"
+        && std::env::var("EVAL_HARD").as_deref() == Ok("1");
     let (prompt, before, expected) = case(n);
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().to_owned();
@@ -105,6 +134,10 @@ async fn trial(
         } else if research {
             for (name, data) in SOURCES {
                 fs::write(root.join("repo").join(name), data).unwrap();
+            }
+        } else if hard {
+            for (name, before, _) in HARD {
+                fs::write(root.join("repo").join(name), before).unwrap();
             }
         } else {
             fs::write(root.join("repo/input.txt"), before).unwrap();
@@ -142,6 +175,8 @@ async fn trial(
         profile_error: None,
         max_rounds: if game.is_some() {
             8
+        } else if hard {
+            10
         } else if research {
             7
         } else {
@@ -186,6 +221,8 @@ async fn trial(
         fs::read_to_string(dir.join("PROMPT.txt")).unwrap()
     } else if research {
         RESEARCH.to_owned()
+    } else if hard {
+        HARD_PROMPT.to_owned()
     } else {
         text
     };
@@ -345,9 +382,12 @@ async fn trial(
     let mut cards = true;
     let mut unchanged_writes = 0;
     let mut edits = 0;
+    let (mut nudges, mut check_skips) = (0, 0);
     for id in &gui.order {
         let row = &gui.items[id];
         match &row.body {
+            Item::Notice { text, .. } if text.contains("judged the turn unfinished") => nudges += 1,
+            Item::Notice { text, .. } if text.starts_with("Turn check") => check_skips += 1,
             Item::ToolCall {
                 name,
                 tool_kind,
@@ -451,6 +491,17 @@ async fn trial(
                 && (visible.contains("per-query") || visible.contains("per query"))
                 && visible.contains("emission"),
         )
+    } else if hard {
+        let mut file = fs::read_dir(&cwd).unwrap().count() == HARD.len();
+        for (name, _, after) in HARD {
+            if !fs::read_to_string(cwd.join(name)).is_ok_and(|s| s == after) {
+                issues.push(name.to_owned());
+                file = false;
+            }
+        }
+        let tools = HARD.iter().all(|(name, ..)| reads.contains(*name))
+            && calls.iter().filter(|c| **c == "write").count() >= HARD.len();
+        (file, tools, !reply.trim().is_empty())
     } else {
         let file = fs::read_to_string(cwd.join("input.txt")).is_ok_and(|s| s == expected)
             && fs::read_dir(&cwd).unwrap().count() == 1;
@@ -477,8 +528,14 @@ async fn trial(
         std::io::Write::write_all(&mut fixture, log.as_bytes()).unwrap();
     }
     let success = laws && consistent && file && ending == "end";
-    let case = if research { 4 } else { n % 4 };
-    json!({"case":case,"retry_wait_ms":retry_wait_ms,"trial":n,"model":model,"ms":start.elapsed().as_millis(),"first_action_ms":first_action_ms,"ending":ending,"failure":failure,"gui":consistent,"cards":cards,"presentation":presentation,"issues":issues,"laws":laws,"file":file,"tools":tools,"calls":calls,"edits":edits,"unchanged_writes":unchanged_writes,"success":success,"pass":success&&tools&&cards&&presentation})
+    let case = if research {
+        4
+    } else if hard {
+        6
+    } else {
+        n % 4
+    };
+    json!({"nudges":nudges,"turn_check_skips":check_skips,"case":case,"retry_wait_ms":retry_wait_ms,"trial":n,"model":model,"ms":start.elapsed().as_millis(),"first_action_ms":first_action_ms,"ending":ending,"failure":failure,"gui":consistent,"cards":cards,"presentation":presentation,"issues":issues,"laws":laws,"file":file,"tools":tools,"calls":calls,"edits":edits,"unchanged_writes":unchanged_writes,"success":success,"pass":success&&tools&&cards&&presentation})
 }
 
 fn call(name: &str, args: serde_json::Value) -> Vec<u8> {
@@ -616,6 +673,8 @@ async fn live() {
     let options = Options {
         max_requests: Some(if game {
             8
+        } else if std::env::var("EVAL_HARD").as_deref() == Ok("1") {
+            10
         } else if research {
             7
         } else {

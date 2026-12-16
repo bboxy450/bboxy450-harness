@@ -45,7 +45,8 @@ def build(target):
 
 def run(binary, target, provider, model, credential, key, n, research, game=None, jev=None):
     env = dict(HOME=str(target), PATH="/usr/bin:/bin", EVAL_PROVIDER=provider,
-               EVAL_MODEL=model, EVAL_TRIAL=str(n), EVAL_RESEARCH=str(int(research)))
+               EVAL_MODEL=model, EVAL_TRIAL=str(n), EVAL_RESEARCH=str(int(research)),
+               EVAL_HARD=os.environ.get("EVAL_HARD", "0"))
     if game:
         env["EVAL_GAME_DIR"] = str(game)
     env[credential] = key
