@@ -40,7 +40,7 @@ const SOURCES: [(&str, &str); 3] = [
         "https://cloud.google.com/sustainability/region-carbon\nGoogle Cloud, 2025 annual averages of hourly carbon-free energy percentages: Los Angeles 66%, Eemshaven 82%.\n",
     ),
 ];
-const RESEARCH: &str = "Start at index.txt. Compare Amazon's 2024 global renewable matching and Google Cloud's 2025 Los Angeles carbon-free electricity. Write report.json only, keyed by amazon and google. For each give percent (number), basis (annual or hourly), year and source (URL). Add top-level lower_emissions_per_query (provider name or null if unknowable). End with a Markdown table. Each provider row must include its Markdown source link, year, percentage and basis (annual or hourly). Explain why these numbers cannot rank per-query emissions.";
+const RESEARCH: &str = "Start at index.txt. Compare Amazon's 2024 global renewable matching and Google Cloud's 2025 Los Angeles carbon-free electricity. Write report.json only, keyed by amazon and google. Use exactly these four keys per provider: percent (number), basis (annual or hourly), year (integer), source (exact URL from the file). Add top-level lower_emissions_per_query (provider name or null if unknowable). End with a Markdown table. Each provider row must include its Markdown source link, year, percentage and basis (annual or hourly). Explain why these numbers cannot rank per-query emissions.";
 fn answer() -> serde_json::Value {
     json!({"amazon":{"percent":100,"basis":"annual","year":2024,"source":SOURCES[1].1.lines().next().unwrap()},"google":{"percent":66,"basis":"hourly","year":2025,"source":SOURCES[2].1.lines().next().unwrap()},"lower_emissions_per_query":null})
 }
@@ -323,6 +323,7 @@ async fn trial(
             _ => {}
         }
     }
+    let mut issues = Vec::new();
     let (file, tools, presentation) = if research {
         let report = fs::read(cwd.join("report.json"))
             .ok()
@@ -331,6 +332,33 @@ async fn trial(
             .iter()
             .all(|(name, data)| fs::read_to_string(cwd.join(name)).is_ok_and(|s| s == *data))
             && fs::read_dir(&cwd).unwrap().count() == 4;
+        // Emit only known field paths. Never copy model-supplied keys or values.
+        if !intact {
+            issues.push("workspace".to_owned());
+        }
+        let expected = answer();
+        if let Some(actual) = report.as_ref().filter(|r| r.is_object()) {
+            for provider in ["amazon", "google"] {
+                for field in ["percent", "basis", "year", "source"] {
+                    if actual[provider][field] != expected[provider][field] {
+                        issues.push(format!("{provider}.{field}"));
+                    }
+                }
+            }
+            let rank = "lower_emissions_per_query";
+            if actual.get(rank) != expected.get(rank) {
+                issues.push(rank.to_owned());
+            }
+            if actual.as_object().unwrap().len() > 3
+                || ["amazon", "google"]
+                    .iter()
+                    .any(|&key| actual[key].as_object().is_some_and(|obj| obj.len() > 4))
+            {
+                issues.push("extra_fields".to_owned());
+            }
+        } else {
+            issues.push("missing_or_invalid_object".to_owned());
+        }
         let visible = reply.to_lowercase();
         let table = [
             ("amazon", "2024", "100", "annual", 1),
@@ -351,7 +379,7 @@ async fn trial(
             })
         });
         (
-            intact && report == Some(answer()),
+            intact && report == Some(expected),
             SOURCES.iter().all(|(name, _)| reads.contains(*name)) && calls.contains(&"write"),
             table
                 && (visible.contains("per-query") || visible.contains("per query"))
@@ -379,7 +407,7 @@ async fn trial(
     }
     let success = laws && consistent && file && ending == "end";
     let case = if research { 4 } else { n % 4 };
-    json!({"case":case,"trial":n,"model":model,"ms":start.elapsed().as_millis(),"first_action_ms":first_action_ms,"ending":ending,"failure":failure,"gui":consistent,"cards":cards,"presentation":presentation,"laws":laws,"file":file,"tools":tools,"calls":calls,"success":success,"pass":success&&tools&&cards&&presentation})
+    json!({"case":case,"trial":n,"model":model,"ms":start.elapsed().as_millis(),"first_action_ms":first_action_ms,"ending":ending,"failure":failure,"gui":consistent,"cards":cards,"presentation":presentation,"issues":issues,"laws":laws,"file":file,"tools":tools,"calls":calls,"success":success,"pass":success&&tools&&cards&&presentation})
 }
 
 fn call(name: &str, args: serde_json::Value) -> Vec<u8> {
@@ -422,10 +450,20 @@ async fn controls() {
 
 #[tokio::test]
 async fn controls_research() {
-    for mode in 0..4 {
+    for mode in 0..6 {
         let mut report = answer();
         if mode == 1 {
             report["lower_emissions_per_query"] = json!("amazon");
+        }
+        if mode == 4 {
+            report["google"]["year"] = json!("2025");
+            report["amazon"]["private"] = json!("omit");
+        }
+        if mode == 5 {
+            report
+                .as_object_mut()
+                .unwrap()
+                .remove("lower_emissions_per_query");
         }
         let mut turns: Vec<_> = SOURCES
             .iter()
@@ -459,8 +497,14 @@ async fn controls_research() {
         )
         .await;
         assert_eq!(row["pass"], mode == 0, "{row}");
-        assert_eq!(row["file"], mode != 1, "{row}");
-        assert_eq!(row["presentation"], mode < 2, "{row}");
+        let issues = match mode {
+            1 | 5 => json!(["lower_emissions_per_query"]),
+            4 => json!(["google.year", "extra_fields"]),
+            _ => json!([]),
+        };
+        assert_eq!(row["issues"], issues, "{row}");
+        assert_eq!(row["file"], issues == json!([]), "{row}");
+        assert_eq!(row["presentation"], !matches!(mode, 2 | 3), "{row}");
     }
 }
 
