@@ -423,3 +423,18 @@ answer structure and first visible action latency. Live web discovery, original
 site reproduction and pixel parity remain outside this score. A successful
 artifact and clean ending count separately from the stricter presentation and
 tool checks. Keep raw logs private.
+
+## Paired WASM game dispatch
+
+Put a synthetic PROMPT.txt and SPEC.txt in a fresh directory per model.
+The prompt should require reading SPEC.txt and writing cards.rs and rules.rs.
+Run `EVAL_GAME_DIR=/path/to/attempt EVAL_MODELS=z-ai/glm-5.3:free make eval-native`.
+For a paid comparison use the explicit Anthropic settings above and the same
+two files. Compare the input hashes in each run/receipt.json. The driver
+reserves run/ privately and refuses reuse, even after interruption.
+
+Case 5 allows eight provider requests and 720 seconds. A pass confirms delivery
+of two nonempty files, a clean end and consistent protocol replay. Review
+generated source before separate compilation and gameplay checks. Never
+execute it inside the provider process. Inspect the private synthetic session
+with `bboxy450-harness gui --replay /path/to/attempt/run/session.jsonl`.

@@ -7,6 +7,7 @@
 """One signed source, synthetic trials only. Never forward the caller environment."""
 import datetime
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -42,13 +43,15 @@ def build(target):
     return binary
 
 
-def run(binary, target, provider, model, credential, key, n, research):
+def run(binary, target, provider, model, credential, key, n, research, game=None):
     env = dict(HOME=str(target), PATH="/usr/bin:/bin", EVAL_PROVIDER=provider,
                EVAL_MODEL=model, EVAL_TRIAL=str(n), EVAL_RESEARCH=str(int(research)))
+    if game:
+        env["EVAL_GAME_DIR"] = str(game)
     env[credential] = key
     result = subprocess.run([binary, "frontends::eval::live", "--exact",
                              "--ignored", "--nocapture"], env=env,
-                            capture_output=True, text=True, timeout=165)
+                            capture_output=True, text=True, timeout=755 if game else 165)
     rows = [json.loads(line[5:]) for line in result.stdout.splitlines()
             if line.startswith("EVAL ")]
     if len(rows) != 1:
@@ -77,6 +80,15 @@ def main():
         head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
         subprocess.run(["git", "verify-commit", head], check=True)
         selected = os.environ.get("EVAL_MODELS", "").split()
+        game = None
+        if "EVAL_GAME_DIR" in os.environ:
+            if (len(selected) != 1 or os.environ.get("EVAL_TRIALS", "1") != "1"
+                    or os.environ.get("EVAL_RESEARCH") == "1"):
+                sys.exit("Game generation requires one explicit model, one trial and no research mode")
+            source = Path(os.environ["EVAL_GAME_DIR"]).resolve(strict=True)
+            game = source / "run"
+            if game.exists():
+                sys.exit("Game run exists. Preserve it and use a fresh directory")
         if paid:
             if not selected or not all(name.startswith("claude-") for name in selected):
                 sys.exit("Explicit Claude model IDs required")
@@ -89,17 +101,28 @@ def main():
                 "glm" not in name, name.startswith("~"), "nemotron-3.5-super" not in name, name))
         binary = build(target)
         failures = completed = 0
-        trials = int(os.environ.get("EVAL_TRIALS", "4"))
+        trials = int(os.environ.get("EVAL_TRIALS", "1" if game else "4"))
         research = os.environ.get("EVAL_RESEARCH") == "1"
         sweep = os.environ.get("EVAL_SWEEP") == "1"
         with (target / "native-eval.jsonl").open("a") as ledger:
             for model in models:
                 for n in range(trials):
-                    if not paid and api("key", key)["free_model_daily_requests"]["remaining"] < (7 if research else 4):
+                    if not paid and api("key", key)["free_model_daily_requests"]["remaining"] < (8 if game else 7 if research else 4):
                         return 75
+                    if game:
+                        inputs = {name: (source / name).read_bytes()
+                                  for name in ("PROMPT.txt", "SPEC.txt")}
+                        game.mkdir(mode=0o700)
+                        for name, data in inputs.items():
+                            (game / name).write_bytes(data)
                     started = time.monotonic()
-                    row = run(binary, target, provider, model, credential, key, n, research)
+                    row = run(binary, target, provider, model, credential, key, n, research, game)
                     row["source"] = head
+                    if game:
+                        row["hashes"] = {name: hashlib.sha256(data).hexdigest()
+                                         for name, data in inputs.items()}
+                        with (game / "receipt.json").open("x") as receipt:
+                            json.dump(row, receipt, indent=2)
                     print(json.dumps(row), file=ledger, flush=True)
                     print(json.dumps(row), flush=True)
                     if not paid:
