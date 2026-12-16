@@ -1809,11 +1809,11 @@ pub fn hits(key: &str, out: &str, pattern: &str, cwd: &str, ink: &Ink) -> c::Ele
 }
 
 // ---------- parallel tool calls: harness.js mount() puts consecutive tool cards on one rail ----------
-/// `.hx-group::after`: "N CALLS · ONE ROUND", 10px 600 +0.06em, seat 70% over fg-dim, in the
+/// `.hx-group::after`: "N CALLS", 10px 600 +0.06em, seat 70% over fg-dim, in the
 /// 15px line box that sits on the group's top edge.
 pub fn group_caption(key: &str, n: usize, ink: &Ink) -> c::Element {
     let mut t = c::Text::new(
-        format!("{n} CALLS · ONE ROUND"),
+        format!("{n} CALLS"),
         ui::Text {
             step: ui::TypeStep::Body,
             size: Some(10.),

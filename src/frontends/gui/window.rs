@@ -543,14 +543,8 @@ impl App {
                     warn("clipboard", error);
                 }
             }
-            Desktop::NewTab
-            | Desktop::SplitRight
-            | Desktop::SplitDown
-            | Desktop::Settings
-            | Desktop::CloseFocusedSeat
-            | Desktop::MuteFocusedSeat
-            // the term restarts itself and its seats; one harness window has nothing to keep
-            | Desktop::Restart => {}
+            // Terminal-only actions vary between the published desktop and the term workspace.
+            _ => {}
         }
         if let Some(window) = &self.window {
             window.request_redraw();

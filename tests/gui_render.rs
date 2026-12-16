@@ -329,7 +329,7 @@ async fn native_chunks_do_not_change_replayed_rows() {
                             .unwrap();
                         assert_eq!(
                             caption(frame.layout.as_ref().unwrap(), *first_tool).as_deref(),
-                            Some("2 CALLS · ONE ROUND"),
+                            Some("2 CALLS"),
                             "NativeReplayGroupUnchanged"
                         );
                     }
@@ -1845,7 +1845,7 @@ async fn loop_card_folds_through_the_latest_repeat_and_leaves_the_live_tail() {
 }
 
 /// harness.js mount(): consecutive tool cards with no other block between them share a
-/// rail and a "N CALLS · ONE ROUND" caption. One call is no group; a reasoning or message
+/// rail and a "N CALLS" caption. One call is no group; a reasoning or message
 /// block (a new round) and a turn boundary end the run; a usage item never mounts, so it
 /// neither joins nor breaks one.
 #[tokio::test]
@@ -1886,7 +1886,7 @@ async fn parallel_tool_calls_share_a_rail_and_caption() {
     let two = vec![read(1), read(3)];
     let (a, b) = (two[0].id, two[1].id);
     let layout = face_layout(two).await;
-    assert_eq!(caption(&layout, a).as_deref(), Some("2 CALLS · ONE ROUND"));
+    assert_eq!(caption(&layout, a).as_deref(), Some("2 CALLS"));
     assert_eq!(caption(&layout, b), None);
     assert!(
         (card_x(&layout, a) - column - 14.).abs() < 0.5,
@@ -1899,10 +1899,7 @@ async fn parallel_tool_calls_share_a_rail_and_caption() {
     let three = vec![read(1), read(3), read(5)];
     let ids: Vec<ItemId> = three.iter().map(|r| r.id).collect();
     let layout = face_layout(three).await;
-    assert_eq!(
-        caption(&layout, ids[0]).as_deref(),
-        Some("3 CALLS · ONE ROUND")
-    );
+    assert_eq!(caption(&layout, ids[0]).as_deref(), Some("3 CALLS"));
     assert!(ids[1..].iter().all(|id| caption(&layout, *id).is_none()));
 
     // across rounds: a thought between two calls ends the run; two rounds of two make two groups
@@ -1919,15 +1916,9 @@ async fn parallel_tool_calls_share_a_rail_and_caption() {
     let layout = face_layout(rounds).await;
     assert_eq!(caption(&layout, ids[0]), None);
     assert!((card_x(&layout, ids[0]) - column).abs() < 0.5);
-    assert_eq!(
-        caption(&layout, ids[2]).as_deref(),
-        Some("2 CALLS · ONE ROUND")
-    );
+    assert_eq!(caption(&layout, ids[2]).as_deref(), Some("2 CALLS"));
     assert_eq!(caption(&layout, ids[3]), None);
-    assert_eq!(
-        caption(&layout, ids[5]).as_deref(),
-        Some("2 CALLS · ONE ROUND")
-    );
+    assert_eq!(caption(&layout, ids[5]).as_deref(), Some("2 CALLS"));
     assert_eq!(caption(&layout, ids[6]), None);
 
     // across turns: the receipt block sits between them on the web
@@ -1946,10 +1937,7 @@ async fn parallel_tool_calls_share_a_rail_and_caption() {
     let with_usage = vec![read(1), face_row(turn, 3, usage), read(5)];
     let ids: Vec<ItemId> = with_usage.iter().map(|r| r.id).collect();
     let layout = face_layout(with_usage).await;
-    assert_eq!(
-        caption(&layout, ids[0]).as_deref(),
-        Some("2 CALLS · ONE ROUND")
-    );
+    assert_eq!(caption(&layout, ids[0]).as_deref(), Some("2 CALLS"));
 }
 
 /// A Search card's head reads `Search <pattern> in <path>` (harness.js `where`), and every
