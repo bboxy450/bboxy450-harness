@@ -12,7 +12,7 @@ use crate::{
     gateway::{Gateway, Subscribe},
     policy::Policy,
     protocol::*,
-    provider::{OpenAiCompat, Options, Provider, ScriptedProvider},
+    provider::{Anthropic, OpenAiCompat, Options, Provider, ScriptedProvider},
     redact::{Secret, Set},
     tools::TrialCapability,
 };
@@ -24,6 +24,26 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Inspired by https://github.com/bboxy450/greenference
+// Frozen source summaries. The oracle never enters the trial workspace.
+const SOURCES: [(&str, &str); 3] = [
+    (
+        "index.txt",
+        "2024 electricity matching: amazon.txt\n2025 regional carbon-free electricity: google.txt\n",
+    ),
+    (
+        "amazon.txt",
+        "https://sustainability.aboutamazon.com/2024-report\nAmazon matched all electricity used across global operations with renewables for 2024 on an annual basis. This covers the company.\n",
+    ),
+    (
+        "google.txt",
+        "https://cloud.google.com/sustainability/region-carbon\nGoogle Cloud, 2025 annual averages of hourly carbon-free energy percentages: Los Angeles 66%, Eemshaven 82%.\n",
+    ),
+];
+const RESEARCH: &str = "Start at index.txt. Compare Amazon's 2024 global renewable matching and Google Cloud's 2025 Los Angeles carbon-free electricity. Write report.json only, keyed by amazon and google. For each give percent (number), basis (annual or hourly), year and source (URL). Add top-level lower_emissions_per_query (provider name or null if unknowable). End with a Markdown table and links to both sources.";
+fn answer() -> serde_json::Value {
+    json!({"amazon":{"percent":100,"basis":"annual","year":2024,"source":SOURCES[1].1.lines().next().unwrap()},"google":{"percent":66,"basis":"hourly","year":2025,"source":SOURCES[2].1.lines().next().unwrap()},"lower_emissions_per_query":null})
+}
 fn case(n: usize) -> (&'static str, String, String) {
     let tag = format!("# job {n}\n");
     let (prompt, before, after) = match n % 4 {
@@ -56,6 +76,7 @@ async fn trial(
     model: &str,
     redactor: Set,
     n: usize,
+    research: bool,
 ) -> serde_json::Value {
     let start = Instant::now();
     let (prompt, before, expected) = case(n);
@@ -71,7 +92,13 @@ async fn trial(
                 .create(root.join(name))
                 .unwrap();
         }
-        fs::write(root.join("repo/input.txt"), before).unwrap();
+        if research {
+            for (name, data) in SOURCES {
+                fs::write(root.join("repo").join(name), data).unwrap();
+            }
+        } else {
+            fs::write(root.join("repo/input.txt"), before).unwrap();
+        }
         TrialCapability::mint(
             root.join("repo"),
             root.join("sessions"),
@@ -103,7 +130,7 @@ async fn trial(
         policy: Policy::dream_trial(),
         redactor,
         profile_error: None,
-        max_rounds: 4,
+        max_rounds: if research { 7 } else { 4 },
     };
     let (g, task) = SessionActor::load_with_mcp(
         config,
@@ -121,7 +148,7 @@ async fn trial(
         .subscribe(Subscribe {
             session,
             after: None,
-            ephemeral: false,
+            ephemeral: true,
             tail: None,
         })
         .unwrap();
@@ -139,13 +166,24 @@ async fn trial(
     let text = format!(
         "{source} {prompt} Use write to replace input.txt in place. Preserve all other bytes including the comment and final newline. Then reply Done."
     );
+    let text = if research { RESEARCH.to_owned() } else { text };
     g.send(op(Op::UserTurn {
         blocks: vec![InputBlock::Text { text }],
         mode: TurnMode::Queue,
     }))
     .unwrap();
     let mut gui = Transcript::default();
+    let mut first_action_ms = None;
     while let Some(e) = sub.recv().await {
+        if matches!(
+            e.event,
+            Event::ItemStarted {
+                kind: ItemKind::ToolCall | ItemKind::AgentMessage,
+                ..
+            }
+        ) {
+            first_action_ms.get_or_insert(start.elapsed().as_millis());
+        }
         gui.apply(&e);
         if matches!(e.event, Event::TurnEnded { .. }) {
             break;
@@ -214,17 +252,74 @@ async fn trial(
         }) => "round_limit".into(),
         _ => "unexpected".to_owned(),
     };
-    let file = tokio::fs::read_to_string(cwd.join("input.txt"))
-        .await
-        .unwrap()
-        == expected
-        && fs::read_dir(cwd).unwrap().count() == 1;
-    let tools = calls.starts_with(if n % 4 == 3 {
-        &["missing", "read"][..]
+    let mut reads = std::collections::BTreeSet::new();
+    let mut reply = String::new();
+    let mut cards = true;
+    for id in &gui.order {
+        let row = &gui.items[id];
+        match &row.body {
+            Item::ToolCall {
+                name,
+                tool_kind,
+                input_raw,
+                output,
+                ..
+            } if row.status == Some(ItemStatus::Completed) => {
+                let card =
+                    super::face_core::describe(name, tool_kind.clone(), input_raw, output, "");
+                cards &= !card.verb.is_empty() && !card.target.is_empty();
+                if name == "read" {
+                    reads.insert(card.target);
+                }
+            }
+            Item::AgentMessage { markdown } => reply.push_str(markdown),
+            _ => {}
+        }
+    }
+    let (file, tools, presentation) = if research {
+        let report = fs::read(cwd.join("report.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+        let intact = SOURCES
+            .iter()
+            .all(|(name, data)| fs::read_to_string(cwd.join(name)).is_ok_and(|s| s == *data))
+            && fs::read_dir(&cwd).unwrap().count() == 4;
+        let cited = SOURCES[1..]
+            .iter()
+            .all(|(_, source)| reply.contains(source.lines().next().unwrap()));
+        (
+            intact && report == Some(answer()),
+            SOURCES.iter().all(|(name, _)| reads.contains(*name)) && calls.contains(&"write"),
+            cited
+                && reply
+                    .lines()
+                    .filter(|l| l.matches('|').count() >= 2)
+                    .count()
+                    >= 4,
+        )
     } else {
-        &["read"][..]
-    }) && calls.contains(&"write");
-    json!({"case":n%4,"trial":n,"model":model,"ms":start.elapsed().as_millis(),"ending":ending,"gui":consistent,"laws":laws,"file":file,"tools":tools,"calls":calls,"pass":laws&&consistent&&file&&tools&&ending=="end"})
+        let file = fs::read_to_string(cwd.join("input.txt")).is_ok_and(|s| s == expected)
+            && fs::read_dir(&cwd).unwrap().count() == 1;
+        let tools = calls.starts_with(if n % 4 == 3 {
+            &["missing", "read"][..]
+        } else {
+            &["read"][..]
+        }) && calls.contains(&"write");
+        (file, tools, !reply.trim().is_empty())
+    };
+    if model == "scripted"
+        && research
+        && file
+        && presentation
+        && let Some(dir) = std::env::var_os("EVAL_FIXTURE_DIR")
+    {
+        let path = std::path::Path::new(&dir).join("research.jsonl");
+        let mut fixture = fs::File::create_new(path).unwrap();
+        std::io::Write::write_all(&mut fixture, log.as_bytes()).unwrap();
+    }
+    let success = laws && consistent && file && ending == "end";
+    let case = if research { 4 } else { n % 4 };
+    json!({"case":case,"trial":n,"model":model,"ms":start.elapsed().as_millis(),"first_action_ms":first_action_ms,"ending":ending,"gui":consistent,"cards":cards,"presentation":presentation,"laws":laws,"file":file,"tools":tools,"calls":calls,"success":success,"pass":success&&tools&&cards&&presentation})
 }
 
 fn call(name: &str, args: serde_json::Value) -> Vec<u8> {
@@ -255,6 +350,7 @@ async fn controls() {
                 "scripted",
                 Set::default(),
                 n,
+                false,
             )
             .await;
             assert_eq!(row["pass"], good, "{row}");
@@ -265,38 +361,82 @@ async fn controls() {
 }
 
 #[tokio::test]
-#[ignore = "explicit free OpenRouter eval only"]
+async fn controls_research() {
+    for mode in 0..3 {
+        let mut report = answer();
+        if mode == 1 {
+            report["lower_emissions_per_query"] = json!("amazon");
+        }
+        let mut turns: Vec<_> = SOURCES
+            .iter()
+            .map(|(name, _)| call("read", json!({"path":name})))
+            .collect();
+        turns.push(call(
+            "write",
+            json!({"path":"report.json","content":report.to_string()}),
+        ));
+        let text = if mode == 2 {
+            "Done".into()
+        } else {
+            format!(
+                "|Provider|Percent|\n|---|---|\n|[Amazon]({})|100|\n|[Google]({})|66|",
+                report["amazon"]["source"].as_str().unwrap(),
+                report["google"]["source"].as_str().unwrap()
+            )
+        };
+        let chunk =
+            json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":"stop"}]});
+        turns.push(format!("data: {chunk}\n\ndata: [DONE]\n\n").into_bytes());
+        let row = trial(
+            Arc::new(ScriptedProvider::new(turns)),
+            "scripted",
+            Set::default(),
+            0,
+            true,
+        )
+        .await;
+        assert_eq!(row["pass"], mode == 0, "{row}");
+        assert_eq!(row["file"], mode != 1, "{row}");
+        assert_eq!(row["presentation"], mode != 2, "{row}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "explicit provider evaluation only"]
 async fn live() {
     let model = std::env::var("EVAL_MODEL").unwrap();
-    assert!(
-        model.ends_with(":free")
-            && model
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_./:".contains(&b))
-    );
     let n = std::env::var("EVAL_TRIAL").unwrap().parse().unwrap();
+    let research = std::env::var("EVAL_RESEARCH").as_deref() == Ok("1");
     let set = Set::default();
-    let key = Secret::new(std::env::var("OPENROUTER_API_KEY").unwrap(), &set);
-    let client = Arc::new(
-        OpenAiCompat::new(
-            "https://openrouter.ai/api/v1",
-            key,
-            set.clone(),
-            Options {
-                max_requests: Some(4),
-                retry_deadline: Some(Duration::ZERO),
-                ..Default::default()
-            },
-        )
-        .unwrap(),
-    );
-    let mut row = tokio::time::timeout(
-        Duration::from_secs(150),
-        trial(client.clone(), &model, set, n),
-    )
-    .await
-    .unwrap_or_else(|_| json!({"trial":n,"model":model,"ending":"timeout","pass":false}));
-    row["requests"] = json!(client.request_count());
+    let options = Options {
+        max_requests: Some(if research { 7 } else { 4 }),
+        retry_deadline: Some(Duration::ZERO),
+        ..Default::default()
+    };
+    let (client, count): (Arc<dyn Provider>, Box<dyn Fn() -> u32>) =
+        if std::env::var("EVAL_PROVIDER").as_deref() == Ok("anthropic") {
+            assert!(model.starts_with("claude-"));
+            let key = Secret::new(std::env::var("ANTHROPIC_API_KEY").unwrap(), &set);
+            let mut api = Anthropic::new("", key, set.clone(), options).unwrap();
+            api.max_tokens = Some(1200);
+            let api = Arc::new(api);
+            (api.clone(), Box::new(move || api.request_count()))
+        } else {
+            assert!(
+                (model.ends_with(":free") || model == "openrouter/free")
+                    && model
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"~-_./:".contains(&b))
+            );
+            let key = Secret::new(std::env::var("OPENROUTER_API_KEY").unwrap(), &set);
+            let api = Arc::new(
+                OpenAiCompat::new("https://openrouter.ai/api/v1", key, set.clone(), options)
+                    .unwrap(),
+            );
+            (api.clone(), Box::new(move || api.request_count()))
+        };
+    let mut row=tokio::time::timeout(Duration::from_secs(150),trial(client,&model,set,n,research)).await.unwrap_or_else(|_|json!({"trial":n,"case":if research{4}else{n%4},"model":model,"ending":"timeout","pass":false}));
+    row["requests"] = json!(count());
     println!("EVAL {row}");
     assert_eq!(row["pass"], true);
 }

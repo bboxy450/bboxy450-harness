@@ -26,7 +26,7 @@ def api(path, key=None):
 
 def free(model):
     price = model["pricing"]
-    return (model["id"].endswith(":free") and not model["id"].startswith("~")
+    return ((model["id"].endswith(":free") or model["id"] == "openrouter/free")
             and "tools" in model["supported_parameters"]
             and all(float(price[k]) == 0 for k in ("prompt", "completion"))
             and all(float(v) == 0 for v in price.values() if v is not None))
@@ -42,8 +42,32 @@ def build(target):
     return binary
 
 
+def run(binary, target, provider, model, credential, key, n, research):
+    env = dict(HOME=str(target), PATH="/usr/bin:/bin", EVAL_PROVIDER=provider,
+               EVAL_MODEL=model, EVAL_TRIAL=str(n), EVAL_RESEARCH=str(int(research)))
+    env[credential] = key
+    result = subprocess.run([binary, "frontends::eval::live", "--exact",
+                             "--ignored", "--nocapture"], env=env,
+                            capture_output=True, text=True, timeout=165)
+    rows = [json.loads(line[5:]) for line in result.stdout.splitlines()
+            if line.startswith("EVAL ")]
+    if len(rows) != 1:
+        raise RuntimeError(f"{model}: missing or duplicate eval row (exit {result.returncode})")
+    row, = rows
+    row.update(provider=provider, exit=result.returncode,
+               utc=datetime.datetime.now(datetime.timezone.utc).isoformat())
+    return row
+
+
 def main():
-    key = os.environ.pop("OPENROUTER_API_KEY")
+    provider = os.environ.get("EVAL_PROVIDER", "openrouter")
+    if provider not in ("anthropic", "openrouter"):
+        sys.exit("Unknown provider")
+    paid = provider == "anthropic"
+    credential = "ANTHROPIC_API_KEY" if paid else "OPENROUTER_API_KEY"
+    key = os.environ.pop(credential)
+    os.environ.pop("ANTHROPIC_API_KEY", None)
+    os.environ.pop("OPENROUTER_API_KEY", None)
     target = Path(sys.argv[1]).resolve()
     target.mkdir(parents=True, exist_ok=True)
     with (target / "eval-native.lock").open("w") as lock:
@@ -52,36 +76,46 @@ def main():
             sys.exit("Commit the evaluated source first")
         head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
         subprocess.run(["git", "verify-commit", head], check=True)
-        models = sorted((m["id"] for m in api("models") if free(m)),
-                        key=lambda name: ("glm" not in name, "nemotron-3.5-super" not in name, name))
+        selected = os.environ.get("EVAL_MODELS", "").split()
+        if paid:
+            if not selected or not all(name.startswith("claude-") for name in selected):
+                sys.exit("Explicit Claude model IDs required")
+            models = selected
+        else:
+            available = {m["id"] for m in api("models") if free(m)}
+            if not set(selected) <= available:
+                sys.exit("Requested route is unavailable or has nonzero prices")
+            models = selected or sorted(available, key=lambda name: (
+                "glm" not in name, name.startswith("~"), "nemotron-3.5-super" not in name, name))
         binary = build(target)
-        failures = 0
-        completed = 0
+        failures = completed = 0
+        trials = int(os.environ.get("EVAL_TRIALS", "4"))
+        research = os.environ.get("EVAL_RESEARCH") == "1"
+        sweep = os.environ.get("EVAL_SWEEP") == "1"
         with (target / "native-eval.jsonl").open("a") as ledger:
-            for n in range(int(os.environ.get("EVAL_TRIALS", "4"))):
-                if not models or api("key", key)["free_model_daily_requests"]["remaining"] < 4:
-                    break
-                started = time.monotonic()
-                env = dict(HOME=str(target), PATH="/usr/bin:/bin", OPENROUTER_API_KEY=key,
-                           EVAL_MODEL=models[0], EVAL_TRIAL=str(n))
-                result = subprocess.run([binary, "frontends::eval::live", "--exact",
-                                         "--ignored", "--nocapture"], env=env,
-                                        capture_output=True, text=True, timeout=165)
-                row, = [json.loads(line[5:]) for line in result.stdout.splitlines()
-                        if line.startswith("EVAL ")]
-                row.update(source=head, exit=result.returncode,
-                           utc=datetime.datetime.now(datetime.timezone.utc).isoformat())
-                print(json.dumps(row), file=ledger, flush=True)
-                print(json.dumps(row), flush=True)
-                if row["ending"] in ("RateLimited", "Transient", "timeout"):
-                    models.pop(0)
-                elif row["ending"] in ("Auth", "BadRequest") or not row.get("laws") or not row.get("gui"):
-                    return 1
-                else:
+            for model in models:
+                for n in range(trials):
+                    if not paid and api("key", key)["free_model_daily_requests"]["remaining"] < (7 if research else 4):
+                        return 75
+                    started = time.monotonic()
+                    row = run(binary, target, provider, model, credential, key, n, research)
+                    row["source"] = head
+                    print(json.dumps(row), file=ledger, flush=True)
+                    print(json.dumps(row), flush=True)
+                    if not paid:
+                        time.sleep(max(0, 3.2 * row["requests"] - (time.monotonic() - started)))
+                    if row["ending"] in ("RateLimited", "Transient", "timeout"):
+                        break
+                    if row["ending"] in ("Auth", "BadRequest") or not row["laws"] or not row["gui"]:
+                        failures += 1
+                        if not sweep or row["ending"] == "Auth":
+                            return 1
+                        break
                     completed += 1
-                    failures += int(not row["pass"] or result.returncode != 0)
-                time.sleep(max(0, 3.2 * row["requests"] - (time.monotonic() - started)))
-        return 75 if not completed else int(failures > 0)
+                    failures += int(not row["pass"] or row["exit"] != 0)
+                if not sweep and completed:
+                    break
+        return 1 if failures else (0 if completed else 75)
 
 
 if __name__ == "__main__":

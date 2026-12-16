@@ -1145,7 +1145,7 @@ impl SessionActor {
     async fn request_context(&self) -> std::io::Result<(Vec<serde_json::Value>, usize)> {
         let (tail, prefix) = crate::context::replay(&self.store.events, &self.store.blobs).await?;
         let workspace = if self.tools.is_trial() {
-            "Use only relative file paths without a leading slash, dot segments or parent traversal.".to_owned()
+            "Use only relative file paths without a leading slash, dot segments or parent traversal. Write the complete file with real line breaks. Once a write succeeds, move on. Avoid repeating the same edit.".to_owned()
         } else {
             format!("Working directory: {}", self.config.meta.cwd.display())
         };

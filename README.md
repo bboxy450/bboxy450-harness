@@ -396,3 +396,30 @@ The runner exits 75 if unavailable and 1 for failed grades (Make maps both
 to 2). Compare the same model and case numbers across commits. Keep rate
 limits separate from grades and report incomplete trials. Exact bytes are a
 strict editing contract, not a general measure of code equivalence.
+
+#### Provider and research runs
+
+`EVAL_SWEEP=1 EVAL_TRIALS=1 make eval-native` tries every free tool-capable
+route, including routing aliases. Aliases are separate routes, not additional
+models. Use space-separated `EVAL_MODELS` for matched samples. The default is
+still free-only. Anthropic requires explicit `EVAL_PROVIDER=anthropic`,
+`EVAL_MODELS` and an inherited ANTHROPIC_API_KEY. It bills the selected models.
+The CLI forwards just the selected credential to each test process.
+
+The [original Greenference project](https://github.com/bboxy450/greenference/commit/40de1a4feb9df30821d2314f3e94d86f42168ab0)
+sets the larger research problem. Compare inference providers by where models
+run, how those facilities are powered, the scope and timing of renewable
+matching, and the quality of emissions and offset disclosures. Trace claims to
+sources. Distinguish company numbers from facility or query measurements.
+Show unknowns openly. Produce a checkable dataset and visual comparison.
+Publishing a live site is outside the benchmark.
+
+`EVAL_RESEARCH=1 EVAL_TRIALS=1 make eval-native` exercises one bounded slice.
+The model follows a source index, reads two frozen summaries, writes structured
+evidence and presents a linked table. Seven requests cover this longer task.
+The grader checks the source files, facts, URLs and an unsupported ranking.
+The GUI checks include streamed state versus durable replay, tool labels,
+answer structure and first visible action latency. Live web discovery, original
+site reproduction and pixel parity remain outside this score. A successful
+artifact and clean ending count separately from the stricter presentation and
+tool checks. Keep raw logs private.
