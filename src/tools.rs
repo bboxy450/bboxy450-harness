@@ -669,6 +669,8 @@ struct TrialRoot {
     #[cfg(test)]
     after_parent: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
+pub(crate) const TRIAL_UNCHANGED: &str =
+    "Write succeeded. The file already contained these exact bytes. Do not repeat this write.";
 const TRIAL_FILE_LIMIT: usize = 1024 * 1024;
 impl TrialCapability {
     pub(crate) fn mint(
@@ -822,10 +824,14 @@ impl TrialCapability {
             let unified = trial_safe_text(&diff(Path::new(path), &before, content), &ctx.redactor);
             Ok((
                 // The GUI keeps the diff. The model already supplied the complete file.
-                format!(
-                    "Write succeeded ({} bytes). If the task is complete, reply now without more tools.",
-                    content.len()
-                ),
+                if existed && before == content {
+                    TRIAL_UNCHANGED.to_owned()
+                } else {
+                    format!(
+                        "Write succeeded ({} bytes). If the task is complete, reply now without more tools.",
+                        content.len()
+                    )
+                },
                 vec![Item::FileChange {
                     path: PathBuf::from(path),
                     change: if existed {

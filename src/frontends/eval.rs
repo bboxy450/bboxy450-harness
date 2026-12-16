@@ -302,6 +302,7 @@ async fn trial(
     let mut reads = std::collections::BTreeSet::new();
     let mut reply = String::new();
     let mut cards = true;
+    let mut unchanged_writes = 0;
     for id in &gui.order {
         let row = &gui.items[id];
         match &row.body {
@@ -317,6 +318,10 @@ async fn trial(
                 cards &= !card.verb.is_empty() && !card.target.is_empty();
                 if name == "read" {
                     reads.insert(card.target);
+                } else if name == "write" && output.iter().any(|block| {
+                    matches!(block, OutputBlock::Text { text } if text == crate::tools::TRIAL_UNCHANGED)
+                }) {
+                    unchanged_writes += 1;
                 }
             }
             Item::AgentMessage { markdown } => reply.push_str(markdown),
@@ -407,7 +412,7 @@ async fn trial(
     }
     let success = laws && consistent && file && ending == "end";
     let case = if research { 4 } else { n % 4 };
-    json!({"case":case,"trial":n,"model":model,"ms":start.elapsed().as_millis(),"first_action_ms":first_action_ms,"ending":ending,"failure":failure,"gui":consistent,"cards":cards,"presentation":presentation,"issues":issues,"laws":laws,"file":file,"tools":tools,"calls":calls,"success":success,"pass":success&&tools&&cards&&presentation})
+    json!({"case":case,"trial":n,"model":model,"ms":start.elapsed().as_millis(),"first_action_ms":first_action_ms,"ending":ending,"failure":failure,"gui":consistent,"cards":cards,"presentation":presentation,"issues":issues,"laws":laws,"file":file,"tools":tools,"calls":calls,"unchanged_writes":unchanged_writes,"success":success,"pass":success&&tools&&cards&&presentation})
 }
 
 fn call(name: &str, args: serde_json::Value) -> Vec<u8> {
@@ -445,6 +450,31 @@ async fn controls() {
             assert_eq!(row["gui"], true, "{row}");
             assert_eq!(row["laws"], true, "{row}");
         }
+    }
+}
+
+#[tokio::test]
+async fn controls_distinguish_corrections_from_unchanged_writes() {
+    for same in [false, true] {
+        let expected = case(0).2;
+        let write = |content: &str| call("write", json!({"path":"input.txt","content":content}));
+        let rounds = vec![
+            call("read", json!({"path":"input.txt"})),
+            write(if same { &expected } else { "partial" }),
+            write(&expected),
+            include_bytes!("../../tests/fixtures/sse/text.sse").to_vec(),
+        ];
+        let row = trial(
+            Arc::new(ScriptedProvider::new(rounds)),
+            "scripted",
+            Set::default(),
+            0,
+            false,
+        )
+        .await;
+        assert_eq!(row["calls"], json!(["read", "write", "write"]));
+        assert_eq!(row["unchanged_writes"], u8::from(same), "{row}");
+        assert_eq!(row["pass"], true, "{row}");
     }
 }
 
