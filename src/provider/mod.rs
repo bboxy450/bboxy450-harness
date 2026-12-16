@@ -216,6 +216,9 @@ impl Provider for OpenAiCompat {
         if let Some(max) = req.max_tokens {
             body["max_tokens"] = json!(max);
         }
+        if let Some(models) = free_fallback(self.id(), &req.model) {
+            body["models"] = models;
+        }
         let mut options = self.options.clone();
         if self.id() == "openrouter"
             && (req.model.ends_with(":free") || req.model == "openrouter/free")
@@ -226,6 +229,14 @@ impl Provider for OpenAiCompat {
         }
         self.http.stream(body, options, cancel)
     }
+}
+/// A free OpenRouter model is often rate-limited upstream while other free
+/// models are idle. OpenRouter tries `models` in order, so a free request falls
+/// through to its free router instead of failing; usage names the model that
+/// answered.
+fn free_fallback(provider: &str, model: &str) -> Option<serde_json::Value> {
+    (provider == "openrouter" && model.ends_with(":free"))
+        .then(|| json!([model, "openrouter/free"]))
 }
 pub fn parse_retry_after(value: &str) -> Option<Duration> {
     value
@@ -323,5 +334,19 @@ pub(super) fn filter_opaque(message: &mut Value, provider: &str) {
                 object.insert("reasoning_details".into(), data);
             }
         }
+    }
+}
+#[cfg(test)]
+mod free_fallback_tests {
+    use super::free_fallback;
+    #[test]
+    fn only_a_named_free_openrouter_model_falls_through_to_the_free_router() {
+        assert_eq!(
+            free_fallback("openrouter", "z-ai/glm-5.3:free"),
+            Some(serde_json::json!(["z-ai/glm-5.3:free", "openrouter/free"]))
+        );
+        assert_eq!(free_fallback("openrouter", "openrouter/free"), None);
+        assert_eq!(free_fallback("openrouter", "anthropic/claude-haiku"), None);
+        assert_eq!(free_fallback("openai-compatible", "x:free"), None);
     }
 }

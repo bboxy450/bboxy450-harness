@@ -383,9 +383,11 @@ async fn trial(
     let mut unchanged_writes = 0;
     let mut edits = 0;
     let (mut nudges, mut check_skips) = (0, 0);
+    let mut served = std::collections::BTreeSet::new();
     for id in &gui.order {
         let row = &gui.items[id];
         match &row.body {
+            Item::Usage { usage } => served.extend(usage.model.clone()),
             Item::Notice { text, .. } if text.contains("judged the turn unfinished") => nudges += 1,
             Item::Notice { text, .. } if text.starts_with("Turn check") => check_skips += 1,
             Item::ToolCall {
@@ -535,7 +537,7 @@ async fn trial(
     } else {
         n % 4
     };
-    json!({"nudges":nudges,"turn_check_skips":check_skips,"case":case,"retry_wait_ms":retry_wait_ms,"trial":n,"model":model,"ms":start.elapsed().as_millis(),"first_action_ms":first_action_ms,"ending":ending,"failure":failure,"gui":consistent,"cards":cards,"presentation":presentation,"issues":issues,"laws":laws,"file":file,"tools":tools,"calls":calls,"edits":edits,"unchanged_writes":unchanged_writes,"success":success,"pass":success&&tools&&cards&&presentation})
+    json!({"served":served,"nudges":nudges,"turn_check_skips":check_skips,"case":case,"retry_wait_ms":retry_wait_ms,"trial":n,"model":model,"ms":start.elapsed().as_millis(),"first_action_ms":first_action_ms,"ending":ending,"failure":failure,"gui":consistent,"cards":cards,"presentation":presentation,"issues":issues,"laws":laws,"file":file,"tools":tools,"calls":calls,"edits":edits,"unchanged_writes":unchanged_writes,"success":success,"pass":success&&tools&&cards&&presentation})
 }
 
 fn call(name: &str, args: serde_json::Value) -> Vec<u8> {
