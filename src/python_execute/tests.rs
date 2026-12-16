@@ -2892,7 +2892,7 @@ out
     assert_eq!(out["refused"][0], "loop_not_a_worktree");
     assert_eq!(
         out["refused"][1],
-        "loop needs a budget: pass budget={'iterations': N} or {'seconds': N}; other keys: oracle_seconds, propose_seconds, plateau, min_delta"
+        "loop needs a budget: pass budget={'iterations': N} or {'seconds': N}; other keys: oracle_seconds, propose_seconds, plateau, min_delta, usage"
     );
     assert_eq!(
         out["refused"][2],
@@ -2911,6 +2911,160 @@ out
     // Program A, then B, then A again: each row names the text it ran under.
     assert_eq!(out["programs"], json!([true, null, true, "sha256:"]));
     assert_eq!(out["moved"], json!(["oracle_changed_between_runs", 13]));
+}
+
+// A throwaway repository with one linked worktree: `candidate.py` holds VALUE,
+// `score.py` prints it as the metric and sleeps when it is "slow".
+const LOOP_FIXTURE: &str = r#"
+import json, os, shutil, subprocess, tempfile
+root = os.path.realpath(tempfile.mkdtemp()); main = root + "/main"; wt = root + "/wt"
+def g(cwd, *a):
+    return subprocess.run(["git", "-C", cwd, *a], check=True, capture_output=True, text=True).stdout.strip()
+os.mkdir(main); g(main, "init", "-q", "-b", "main")
+for key, text in [("user.name", "Loop Fixture"), ("user.email", "loop@fixture.invalid"), ("commit.gpgsign", "false")]:
+    g(main, "config", key, text)
+open(main + "/candidate.py", "w").write("VALUE = 10\n")
+open(main + "/score.py", "w").write("""import json, re, sys, time
+value = re.search("VALUE = (.+)", open("candidate.py").read()).group(1)
+if value == "slow": time.sleep(20)
+print(json.dumps({"metric": float(value)}))
+""")
+g(main, "add", "."); g(main, "commit", "-qm", "start"); g(main, "worktree", "add", "-q", wt, "-b", "loop")
+plan = dict(surface=["candidate.py"], locked=["score.py"], oracle=["python3", "score.py"])
+"#;
+
+// A worker seat as the proposer: the loop delegates the task, takes each report
+// as one proposal, and sends each verdict back as the reason of a rejection. A
+// scripted server stands in for the mux. The usage stop is an observation that
+// only refuses the next iteration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loop_takes_proposals_from_a_worker_seat_and_stops_on_usage() {
+    let rig = Rig::start().await;
+    let value = rig
+        .call(
+            "python_execute",
+            json!({"source": format!("{LOOP_FIXTURE}{}", r#"
+class Fake:
+    """The mux's task tools, scripted: every delegation or rejection makes the worker try once more."""
+    def __init__(self): self.status, self.report, self.tries, self.calls, self.used = "open", {}, 0, [], 10
+    def act(self):
+        self.tries += 1
+        tried = [12, 6, 6][self.tries - 1]
+        open(wt + "/candidate.py", "w").write(f"VALUE = {tried}\n")
+        self.status, self.report = "reported", {"summary": f"try {tried}", "op_id": f"op{self.tries}"}
+    def task_status(self, task_path): return {"metadata": {"status": self.status, "report": self.report}}
+    def task_delegate(self, task_path, seat_id): self.calls.append(["delegate", task_path, seat_id]); self.act()
+    def task_reject(self, task_path, reason): self.calls.append(["reject", reason.splitlines()[0].strip()]); self.act()
+    def usage_read(self): return {"providers": {"claude": {"used": self.used}, "grok": {"used": None}}}
+fake = Fake(); mine = Loop(fake); worker = {"task": "tasks/x.den", "seat": "S"}
+ran = mine.run(wt, propose=worker, budget={"iterations": 3, "usage": 90}, **plan)
+fake.used = 95
+full = mine.run(wt, propose=worker, budget={"iterations": 9, "usage": 90}, **plan)
+fake.status = "done"
+mine.step(wt, propose=worker, budget={"iterations": 9}, **plan)
+fake.status = "rejected"
+mine.step(wt, propose=worker, budget={"iterations": 9, "propose_seconds": 0.2}, **plan)
+rows = [[r.iteration, r.reason, r.metric, r.description, r.get("report"), r.get("error")] for r in mine.ledger(wt)][1:]
+out = {"ran": [ran.stop_reason, ran.kept, ran.best.metric], "full": [full.stop_reason, full.iterations],
+       "rows": rows, "calls": fake.calls, "tidy": g(wt, "status", "--porcelain")}
+shutil.rmtree(root)
+out
+"#)}),
+        )
+        .await;
+    assert_eq!(value["status"], "completed", "{value}");
+    let out = &value["result"];
+    assert_eq!(out["ran"], json!(["iterations", 1, 6.0]));
+    assert_eq!(out["full"], json!(["usage", 3]));
+    assert_eq!(
+        out["rows"],
+        json!([
+            [1, "not_better", 12.0, "try 12", "op1", null],
+            [2, "better", 6.0, "try 6", "op2", null],
+            [3, "no_change", null, "try 6", "op3", null],
+            [4, "proposer_failed", null, "", null, "task is done: nobody will propose"],
+            [5, "proposer_failed", null, "", null, "timeout"]
+        ])
+    );
+    assert_eq!(
+        out["calls"],
+        json!([
+            ["delegate", "tasks/x.den", "S"],
+            ["reject", "Loop iteration 1: discard (not_better), metric 12.0; the incumbent is 10.0 and min is better."],
+            ["reject", "Loop iteration 2: keep (better), metric 6.0; the incumbent is 6.0 and min is better."]
+        ])
+    );
+    assert_eq!(out["tidy"], "");
+}
+
+// Two runs and a kill, as separate processes: while one run is inside the
+// oracle a second is refused, and after the first is cancelled mid-score the
+// next call writes exactly one interrupted row, which the budget counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loop_refuses_a_second_process_and_settles_a_killed_one_once() {
+    let rig = Rig::start().await;
+    let made = rig
+        .call(
+            "python_execute",
+            json!({"source": format!("{LOOP_FIXTURE}root")}),
+        )
+        .await;
+    assert_eq!(made["status"], "completed", "{made}");
+    let root = made["result"].clone();
+    let again = r#"
+import os, subprocess, time
+wt = inputs.root + "/wt"
+plan = dict(surface=["candidate.py"], locked=["score.py"], oracle=["python3", "score.py"])
+def g(cwd, *a):
+    return subprocess.run(["git", "-C", cwd, *a], check=True, capture_output=True, text=True).stdout.strip()
+def stall(s): open(wt + "/candidate.py", "w").write("VALUE = slow\n"); return "stall"
+"#;
+    let first = rig
+        .call(
+            "python_execute",
+            json!({"wait_ms": 0, "inputs": {"root": root}, "source": format!("{again}loop.run(wt, propose=stall, budget={{'iterations': 5}}, **plan)")}),
+        )
+        .await;
+    let id = first["execution_id"].as_str().unwrap().to_owned();
+    let second = rig
+        .call(
+            "python_execute",
+            json!({"inputs": {"root": root}, "source": format!("{again}{}", r#"
+marker = inputs.root + "/main/.git/worktrees/wt/loop.open"
+for _ in range(200):
+    if os.path.exists(marker) and "slow" in open(wt + "/candidate.py").read(): break
+    time.sleep(0.05)
+busy = loop.run(wt, propose=stall, budget={"iterations": 5}, **plan)
+[busy.status, busy.holder]
+"#)}),
+        )
+        .await;
+    assert_eq!(second["result"], json!(["already_running", id]), "{second}");
+    rig.call("python_execution_cancel", json!({"execution_id": id}))
+        .await;
+    assert_eq!(rig.finish(&id).await["status"], "cancelled");
+    let third = rig
+        .call(
+            "python_execute",
+            json!({"inputs": {"root": root}, "source": format!("{again}{}", r#"
+import shutil
+torn = g(wt, "status", "--porcelain")
+one = loop.step(wt, propose=stall, budget={"iterations": 1}, **plan)
+two = loop.step(wt, propose=stall, budget={"iterations": 1}, **plan)
+out = {"torn": torn, "one": [one.status, one.stop_reason, one.last.reason], "two": [two.stop_reason, two.iterations],
+       "rows": [[r.iteration, r.reason] for r in loop.ledger(wt)], "tidy": g(wt, "status", "--porcelain")}
+shutil.rmtree(inputs.root)
+out
+"#)}),
+        )
+        .await;
+    assert_eq!(third["status"], "completed", "{third}");
+    let out = &third["result"];
+    assert_eq!(out["torn"], "M candidate.py");
+    assert_eq!(out["one"], json!(["stopped", "iterations", "interrupted"]));
+    assert_eq!(out["two"], json!(["iterations", 1]));
+    assert_eq!(out["rows"], json!([[0, "baseline"], [1, "interrupted"]]));
+    assert_eq!(out["tidy"], "");
 }
 
 // The desktop of another machine is a program over ssh and the VNC protocol. A

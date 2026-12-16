@@ -2021,7 +2021,9 @@ class Loop:
 
     The oracle's last stdout line is JSON with a numeric `metric`. `propose` is
     a callable `propose(state) -> description` that edits files, or an argv
-    whose stdin is the prompt and whose last stdout line is the description.
+    whose stdin is the prompt and whose last stdout line is the description, or
+    `{"task": path, "seat": id}`: a worker seat proposes by reporting that task,
+    and each verdict goes back to it as the reason of a `task_reject`.
 
     Inspired by karpathy/autoresearch (https://github.com/karpathy/autoresearch):
     the locked scorer, the single editable file, the human-edited program and
@@ -2029,7 +2031,13 @@ class Loop:
     https://github.com/bboxy450/bboxy450-harness/blob/main/ATTRIBUTION.md
     """
     LEDGER = ".loop/ledger.jsonl"
-    BUDGET = ("iterations", "seconds", "oracle_seconds", "propose_seconds", "plateau", "min_delta")
+    BUDGET = ("iterations", "seconds", "oracle_seconds", "propose_seconds", "plateau", "min_delta", "usage")
+
+    def __init__(self, server=None):
+        self._server = server
+
+    def _tools(self):
+        return self._server or bboxy
 
     @staticmethod
     def _git(cwd, *arguments):
@@ -2133,8 +2141,7 @@ class Loop:
             return "no_metric", None, {}, spent, done.out[-400:]
         return None, metric, {key: value for key, value in data.items() if key != "metric"}, spent, ""
 
-    @staticmethod
-    def _program(cwd, program):
+    def _program(self, cwd, program):
         import hashlib
         if program is None:
             return "", None, []
@@ -2145,7 +2152,7 @@ class Loop:
         else:
             text, offset, etag = "", None, None
             while True:
-                page = bboxy.knowledge_fetch(locator=program, **(
+                page = self._tools().knowledge_fetch(locator=program, **(
                     {} if offset is None else {"body_offset": offset, "etag": etag}))
                 text += page.get("body") or ""
                 offset, etag = page.get("next"), page.get("etag")
@@ -2155,6 +2162,36 @@ class Loop:
         banned = [line.strip().lstrip("-* ").strip() for line in section.group(1).splitlines()
                   if line.strip()] if section else []
         return text, "sha256:" + hashlib.sha256(text.encode()).hexdigest(), banned
+
+    def _worker(self, propose, state, last, seconds):
+        """A worker seat proposes by reporting its task. The task's brief is its
+        program; the verdict on its last proposal reaches it as a rejection."""
+        tools_, task, started, pause = self._tools(), propose["task"], time.monotonic(), 1
+        def read():
+            item = tools_.task_status(task_path=task)
+            meta = (item.get("item") or item)["metadata"]
+            return meta["status"], meta.get("report") or {}
+        status, report = read()
+        if status == "open" and propose.get("seat"):
+            tools_.task_delegate(task_path=task, seat_id=propose["seat"])
+        elif status == "reported" and last and report.get("op_id") == last.get("report"):
+            tools_.task_reject(task_path=task, reason=(
+                f"Loop iteration {last['iteration']}: {last['verdict']} ({last['reason']}), metric {last['metric']}; "
+                f"the incumbent is {state['best']['metric']} and {state['direction']} is better. "
+                f"{last.get('error') or ''}\nMake one different change inside {', '.join(state['surface'])}, "
+                "leave it uncommitted in the worktree, and report this task again.").strip())
+        while True:
+            status, report = read()
+            fresh = status == "reported" and not (last and report.get("op_id") == last.get("report"))
+            spent = round(time.monotonic() - started, 3)
+            if fresh:
+                return report.get("summary") or "", None, spent, report.get("op_id")
+            if status in ("accepted", "done", "closed"):
+                return "", f"task is {status}: nobody will propose", spent, None
+            if seconds and spent >= seconds:
+                return "", "timeout", spent, None
+            time.sleep(pause)
+            pause = min(pause * 2, 60)
 
     def _propose(self, cwd, propose, state, seconds):
         """(description, failure, seconds)."""
@@ -2215,8 +2252,10 @@ class Loop:
             raise ValueError("loop needs oracle=[argv]: a command whose last stdout line is JSON {\"metric\": number}")
         if direction not in ("min", "max"):
             raise ValueError("loop direction is 'min' or 'max'")
-        if not callable(propose) and (not isinstance(propose, (list, tuple)) or not propose):
-            raise ValueError("loop needs propose=: a callable propose(state) -> description, or an argv list")
+        if not callable(propose) and not (isinstance(propose, dict) and propose.get("task")) \
+                and (not isinstance(propose, (list, tuple)) or not propose):
+            raise ValueError("loop needs propose=: a callable propose(state) -> description, an argv list, "
+                             "or {'task': path, 'seat': id} for a worker seat")
         budget = dict(budget or {})
         if set(budget) - set(self.BUDGET) or not (budget.get("iterations") or budget.get("seconds")):
             raise ValueError("loop needs a budget: pass budget={'iterations': N} or {'seconds': N}; "
@@ -2309,6 +2348,11 @@ class Loop:
                 stop = "seconds"
             elif budget.get("plateau") and flat >= budget["plateau"]:
                 stop = "plateau"
+            elif budget.get("usage") and not (limit is not None and done >= limit):
+                # An observation, not a reservation: only refuse to start another iteration.
+                used = [account.get("used") for account in (self._tools().usage_read().get("providers") or {}).values()]
+                if any(share is not None and share >= budget["usage"] for share in used):
+                    stop = "usage"
             if stop or (limit is not None and done >= limit):
                 break
             number = rows[-1]["iteration"] + 1
@@ -2318,10 +2362,17 @@ class Loop:
                    "description": "", "verdict": "discard", "reason": None, "metric": None,
                    "best_before": best["metric"], "changed": [], "oracle_seconds": 0, "propose_seconds": 0,
                    "commit": None, "locked": identity}
-            row["description"], failure, row["propose_seconds"] = self._propose(cwd, propose, {
-                "iteration": number, "best": {key: best[key] for key in ("metric", "commit", "iteration")},
-                "program": text, "banned": banned, "ledger_tail": rows[-5:], "surface": surface,
-                "direction": direction, "cwd": cwd}, budget.get("propose_seconds"))
+            state = {"iteration": number, "best": {key: best[key] for key in ("metric", "commit", "iteration")},
+                     "program": text, "banned": banned, "ledger_tail": rows[-5:], "surface": surface,
+                     "direction": direction, "cwd": cwd}
+            if isinstance(propose, dict):
+                said, failure, row["propose_seconds"], row["report"] = self._worker(
+                    propose, state, next((r for r in reversed(rows) if r.get("report")), None),
+                    budget.get("propose_seconds"))
+                row["description"] = " ".join(said.split())[:200]
+            else:
+                row["description"], failure, row["propose_seconds"] = self._propose(
+                    cwd, propose, state, budget.get("propose_seconds"))
             changed = row["changed"] = self._changed(cwd)
             if failure:
                 row["reason"], row["error"] = "proposer_failed", failure
