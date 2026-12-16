@@ -222,7 +222,17 @@ fn assistant_blocks(message: &Value) -> Result<Vec<Value>, ProviderError> {
             .iter()
             .filter(|b| b["type"] == "tool_use")
             .collect::<Vec<_>>();
-        if native_calls != calls
+        // The normalized call omits Anthropic's optional direct caller tag.
+        // Validate the full ordered calls and replay the original blocks unchanged.
+        if native_calls.len() != calls.len()
+            || native_calls.iter().zip(calls).any(|(block, call)| {
+                if *block == call {
+                    return false;
+                }
+                let mut tagged = call.clone();
+                tagged["caller"] = json!({"type":"direct"});
+                **block != tagged
+            })
             || native.iter().any(|b| {
                 !matches!(
                     b["type"].as_str(),
@@ -235,4 +245,31 @@ fn assistant_blocks(message: &Value) -> Result<Vec<Value>, ProviderError> {
         return Ok(native.clone());
     }
     Ok(blocks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_caller_survives_replay_but_does_not_mask_a_mismatch() {
+        let block = json!({"type":"tool_use","id":"abc","name":"read","input":{"path":"x"},"caller":{"type":"direct"}});
+        let mut msg = json!({
+            "tool_calls":[{"id":"abc","function":{"name":"read","arguments":"{\"path\":\"x\"}"}}],
+            "reasoning_details":{"anthropic_content":[block]}
+        });
+        assert_eq!(assistant_blocks(&msg).unwrap(), vec![block]);
+        for (key, value) in [
+            ("id", json!("def")),
+            ("name", json!("write")),
+            ("input", json!({"path":"y"})),
+            ("caller", json!({"type":"unknown"})),
+        ] {
+            let mut changed = msg.clone();
+            changed["reasoning_details"]["anthropic_content"][0][key] = value;
+            assert!(assistant_blocks(&changed).is_err());
+        }
+        msg["tool_calls"] = json!([]);
+        assert!(assistant_blocks(&msg).is_err());
+    }
 }
