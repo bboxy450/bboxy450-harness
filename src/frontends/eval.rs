@@ -79,6 +79,14 @@ async fn trial(
     research: bool,
 ) -> serde_json::Value {
     let start = Instant::now();
+    let game = if model == "scripted" {
+        None
+    } else {
+        std::env::var_os("EVAL_GAME_DIR").map(std::path::PathBuf::from)
+    };
+    let spec = game
+        .as_ref()
+        .map(|dir| fs::read_to_string(dir.join("SPEC.txt")).unwrap());
     let (prompt, before, expected) = case(n);
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().to_owned();
@@ -92,7 +100,9 @@ async fn trial(
                 .create(root.join(name))
                 .unwrap();
         }
-        if research {
+        if let Some(spec) = spec {
+            fs::write(root.join("repo/SPEC.txt"), spec).unwrap();
+        } else if research {
             for (name, data) in SOURCES {
                 fs::write(root.join("repo").join(name), data).unwrap();
             }
@@ -130,7 +140,13 @@ async fn trial(
         policy: Policy::dream_trial(),
         redactor,
         profile_error: None,
-        max_rounds: if research { 7 } else { 4 },
+        max_rounds: if game.is_some() {
+            8
+        } else if research {
+            7
+        } else {
+            4
+        },
     };
     let (g, task) = SessionActor::load_with_mcp(
         config,
@@ -166,7 +182,13 @@ async fn trial(
     let text = format!(
         "{source} {prompt} Use write to replace input.txt in place. Preserve all other bytes including the comment and final newline. Then reply Done."
     );
-    let text = if research { RESEARCH.to_owned() } else { text };
+    let text = if let Some(dir) = &game {
+        fs::read_to_string(dir.join("PROMPT.txt")).unwrap()
+    } else if research {
+        RESEARCH.to_owned()
+    } else {
+        text
+    };
     g.send(op(Op::UserTurn {
         blocks: vec![InputBlock::Text { text }],
         mode: TurnMode::Queue,
@@ -329,6 +351,21 @@ async fn trial(
             Item::AgentMessage { markdown } => reply.push_str(markdown),
             _ => {}
         }
+    }
+    if let Some(dir) = game {
+        // This is a delivery receipt only. Never compile or run provider output here.
+        let mut files = Vec::new();
+        for name in ["cards.rs", "rules.rs"] {
+            if let Ok(bytes) = fs::read(cwd.join(name))
+                && !bytes.is_empty()
+            {
+                let mut file = fs::File::create_new(dir.join(name)).unwrap();
+                std::io::Write::write_all(&mut file, &bytes).unwrap();
+                files.push(name);
+            }
+        }
+        let delivered = files.len() == 2 && laws && consistent && ending == "end";
+        return json!({"case":5,"model":model,"ms":start.elapsed().as_millis(),"ending":ending,"failure":failure,"gui":consistent,"cards":cards,"laws":laws,"calls":calls,"files":files,"pass":delivered});
     }
     let mut issues = Vec::new();
     let (file, tools, presentation) = if research {
@@ -552,9 +589,16 @@ async fn live() {
     let model = std::env::var("EVAL_MODEL").unwrap();
     let n = std::env::var("EVAL_TRIAL").unwrap().parse().unwrap();
     let research = std::env::var("EVAL_RESEARCH").as_deref() == Ok("1");
+    let game = std::env::var_os("EVAL_GAME_DIR").is_some();
     let set = Set::default();
     let options = Options {
-        max_requests: Some(if research { 7 } else { 4 }),
+        max_requests: Some(if game {
+            8
+        } else if research {
+            7
+        } else {
+            4
+        }),
         retry_deadline: Some(Duration::ZERO),
         ..Default::default()
     };
@@ -563,7 +607,7 @@ async fn live() {
             assert!(model.starts_with("claude-"));
             let key = Secret::new(std::env::var("ANTHROPIC_API_KEY").unwrap(), &set);
             let mut api = Anthropic::new("", key, set.clone(), options).unwrap();
-            api.max_tokens = Some(1200);
+            api.max_tokens = Some(if game { 5000 } else { 1200 });
             let api = Arc::new(api);
             (api.clone(), Box::new(move || api.request_count()))
         } else {
@@ -580,7 +624,7 @@ async fn live() {
             );
             (api.clone(), Box::new(move || api.request_count()))
         };
-    let mut row=tokio::time::timeout(Duration::from_secs(150),trial(client,&model,set,n,research)).await.unwrap_or_else(|_|json!({"trial":n,"case":if research{4}else{n%4},"model":model,"ending":"timeout","pass":false}));
+    let mut row=tokio::time::timeout(Duration::from_secs(if game {720} else {150}),trial(client,&model,set,n,research)).await.unwrap_or_else(|_|json!({"trial":n,"case":if game{5}else if research{4}else{n%4},"model":model,"ending":"timeout","pass":false}));
     row["requests"] = json!(count());
     println!("EVAL {row}");
     assert_eq!(row["pass"], true);
