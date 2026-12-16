@@ -1310,7 +1310,11 @@ impl HarnessView {
                 } else if measure && status.chars().count() < SHORT {
                     "0".repeat(SHORT)
                 } else if status.chars().count() > say {
-                    status.chars().take(say.saturating_sub(1)).chain(['…']).collect()
+                    status
+                        .chars()
+                        .take(say.saturating_sub(1))
+                        .chain(['…'])
+                        .collect()
                 } else {
                     status.to_string()
                 };
@@ -1737,6 +1741,7 @@ impl HarnessView {
                 ),
                 (format!("source/{id}/toggle"), super::rich::Toggle::Source),
                 (format!("toolhead/{id}"), super::rich::Toggle::Output),
+                (format!("group/{id}/caption"), super::rich::Toggle::Group),
                 (format!("more/{id}"), super::rich::Toggle::Arguments),
                 (
                     format!("tool/{id}/arguments/toggle"),
@@ -4824,10 +4829,16 @@ mod onboarding_markdown_tests {
                 let mut view = HarnessView::default();
                 view.render(&state, [width, 520.]).unwrap();
                 let mut runs = vec![];
-                texts(find(view.frame.layout.as_ref().unwrap(), "toolbar").unwrap(), &mut runs);
+                texts(
+                    find(view.frame.layout.as_ref().unwrap(), "toolbar").unwrap(),
+                    &mut runs,
+                );
                 runs.iter().any(|run| run == "bboxy450-term")
             });
-            assert_eq!(shown[0], shown[1], "folder flickers with the status at {width}");
+            assert_eq!(
+                shown[0], shown[1],
+                "folder flickers with the status at {width}"
+            );
         }
     }
     #[test]

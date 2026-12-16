@@ -163,9 +163,10 @@ pub fn check(prepared: &PreparedRows, frame: &Layout) -> Result<Checked, String>
                 }
                 checked.disclosures += 1;
             }
-            // The rich face's disclosures: a tool card header or a reasoning row. Each
+            // The rich face's disclosures: a tool card header, a run of calls or a reasoning row. Each
             // must carry a readable label and a drawn glyph inside its row region.
             if name.starts_with("toolhead/")
+                || (name.starts_with("group/") && name.ends_with("/caption"))
                 || (name.starts_with("reasoning/") && name.ends_with("/toggle"))
             {
                 checked.accordion_headers += 1;

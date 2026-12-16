@@ -42,6 +42,8 @@ pub(super) struct Folds {
     first: Option<ItemId>,
     /// parallel tool calls (harness.js `mount`): tool card -> (its index, the group size)
     pub group: HashMap<ItemId, (usize, usize)>,
+    /// a closed run of tool calls: its first call -> the whole run, drawn as one row
+    pub calls: HashMap<ItemId, Vec<ItemId>>,
 }
 /// Native records and usage never carry a receipt or feed padding (harness-spec.md
 /// "What never reaches the transcript"). They remain in the replay, not the face.
@@ -264,12 +266,10 @@ impl Folds {
             f.loops.values().flatten().copied().collect();
         let mut run: Vec<ItemId> = vec![];
         let mut run_turn = None;
-        let flush = |run: &mut Vec<ItemId>, group: &mut HashMap<ItemId, (usize, usize)>| {
-            let n = run.len();
-            if n > 1 {
-                for (i, id) in run.iter().enumerate() {
-                    group.insert(*id, (i, n));
-                }
+        let mut runs: Vec<Vec<ItemId>> = vec![];
+        let flush = |run: &mut Vec<ItemId>, runs: &mut Vec<Vec<ItemId>>| {
+            if run.len() > 1 {
+                runs.push(std::mem::take(run));
             }
             run.clear();
         };
@@ -287,14 +287,29 @@ impl Folds {
                     ItemKind::ToolCall | ItemKind::Terminal | ItemKind::FileChange
                 );
             if !(tool && (run.is_empty() || run_turn == r.turn)) {
-                flush(&mut run, &mut f.group);
+                flush(&mut run, &mut runs);
             }
             if tool {
                 run.push(*id);
                 run_turn = r.turn;
             }
         }
-        flush(&mut run, &mut f.group);
+        flush(&mut run, &mut runs);
+        // A run is one row until its caption is toggled open; closed, every call after the
+        // first folds into the first, which draws the row instead of its own card.
+        for run in runs {
+            if faces.get(&run[0]).is_some_and(|face| face.group_open) {
+                let n = run.len();
+                for (i, id) in run.iter().enumerate() {
+                    f.group.insert(*id, (i, n));
+                }
+            } else {
+                for m in &run[1..] {
+                    f.parent.insert(*m, run[0]);
+                }
+                f.calls.insert(run[0], run);
+            }
+        }
         f.tail = model
             .order
             .iter()
@@ -420,6 +435,7 @@ impl Folds {
             .flatten()
             .chain(self.asking.get(id))
             .chain(self.loops.get(id).into_iter().flatten())
+            .chain(self.calls.get(id).into_iter().flatten())
         {
             if let Some(r) = model.items.get(k) {
                 any = true;
@@ -471,6 +487,53 @@ impl Preparer {
         let group = folds.group.get(&id).copied();
         let inset = if group.is_some() { 14. } else { 0. };
         let body: c::Element = match &row.body {
+            _ if folds.calls.contains_key(&id) => {
+                let run = &folds.calls[&id];
+                let rows: Vec<&ViewItem> = run.iter().filter_map(|m| model.items.get(m)).collect();
+                // which tools, in first-call order: `read ×3 · python_execute`
+                let mut names: Vec<(String, usize)> = vec![];
+                for r in &rows {
+                    let name = match &r.body {
+                        Item::ToolCall { name, .. } => name.rsplit("__").next().unwrap_or(name),
+                        Item::Terminal { .. } => "terminal",
+                        _ => "edit",
+                    };
+                    match names.iter_mut().find(|(n, _)| n == name) {
+                        Some((_, count)) => *count += 1,
+                        None => names.push((name.to_owned(), 1)),
+                    }
+                }
+                let gist = names
+                    .iter()
+                    .map(|(n, count)| match count {
+                        1 => n.clone(),
+                        _ => format!("{n} ×{count}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                let start = rows.iter().map(|r| r.started_ms).min();
+                let end = rows.iter().filter_map(|r| r.completed_ms).max();
+                let mut row = f::calls_row(
+                    &format!("group/{id}/caption"),
+                    rows.len(),
+                    &gist,
+                    rows.iter().any(|r| r.status.is_none()),
+                    rows.iter()
+                        .filter(|r| matches!(r.status, Some(ItemStatus::Failed { .. })))
+                        .count(),
+                    start.zip(end).map(|(a, b)| b.saturating_sub(a)),
+                    false,
+                    &ink,
+                );
+                // folded calls and what they carry stay addressable: each names this row
+                for m in run.iter().skip(1).chain(
+                    run.iter()
+                        .flat_map(|m| folds.kids.get(m).into_iter().flatten()),
+                ) {
+                    row = named(format!("item/{m}"), row);
+                }
+                row
+            }
             Item::UserMessage { blocks } => {
                 let text = blocks
                     .iter()
@@ -1106,10 +1169,20 @@ impl Preparer {
                 if i == 0 {
                     f::vstack(
                         vec![
-                            f::group_caption(&format!("group/{id}/caption"), n, &ink).into(),
+                            f::calls_row(
+                                &format!("group/{id}/caption"),
+                                n,
+                                "",
+                                false,
+                                0,
+                                None,
+                                true,
+                                &ink,
+                            )
+                            .into(),
                             member.into(),
                         ],
-                        0.,
+                        4.,
                     )
                 } else {
                     member
@@ -1194,7 +1267,7 @@ impl Preparer {
         // .hx-group: margin-top 12 above the caption's 15px box; the 6px member gap is inside
         // the rail column, so the members themselves touch
         let (top, bottom) = match group {
-            Some((0, _)) => (top + 12. - 15., 0.),
+            Some((0, _)) => (top, 0.),
             Some((i, n)) if i + 1 == n => (0., bottom),
             Some(_) => (0., 0.),
             None => (top, bottom),

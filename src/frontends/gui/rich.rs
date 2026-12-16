@@ -345,6 +345,8 @@ pub struct Face {
     pub source: bool,
     pub arguments_closed: bool,
     pub output_closed: bool,
+    /// A run of tool calls shows its cards instead of its one summary row.
+    pub group_open: bool,
     pub closed_hunks: std::collections::BTreeSet<usize>,
     pub approval_selected: usize,
     /// A Question's picked options, as (field, value).
@@ -357,6 +359,7 @@ pub enum Toggle {
     Source,
     Arguments,
     Output,
+    Group,
     Hunk(usize),
     Approval(usize),
     /// Pick a Question option; a single-select field keeps one value.
@@ -373,6 +376,7 @@ impl Face {
             Toggle::Source => self.source = !self.source,
             Toggle::Arguments => self.arguments_closed = !self.arguments_closed,
             Toggle::Output => self.output_closed = !self.output_closed,
+            Toggle::Group => self.group_open = !self.group_open,
             Toggle::Hunk(i) => {
                 if !self.closed_hunks.remove(&i) {
                     self.closed_hunks.insert(i);

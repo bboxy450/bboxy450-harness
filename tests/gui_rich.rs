@@ -7,6 +7,21 @@
 
 #![cfg(feature = "embedded")]
 mod support;
+/// These tests are about tool cards: every run of calls is toggled open onto its cards.
+fn open_runs(
+    transcript: &bboxy450_harness::frontends::gui::model::Transcript,
+    faces: &bboxy450_harness::frontends::gui::rich::Faces,
+) -> bboxy450_harness::frontends::gui::rich::Faces {
+    let mut faces = faces.clone();
+    for (id, row) in &transcript.items {
+        if row.kind == bboxy450_harness::protocol::ItemKind::ToolCall {
+            let mut face = faces.get(id).cloned().unwrap_or_default();
+            face.group_open = true;
+            faces.insert(*id, face);
+        }
+    }
+    faces
+}
 use bboxy450_harness::{
     frontends::gui::{bridge::Bridge, view::HarnessView},
     protocol::*,
@@ -263,9 +278,14 @@ async fn markdown_output_mermaid_tool_result_is_a_native_figure_and_execute_stay
     let mut bridge = Bridge::new(Arc::new(Wake));
     bridge.replay(path);
     ready(&mut bridge).await;
+    // the three calls are one run: open it onto its cards first
+    bridge.toggle(ids[0], Toggle::Group);
     bridge.toggle(ids[0], Toggle::Output);
     until(&mut bridge, |b| {
-        b.state.faces.get(&ids[0]).is_some_and(|f| f.output_closed)
+        b.state
+            .faces
+            .get(&ids[0])
+            .is_some_and(|f| f.output_closed && f.group_open)
     })
     .await;
     let mut view = HarnessView::default();
@@ -1757,7 +1777,13 @@ async fn gui_polish_mcp_cards_show_real_raw_results_on_expansion() {
             ..Default::default()
         };
         state.prepared = Some(Arc::new(
-            preparer.prepare(state.transcript.clone(), 900.).unwrap(),
+            preparer
+                .prepare_with_faces(
+                    state.transcript.clone(),
+                    900.,
+                    &open_runs(&state.transcript, &Default::default()),
+                )
+                .unwrap(),
         ));
         let mut view = HarnessView::default();
         let collapsed = layout_text(
@@ -1784,7 +1810,11 @@ async fn gui_polish_mcp_cards_show_real_raw_results_on_expansion() {
             .collect();
         state.prepared = Some(Arc::new(
             preparer
-                .prepare_with_faces(state.transcript.clone(), 900., &faces)
+                .prepare_with_faces(
+                    state.transcript.clone(),
+                    900.,
+                    &open_runs(&state.transcript, &faces),
+                )
                 .unwrap(),
         ));
         state.faces = Arc::new(faces);
@@ -1882,7 +1912,7 @@ async fn acp_controls_tool_cards_quiet_code_bound_long_commands_and_keep_full_pa
             };
             state.prepared = Some(Arc::new(
                 preparer
-                    .prepare_with_faces(source.clone(), width, &faces)
+                    .prepare_with_faces(source.clone(), width, &open_runs(&source, &faces))
                     .unwrap(),
             ));
             let mut view = HarnessView::default();
@@ -1937,7 +1967,7 @@ async fn acp_controls_tool_cards_quiet_code_bound_long_commands_and_keep_full_pa
             let expanded_height=find(frame.layout.as_ref().unwrap(),&command_key).unwrap().rect.h;
             let compact=Faces::default();
             state.faces=Arc::new(compact.clone());
-            state.prepared=Some(Arc::new(preparer.prepare_with_faces(source.clone(),width,&compact).unwrap()));
+            state.prepared=Some(Arc::new(preparer.prepare_with_faces(source.clone(), width, &open_runs(&source, &compact)).unwrap()));
             view.scroll.follow_latest();
             let frame=view.render(&state,[width,1800.]).unwrap();
             let compact_height=find(frame.layout.as_ref().unwrap(),&command_key).unwrap().rect.h;
@@ -2425,7 +2455,7 @@ async fn python_execution_cards_show_source_status_emitted_and_fold_get_pages() 
     runtime::blocking(move || {
         let mut preparer = Preparer::default();
         let mut state = FrameState { transcript: source.clone(), ready: true, replay: true, ..Default::default() };
-        state.prepared = Some(Arc::new(preparer.prepare(source.clone(), 900.).unwrap()));
+        state.prepared = Some(Arc::new(preparer.prepare_with_faces(source.clone(), 900., &open_runs(&source, &Default::default())).unwrap()));
         let mut view = HarnessView::default();
         let frame = view.render(&state, [900., 2200.]).unwrap();
         let layout = frame.layout.as_ref().unwrap();
@@ -2460,7 +2490,7 @@ async fn python_execution_cards_show_source_status_emitted_and_fold_get_pages() 
         assert!(!parent_head.contains("exit"), "exit 0 says nothing the chip did not: {parent_head}");
         // Closed, the card keeps one bounded line and the shortened id.
         let faces: Faces = [ids[0], ids[6]].into_iter().map(|id| (id, Face { output_closed: true, ..Default::default() })).collect();
-        state.prepared = Some(Arc::new(preparer.prepare_with_faces(source.clone(), 900., &faces).unwrap()));
+        state.prepared = Some(Arc::new(preparer.prepare_with_faces(source.clone(), 900., &open_runs(&source, &faces)).unwrap()));
         state.faces = Arc::new(faces);
         let frame = view.render(&state, [900., 2200.]).unwrap();
         let layout = frame.layout.as_ref().unwrap();
@@ -2481,7 +2511,7 @@ async fn python_execution_cards_show_source_status_emitted_and_fold_get_pages() 
         }
         state.transcript = Arc::new(changed);
         state.faces = Arc::new(Faces::default());
-        state.prepared = Some(Arc::new(preparer.prepare_with_faces(state.transcript.clone(), 900., &state.faces).unwrap()));
+        state.prepared = Some(Arc::new(preparer.prepare_with_faces(state.transcript.clone(), 900., &open_runs(&state.transcript, &state.faces)).unwrap()));
         let frame = view.render(&state, [900., 2200.]).unwrap();
         let refreshed = layout_text(frame.layout.as_ref().unwrap());
         for text in ["exit 7", "cache-refreshed", "updated-tail", "output-head", "output-middle"] {
@@ -2689,7 +2719,11 @@ async fn python_cell_states_render_structured_cards() {
                 faces: Arc::new(faces.clone()),
                 prepared: Some(Arc::new(
                     preparer
-                        .prepare_with_faces(source.clone(), width as f32, &faces)
+                        .prepare_with_faces(
+                            source.clone(),
+                            width as f32,
+                            &open_runs(&source, &faces),
+                        )
                         .unwrap(),
                 )),
                 ..Default::default()

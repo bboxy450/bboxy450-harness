@@ -1808,24 +1808,73 @@ pub fn hits(key: &str, out: &str, pattern: &str, cwd: &str, ink: &Ink) -> c::Ele
     vstack(rows, 2.)
 }
 
-// ---------- parallel tool calls: harness.js mount() puts consecutive tool cards on one rail ----------
-/// `.hx-group::after`: "N CALLS", 10px 600 +0.06em, seat 70% over fg-dim, in the
-/// 15px line box that sits on the group's top edge.
-pub fn group_caption(key: &str, n: usize, ink: &Ink) -> c::Element {
-    let mut t = c::Text::new(
-        format!("{n} CALLS"),
-        ui::Text {
-            step: ui::TypeStep::Body,
-            size: Some(10.),
-            weight: 600,
-            paint: paint(mix(ink.seat, ink.dim, 0.7)),
-            tracking_em: 0.06,
-            line_height: 1.5,
-            ..Default::default()
-        },
-    );
-    t.wrap = false;
-    named(key.to_owned(), c::Element::Text(t))
+// ---------- a run of tool calls: one row closed, the cards on one rail open ----------
+/// A run of tool calls as one row: chevron, "N tools called", a dim gist of which tools,
+/// failures in the bad ink and the run's duration at the right edge. The whole row is the
+/// toggle; open, it sits above the rail as the group's caption. One 22px line, no border.
+#[allow(clippy::too_many_arguments)] // one row, eight independent facts
+pub fn calls_row(
+    key: &str,
+    n: usize,
+    gist: &str,
+    running: bool,
+    failed: usize,
+    took: Option<u64>,
+    open: bool,
+    ink: &Ink,
+) -> c::Element {
+    let tint = mix(ink.seat, ink.dim, 0.7);
+    let title = if running {
+        format!("Calling {n} tools…")
+    } else {
+        format!("{n} tools called")
+    };
+    let mut kids = vec![
+        fixed(named(
+            format!("{key}/chev"),
+            icon_turned("chev", tint, 11., 1.6, if open { 90. } else { 0. }),
+        )),
+        fixed(line(
+            title,
+            11.5,
+            600,
+            if running { ink.seat } else { ink.fg },
+            false,
+        )),
+        fill(line(gist, 11.5, 400, ink.dim, false)),
+    ];
+    if failed > 0 {
+        kids.push(fixed(line(
+            format!("{failed} failed"),
+            11.,
+            600,
+            ink.bad,
+            false,
+        )));
+    }
+    if let Some(ms) = took.filter(|ms| *ms >= 1000) {
+        kids.push(fixed(line(
+            crate::frontends::face_core::duration(ms),
+            11.,
+            400,
+            alpha(ink.dim, 0.8),
+            false,
+        )));
+    }
+    named(
+        key.to_owned(),
+        frame(
+            Frame {
+                fill: alpha(ink.seat, 0.06),
+                radius: [999.; 4],
+                padding: [2., 10., 2., 7.],
+                gap: 7.,
+                row: true,
+                ..Default::default()
+            },
+            kids,
+        ),
+    )
 }
 /// `.hx-group`: a member card inset 14px behind a 2px seat rail 4px in from the group's left
 /// edge; the rail starts 8px into the first card and ends 8px before the last. The 6px member

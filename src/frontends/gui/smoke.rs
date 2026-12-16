@@ -103,6 +103,10 @@ pub fn capture_frame<'a>(
                 let mut face = faces.get(&row.id).cloned().unwrap_or_default();
                 let has = |key: &str| prepared.layouts().any(|layout| find(layout, key).is_some());
                 let toggle = match row.kind {
+                    // a closed run of tool calls opens onto its cards first
+                    _ if !face.group_open && has(&format!("group/{}/caption", row.id)) => {
+                        Some(Toggle::Group)
+                    }
                     ItemKind::Reasoning if !face.reasoning_open => Some(Toggle::Reasoning),
                     ItemKind::AgentMessage
                         if !face.output_closed && has(&format!("loop/{}", row.id)) =>

@@ -328,8 +328,8 @@ async fn native_chunks_do_not_change_replayed_rows() {
                             .find(|id| state.transcript.items[id].kind == ItemKind::ToolCall)
                             .unwrap();
                         assert_eq!(
-                            caption(frame.layout.as_ref().unwrap(), *first_tool).as_deref(),
-                            Some("2 CALLS"),
+                            calls(frame.layout.as_ref().unwrap(), *first_tool),
+                            Some(2),
                             "NativeReplayGroupUnchanged"
                         );
                     }
@@ -1275,13 +1275,15 @@ async fn structural_layout_smoke_checks_restored_geometry() {
             toolbar.rect
         );
     }
-    // rich face: one disclosure per tool card and per reasoning row
+    // rich face: one disclosure per tool card and per reasoning row; the fixture's
+    // two-call run is one row, so one disclosure instead of two
     let disclosures = state
         .transcript
         .items
         .values()
         .filter(|r| matches!(r.kind, ItemKind::ToolCall | ItemKind::Reasoning))
-        .count();
+        .count()
+        - 1;
     assert!(
         checked.markdown_blocks >= 4
             && checked.accordion_headers == disclosures
@@ -1756,6 +1758,19 @@ fn face_row(
 async fn face_layout(
     rows: Vec<bboxy450_harness::frontends::gui::model::ViewItem>,
 ) -> bbt_ui::components::Layout {
+    face_layout_open(rows, &[]).await
+}
+/// `open`: the runs whose first call is listed have their row toggled open.
+async fn face_layout_open(
+    rows: Vec<bboxy450_harness::frontends::gui::model::ViewItem>,
+    open: &[ItemId],
+) -> bbt_ui::components::Layout {
+    let mut faces = bboxy450_harness::frontends::gui::rich::Faces::default();
+    for id in open {
+        let mut face = bboxy450_harness::frontends::gui::rich::Face::default();
+        face.apply(bboxy450_harness::frontends::gui::rich::Toggle::Group);
+        faces.insert(*id, face);
+    }
     let mut transcript = Transcript {
         meta: Some(support::meta("/repo".into())),
         ..Default::default()
@@ -1770,8 +1785,14 @@ async fn face_layout(
         replay: true,
         ..Default::default()
     };
+    state.faces = Arc::new(faces.clone());
+    let source = state.transcript.clone();
     state.prepared = Some(Arc::new(
-        prepare(&mut Preparer::default(), state.transcript.clone(), 900.).await,
+        bboxy450_harness::runtime::blocking(move || {
+            Preparer::default().prepare_with_faces(source, 900., &faces)
+        })
+        .await
+        .unwrap(),
     ));
     let mut view = HarnessView::default();
     view.render(&state, [900., 4000.])
@@ -1783,6 +1804,15 @@ async fn face_layout(
 fn caption(layout: &bbt_ui::components::Layout, id: ItemId) -> Option<String> {
     bboxy450_harness::frontends::gui::view::find(layout, &format!("group/{id}/caption"))
         .map(bboxy450_harness::frontends::gui::view::layout_text)
+}
+/// The run row's count: the N of "N tools called".
+fn calls(layout: &bbt_ui::components::Layout, id: ItemId) -> Option<usize> {
+    let text = caption(layout, id)?;
+    assert!(text.contains("tools called"), "{text}");
+    text.split_whitespace().next()?.parse().ok()
+}
+fn has_card(layout: &bbt_ui::components::Layout, id: ItemId) -> bool {
+    bboxy450_harness::frontends::gui::view::find(layout, &format!("tool/{id}")).is_some()
 }
 fn card_x(layout: &bbt_ui::components::Layout, id: ItemId) -> f32 {
     bboxy450_harness::frontends::gui::view::find(layout, &format!("tool/{id}"))
@@ -1845,11 +1875,11 @@ async fn loop_card_folds_through_the_latest_repeat_and_leaves_the_live_tail() {
 }
 
 /// harness.js mount(): consecutive tool cards with no other block between them share a
-/// rail and a "N CALLS" caption. One call is no group; a reasoning or message
+/// "N tools called" row, which opens onto their rail. One call is no group; a reasoning or message
 /// block (a new round) and a turn boundary end the run; a usage item never mounts, so it
 /// neither joins nor breaks one.
 #[tokio::test]
-async fn parallel_tool_calls_share_a_rail_and_caption() {
+async fn tool_calls_in_a_run_collapse_into_one_row() {
     let turn = TurnId::new();
     let read = |n: u64| {
         face_row(
@@ -1882,11 +1912,24 @@ async fn parallel_tool_calls_share_a_rail_and_caption() {
     assert_eq!(caption(&layout, t), None);
     let column = card_x(&layout, a);
 
-    // two calls in one round: the caption on the first only, both cards inset 14px
+    // two calls in one round: one row on the first, no card drawn
     let two = vec![read(1), read(3)];
     let (a, b) = (two[0].id, two[1].id);
-    let layout = face_layout(two).await;
-    assert_eq!(caption(&layout, a).as_deref(), Some("2 CALLS"));
+    let layout = face_layout(two.clone()).await;
+    assert_eq!(calls(&layout, a), Some(2));
+    assert_eq!(
+        caption(&layout, a).as_deref().map(str::trim),
+        Some("2 tools called read ×2")
+    );
+    assert_eq!(caption(&layout, b), None);
+    assert!(!has_card(&layout, a) && !has_card(&layout, b));
+    let row = bboxy450_harness::frontends::gui::view::find(&layout, &format!("group/{a}/caption"))
+        .unwrap()
+        .rect;
+    assert!(row.h <= 24., "the run is one line: {row:?}");
+    // toggled open: the same row above both cards, inset 14px behind the rail
+    let layout = face_layout_open(two, &[a]).await;
+    assert_eq!(calls(&layout, a), Some(2));
     assert_eq!(caption(&layout, b), None);
     assert!(
         (card_x(&layout, a) - column - 14.).abs() < 0.5,
@@ -1899,7 +1942,7 @@ async fn parallel_tool_calls_share_a_rail_and_caption() {
     let three = vec![read(1), read(3), read(5)];
     let ids: Vec<ItemId> = three.iter().map(|r| r.id).collect();
     let layout = face_layout(three).await;
-    assert_eq!(caption(&layout, ids[0]).as_deref(), Some("3 CALLS"));
+    assert_eq!(calls(&layout, ids[0]), Some(3));
     assert!(ids[1..].iter().all(|id| caption(&layout, *id).is_none()));
 
     // across rounds: a thought between two calls ends the run; two rounds of two make two groups
@@ -1916,9 +1959,9 @@ async fn parallel_tool_calls_share_a_rail_and_caption() {
     let layout = face_layout(rounds).await;
     assert_eq!(caption(&layout, ids[0]), None);
     assert!((card_x(&layout, ids[0]) - column).abs() < 0.5);
-    assert_eq!(caption(&layout, ids[2]).as_deref(), Some("2 CALLS"));
+    assert_eq!(calls(&layout, ids[2]), Some(2));
     assert_eq!(caption(&layout, ids[3]), None);
-    assert_eq!(caption(&layout, ids[5]).as_deref(), Some("2 CALLS"));
+    assert_eq!(calls(&layout, ids[5]), Some(2));
     assert_eq!(caption(&layout, ids[6]), None);
 
     // across turns: the receipt block sits between them on the web
@@ -1937,7 +1980,7 @@ async fn parallel_tool_calls_share_a_rail_and_caption() {
     let with_usage = vec![read(1), face_row(turn, 3, usage), read(5)];
     let ids: Vec<ItemId> = with_usage.iter().map(|r| r.id).collect();
     let layout = face_layout(with_usage).await;
-    assert_eq!(caption(&layout, ids[0]).as_deref(), Some("2 CALLS"));
+    assert_eq!(calls(&layout, ids[0]), Some(2));
 }
 
 /// A Search card's head reads `Search <pattern> in <path>` (harness.js `where`), and every
