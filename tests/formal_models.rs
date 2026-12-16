@@ -23,6 +23,26 @@ fn native_contracts_and_broken_controls() {
 }
 
 #[test]
+fn provider_retry_models() {
+    let dir =
+        std::env::var_os("PROVIDER_FORMAL_OUT").unwrap_or_else(|| "target/provider-formal".into());
+    let root = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&root).unwrap();
+    let mut manifest = String::new();
+    for mode in 0..=3 {
+        let expected = if mode == 0 { "pass" } else { "safety" };
+        export::export(
+            models::provider_stream(mode),
+            expected,
+            &root,
+            &mut manifest,
+        )
+        .unwrap();
+    }
+    std::fs::write(root.join("manifest.tsv"), manifest).unwrap();
+}
+
+#[test]
 fn gui_polish_pending_native_models_and_controls() {
     let path = std::env::var("GUI_POLISH_FORMAL_OUT")
         .unwrap_or_else(|_| "target/gui-polish/formal".into());

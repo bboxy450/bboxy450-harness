@@ -230,6 +230,7 @@ fn provider_controls_reach_retry_after_output_wrong_finish_and_double_ending() {
     );
     for (name, property) in [
         ("BrokenHarnessProviderRetry", "RetryOnlyBeforeOutput"),
+        ("BrokenHarnessProviderRetry", "BackoffNeedsCredit"),
         ("BrokenHarnessProviderFinish", "StopAgreesWithCalls"),
         ("BrokenHarnessProviderEnding", "OneTerminal"),
         ("BrokenHarnessProviderEnding", "OneUsageRecordPerResponse"),

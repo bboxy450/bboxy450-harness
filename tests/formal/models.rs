@@ -3195,8 +3195,8 @@ fn acp_agent_idle_quiet_and_queue_states_are_reachable_and_the_control_is_reject
 }
 // Shared HTTP retry/terminal ownership and Anthropic stop-reason translation.
 // Wire framing and token arithmetic are separate real-HTTP witnesses.
-fn provider_stream(mode: u8) -> Model {
-    let mut m = base::<12>(
+pub fn provider_stream(mode: u8) -> Model {
+    let mut m = base::<13>(
         "ProviderStream",
         false,
         &[
@@ -3212,6 +3212,7 @@ fn provider_stream(mode: u8) -> Model {
             ("usage_written_value", 2, 0),
             ("usage_reported_total", 4, 0),
             ("usage_flushed_total", 4, 0),
+            ("last_credit", 1, 0),
         ],
     );
     m.name = match mode {
@@ -3226,6 +3227,12 @@ fn provider_stream(mode: u8) -> Model {
         "StartRequest",
         eq(0, 0),
         &[(0, Int(1)), (1, Int(1))],
+    );
+    act(
+        &mut m,
+        "StartWithFinalSharedRequest",
+        eq(0, 0),
+        &[(0, Int(1)), (1, Int(1)), (12, Int(1))],
     );
     act(
         &mut m,
@@ -3317,7 +3324,11 @@ fn provider_stream(mode: u8) -> Model {
             all([
                 eq(0, 1),
                 Var(1).lt(Int(2)),
-                if mode == 1 { Bool(true) } else { eq(2, 0) },
+                if mode == 1 {
+                    Bool(true)
+                } else {
+                    eq(2, 0).and(eq(12, 0))
+                },
             ]),
             &[(0, Int(2)), (5, Int(class))],
         );
@@ -3369,6 +3380,11 @@ fn provider_stream(mode: u8) -> Model {
         "TerminalIgnoresLaterFrames",
         eq(0, 3),
         if mode == 3 { &[(6, Int(2))] } else { &[] },
+    );
+    safe(
+        &mut m,
+        "BackoffNeedsCredit",
+        eq(0, 2).negate().or(eq(12, 0)),
     );
     safe(
         &mut m,

@@ -601,7 +601,14 @@ impl TurnRunner {
                     .started(
                         Item::Notice {
                             level: Level::Warn,
-                            text: format!("retry {attempt} in {wait_ms} ms ({class:?})"),
+                            text: if class == ErrorClass::RateLimited {
+                                format!(
+                                    "Rate limited. Retry {attempt} in {}s.",
+                                    wait_ms.div_ceil(1000)
+                                )
+                            } else {
+                                format!("retry {attempt} in {wait_ms} ms ({class:?})")
+                            },
                         },
                         None,
                         None,

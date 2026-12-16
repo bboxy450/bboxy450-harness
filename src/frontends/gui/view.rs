@@ -3532,7 +3532,9 @@ fn phase_text(phase: &Phase) -> String {
         Phase::Streaming => "Writing".into(),
         Phase::Tool { .. } => "Running tool".into(),
         Phase::Approval { .. } => "Approval needed".into(),
-        Phase::Retrying { attempt, wait_ms } => format!("Retry {attempt} in {wait_ms} ms"),
+        Phase::Retrying { attempt, wait_ms } => {
+            format!("Retry {attempt} in {}s", wait_ms.div_ceil(1000))
+        }
         Phase::Closed => "Session closed".into(),
         Phase::Unknown(raw) => format!("Unsupported status: {}", unknown_tag(raw)),
     }

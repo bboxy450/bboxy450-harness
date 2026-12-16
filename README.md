@@ -438,3 +438,17 @@ of two nonempty files, a clean end and consistent protocol replay. Review
 generated source before separate compilation and gameplay checks. Never
 execute it inside the provider process. Inspect the private synthetic session
 with `bboxy450-harness gui --replay /path/to/attempt/run/session.jsonl`.
+
+## Free OpenRouter retries
+
+Free routes (the :free suffix and openrouter/free) use the existing provider
+stream retry path. With no explicit profile deadline, a model call can retry
+before output after about 15 and 30 seconds, with jitter. Retry-After can
+lengthen those waits. If the next delay would use up the 60-second window
+the call stops. A profile deadline of zero disables retries. Cancellation
+interrupts the wait. Requests across all rounds count against the trial cap.
+A retry reuses the same model request and does not rerun the turn or tools.
+
+The GUI reports waits in seconds. Native evaluation rows record retry_wait_ms
+and the total request count. A rate-limited attempt measures availability.
+The runner never changes a free request to a paid route.

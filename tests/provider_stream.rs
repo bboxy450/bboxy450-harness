@@ -107,6 +107,86 @@ async fn real_http_retry_after_then_success() {
     ));
 }
 #[tokio::test]
+async fn free_route_waits_cancel_cleanly_and_respect_explicit_deadlines() {
+    let mut limit = sse_server::ok(vec![]);
+    limit.status = 429;
+    let server = sse_server::Server::start(vec![limit.clone(), limit.clone(), limit]).await;
+    let mut api = client(&server);
+    api.provider_id = "openrouter".into();
+    api.options.retry_deadline = None;
+    let mut req = request();
+    req.model = "z-ai/glm-5.3:free".into();
+    let cancel = CancellationToken::new();
+    let mut stream = api.stream(req.clone(), cancel.clone());
+    assert!(matches!(
+        stream.next().await,
+        Some(ModelEvent::Retrying {
+            attempt: 1,
+            wait_ms: 15000..=15249,
+            class: ErrorClass::RateLimited
+        })
+    ));
+    cancel.cancel();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .unwrap(),
+        Some(ModelEvent::Failed(ProviderError {
+            class: ErrorClass::Cancelled,
+            ..
+        }))
+    ));
+    assert!(stream.next().await.is_none());
+    api.options.retry_deadline = Some(Duration::ZERO);
+    req.model = "openrouter/free".into();
+    let events = api
+        .stream(req.clone(), CancellationToken::new())
+        .collect::<Vec<_>>()
+        .await;
+    assert!(matches!(
+        &events[..],
+        [ModelEvent::Failed(ProviderError {
+            class: ErrorClass::RateLimited,
+            ..
+        })]
+    ));
+    // Request three consumes the final credit even though this is a new stream.
+    api.options.retry_deadline = None;
+    let mut stream = api.stream(req, CancellationToken::new());
+    assert!(matches!(
+        stream.next().await,
+        Some(ModelEvent::Failed(ProviderError {
+            class: ErrorClass::RateLimited,
+            ..
+        }))
+    ));
+    assert_eq!(api.request_count(), 3);
+    assert_eq!(server.attempts.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn free_route_does_not_shorten_long_retry_after() {
+    let mut limit = sse_server::ok(vec![]);
+    limit.status = 429;
+    limit.retry_after = Some(90);
+    let server = sse_server::Server::start(vec![limit]).await;
+    let mut api = client(&server);
+    api.provider_id = "openrouter".into();
+    api.options.retry_deadline = None;
+    let mut req = request();
+    req.model = "openrouter/free".into();
+    let mut stream = api.stream(req, CancellationToken::new());
+    assert!(matches!(
+        stream.next().await,
+        Some(ModelEvent::Failed(ProviderError {
+            class: ErrorClass::RateLimited,
+            ..
+        }))
+    ));
+    assert_eq!(api.request_count(), 1);
+}
+
+#[tokio::test]
 async fn midstream_disconnect_never_retries() {
     let partial=b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n".to_vec();
     let mut reply = sse_server::ok(partial);

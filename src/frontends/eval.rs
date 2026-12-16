@@ -196,6 +196,7 @@ async fn trial(
     .unwrap();
     let mut gui = Transcript::default();
     let mut first_action_ms = None;
+    let mut retry_wait_ms = Vec::new();
     while let Some(e) = sub.recv().await {
         if matches!(
             e.event,
@@ -205,6 +206,12 @@ async fn trial(
             }
         ) {
             first_action_ms.get_or_insert(start.elapsed().as_millis());
+        }
+        if let Event::Status {
+            phase: Phase::Retrying { wait_ms, .. },
+        } = &e.event
+        {
+            retry_wait_ms.push(*wait_ms);
         }
         gui.apply(&e);
         if matches!(e.event, Event::TurnEnded { .. }) {
@@ -380,7 +387,7 @@ async fn trial(
             }
         }
         let delivered = files.len() == 2 && laws && consistent && ending == "end";
-        return json!({"case":5,"model":model,"ms":start.elapsed().as_millis(),"ending":ending,"failure":failure,"gui":consistent,"cards":cards,"laws":laws,"calls":calls,"files":files,"pass":delivered});
+        return json!({"case":5,"retry_wait_ms":retry_wait_ms,"model":model,"ms":start.elapsed().as_millis(),"ending":ending,"failure":failure,"gui":consistent,"cards":cards,"laws":laws,"calls":calls,"files":files,"pass":delivered});
     }
     let mut issues = Vec::new();
     let (file, tools, presentation) = if research {
@@ -471,7 +478,7 @@ async fn trial(
     }
     let success = laws && consistent && file && ending == "end";
     let case = if research { 4 } else { n % 4 };
-    json!({"case":case,"trial":n,"model":model,"ms":start.elapsed().as_millis(),"first_action_ms":first_action_ms,"ending":ending,"failure":failure,"gui":consistent,"cards":cards,"presentation":presentation,"issues":issues,"laws":laws,"file":file,"tools":tools,"calls":calls,"edits":edits,"unchanged_writes":unchanged_writes,"success":success,"pass":success&&tools&&cards&&presentation})
+    json!({"case":case,"retry_wait_ms":retry_wait_ms,"trial":n,"model":model,"ms":start.elapsed().as_millis(),"first_action_ms":first_action_ms,"ending":ending,"failure":failure,"gui":consistent,"cards":cards,"presentation":presentation,"issues":issues,"laws":laws,"file":file,"tools":tools,"calls":calls,"edits":edits,"unchanged_writes":unchanged_writes,"success":success,"pass":success&&tools&&cards&&presentation})
 }
 
 fn call(name: &str, args: serde_json::Value) -> Vec<u8> {
@@ -614,7 +621,7 @@ async fn live() {
         } else {
             4
         }),
-        retry_deadline: Some(Duration::ZERO),
+        retry_deadline: model.starts_with("claude-").then_some(Duration::ZERO),
         ..Default::default()
     };
     let (client, count): (Arc<dyn Provider>, Box<dyn Fn() -> u32>) =

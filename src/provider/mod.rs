@@ -216,7 +216,15 @@ impl Provider for OpenAiCompat {
         if let Some(max) = req.max_tokens {
             body["max_tokens"] = json!(max);
         }
-        self.http.stream(body, self.options.clone(), cancel)
+        let mut options = self.options.clone();
+        if self.id() == "openrouter"
+            && (req.model.ends_with(":free") || req.model == "openrouter/free")
+            && options.retry_deadline.is_none()
+        {
+            options.retry_deadline = Some(Duration::from_secs(60));
+            options.backoff = Duration::from_secs(15);
+        }
+        self.http.stream(body, options, cancel)
     }
 }
 pub fn parse_retry_after(value: &str) -> Option<Duration> {

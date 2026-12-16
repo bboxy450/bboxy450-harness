@@ -124,10 +124,13 @@ impl Http {
                 }
                 let base = options.backoff.saturating_mul(2u32.saturating_pow((attempt - 1).min(16)));
                 let jitter = Duration::from_millis((ulid::Ulid::new().0 % 250) as u64);
-                let wait = retry_after.unwrap_or_default().max((base + jitter).min(Duration::from_secs(600)));
-                if options.max_requests.is_some_and(|n| attempt >= n)
-                    || options.retry_deadline.is_some_and(|d| started.elapsed().saturating_add(wait) > d) {
-                    yield ModelEvent::Failed(ProviderError::new(failure.class, "retry budget exhausted")); return;
+                let wait = retry_after.unwrap_or_default().max(base.saturating_add(jitter).min(Duration::from_secs(600)));
+                if options.max_requests.is_some_and(|n| this.request_count() >= n)
+                    || options.retry_deadline.is_some_and(|d| started.elapsed().saturating_add(wait) >= d) {
+                    let message = if matches!(this.format, Format::OpenAi) && failure.class == ErrorClass::RateLimited {
+                        "Provider rate limit reached. Try again later."
+                    } else { "retry budget exhausted" };
+                    yield ModelEvent::Failed(ProviderError::new(failure.class, message)); return;
                 }
                 yield ModelEvent::Retrying { attempt, wait_ms: wait.as_millis().min(u64::MAX as u128) as u64, class: failure.class };
                 tokio::select! { biased;
