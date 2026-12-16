@@ -721,6 +721,34 @@ create view items as
   from events c left join log s on s.item = c.item and s.type = 'item_started' and s.session = c.session
   where c.type = 'item_completed';
 """
+# What each python_execute run did, from the execution records beside the session
+# logs: one row per run and one per nested MCP call or shell command. Small and
+# copied, because a record is rewritten while its run lives; still derived.
+_SQL_CALLS = """
+create table if not exists run_dirs(session text primary key, stamp integer);
+create table if not exists runs(execution text primary key, session text, stamp integer, started_ms integer,
+  duration_ms integer, status text, exit_code integer, cwd text, seat text, swarm text, tasks text, calls integer);
+create index if not exists runs_session on runs(session, started_ms);
+create table if not exists calls(execution text, seq integer, session text, id text, started_ms integer,
+  duration_ms integer, kind text, server text, tool text, label text, arguments text, status text,
+  exit_code integer, primary key(execution, seq));
+create index if not exists calls_session on calls(session, started_ms);
+create index if not exists calls_tool on calls(tool, status);
+"""
+_ULID = {letter: value for value, letter in enumerate("0123456789ABCDEFGHJKMNPQRSTVWXYZ")}
+
+
+def _ulid_ms(text):
+    """When a ULID was minted: runs and calls are named by one, so each has a start."""
+    try:
+        ms = 0
+        for letter in str(text)[:10]:
+            ms = ms * 32 + _ULID[letter]
+        return ms
+    except KeyError:
+        return None
+
+
 # Read-only views over the mux's own databases, when this seat runs under one.
 # Each names the attached databases it needs; a view whose source is absent or
 # has changed shape is left out and listed by `sql.tables()` with the reason.
@@ -748,6 +776,14 @@ _SQL_ABOUT = {
     "sessions": "one row per session: cwd, profile, fork parent, repository state at start",
     "turns": "one row per finished turn, with its token usage and cost",
     "items": "one row per finished item (kind: user_message, agent_message, reasoning, tool_call, native, usage, …); `body` is its JSON",
+    "runs": "one row per python_execute run of every session: status, exit code, wall time, cwd, and the seat, swarm and "
+            "task ids (JSON) it ran under; its source is the tool_call item whose "
+            "json_extract(json_extract(body, '$.raw_output'), '$.execution_id') is `execution`",
+    "calls": "every MCP call and shell command made inside a run, in order (`seq`): `label` is server.tool or the command "
+             "line, `arguments` the redacted JSON that was asked (null for runs recorded before arguments were kept), with "
+             "status, exit_code and duration_ms: select label, exit_code, duration_ms from calls "
+             "where session = ? and kind = 'command' and status != 'succeeded' order by started_ms",
+    "run_dirs": "the index behind `runs` and `calls`: which execution folders were read, and when they last changed",
     "log": "the index behind `events`: where each event's line sits in its session file",
     "files": "the session log files indexed so far",
     "bus": "signed mux events of this seat, its swarm, its knowledge root and the account; `payload` is JSON",
@@ -765,6 +801,8 @@ class Sql:
         sql("select path, title from docs where type = ? and status = ?", "task", "open")
         sql.attach("mine", "some.sqlite")              # any other SQLite file, read-only
         sql.find("make-land", mine=True)               # full-text search, newest first; no quoting rules
+        sql("select label, status, exit_code, duration_ms from calls where session = ? order by started_ms desc limit 20", sql.session)
+                                                       # what python_execute runs did: every nested call and shell command
         sql.session                                    # this session's id, when it has a log
     """
     def __init__(self, sessions, context, session=None):
@@ -827,7 +865,14 @@ class Sql:
                     db.execute("rollback")
                 if not db.execute(indexed).fetchone():
                     raise
+        if not db.execute("select 1 from sqlite_master where name = 'calls'").fetchone():
+            try:
+                db.executescript("begin immediate;" + _SQL_CALLS + "commit;")
+            except sqlite3.OperationalError:  # another seat is making it
+                if db.in_transaction:
+                    db.execute("rollback")
         self._ingest(db)
+        self._ingest_runs(db)
         self._paths = dict(db.execute("select id, path from files"))
         self._db = db
         run, context = os.environ.get("BBOXY_RUN_DIR"), self._context
@@ -923,6 +968,70 @@ class Sql:
         for file, _ in known.values():  # the log is gone; so are its pointers
             db.execute("delete from log where file = ?", (file,))
             db.execute("delete from files where id = ?", (file,))
+
+    def _ingest_runs(self, db):
+        """Index the execution records that changed since the last look. A folder
+        whose modification time is unchanged holds nothing new; one transaction per
+        folder that does."""
+        known = dict(db.execute("select session, stamp from run_dirs"))
+        try:
+            folders = [entry for entry in os.scandir(self._sessions) if entry.is_dir()]
+        except OSError:
+            folders = []
+        for entry in folders:
+            session, folder = entry.name, os.path.join(entry.path, "python")
+            try:
+                stamp = os.stat(folder).st_mtime_ns  # read before the files: a later save moves it again
+                files = {item.name[:-5]: item for item in os.scandir(folder)
+                         if item.name.endswith(".json") and not item.name.startswith(".") and item.is_file()}
+            except OSError:
+                continue
+            if known.pop(session, None) == stamp:
+                continue
+            db.execute("begin immediate")
+            try:
+                have = dict(db.execute("select execution, stamp from runs where session = ?", (session,)))
+                for execution, item in files.items():
+                    try:
+                        changed = item.stat().st_mtime_ns
+                        if have.pop(execution, None) == changed:
+                            continue
+                        with open(item.path, "rb") as file:
+                            record = json.load(file)
+                        context = record.get("context") or {}
+                        children = record.get("children") or []
+                        db.execute("delete from calls where execution = ?", (execution,))
+                        db.execute("insert or replace into runs values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                   (execution, session, changed, _ulid_ms(execution), record.get("duration_ms"),
+                                    record.get("status"), record.get("exit_code"), record.get("cwd"),
+                                    context.get("seat_id"), context.get("swarm_id"),
+                                    json.dumps(context.get("task_ids") or []), len(children)))
+                        for child in children:
+                            result = child.get("result")
+                            exit_code = child.get("exit_code")
+                            if exit_code is None and isinstance(result, dict):
+                                exit_code = result.get("exit_code")
+                            asked = child.get("arguments")
+                            db.execute("insert into calls values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                       (execution, child.get("sequence"), session, child.get("id"),
+                                        _ulid_ms(child.get("id")), child.get("duration_ms"), child.get("kind"),
+                                        child.get("server"), child.get("tool"), child.get("label"),
+                                        None if asked is None else json.dumps(asked, ensure_ascii=False),
+                                        child.get("status"), exit_code if isinstance(exit_code, int) else None))
+                    except (OSError, ValueError, AttributeError, TypeError, sqlite3.IntegrityError):
+                        continue  # not a record, or one replaced mid-read: the next look takes it
+                for execution in have:  # the record was cleaned; so are its rows
+                    db.execute("delete from calls where execution = ?", (execution,))
+                    db.execute("delete from runs where execution = ?", (execution,))
+                db.execute("insert or replace into run_dirs values(?, ?)", (session, stamp))
+                db.execute("commit")
+            except BaseException:
+                db.execute("rollback")
+                raise
+        for session in known:
+            db.execute("delete from calls where session = ?", (session,))
+            db.execute("delete from runs where session = ?", (session,))
+            db.execute("delete from run_dirs where session = ?", (session,))
 
     def attach(self, name, path):
         """Attach any SQLite file read-only as schema `name`: `sql("select * from name.table")`."""

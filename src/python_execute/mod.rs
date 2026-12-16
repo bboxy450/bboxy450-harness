@@ -42,6 +42,8 @@ use ulid::Ulid;
 pub(crate) const FRAME: usize = 8 * 1024 * 1024;
 const OUTPUT: usize = 1024 * 1024;
 const CALLS: usize = 4096;
+/// The most of one nested call's redacted arguments its receipt keeps.
+const ARGUMENTS: usize = 4096;
 /// A run's card lists at most this many calls and edits.
 const STEPS: usize = 24;
 const SOURCE: usize = 1024 * 1024;
@@ -112,6 +114,16 @@ struct Child {
     /// What a person reads for this call: `server.tool`, or the command line.
     #[serde(default)]
     label: Option<String>,
+    /// What was asked, redacted: the MCP arguments or the command request.
+    /// `sql`'s `calls` table reads it, so a log can be dissected without replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    arguments: Option<Value>,
+    /// Dispatch to receipt, wall time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<u64>,
+    /// A command's exit status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit_code: Option<i64>,
 }
 #[derive(Serialize, Deserialize, Clone)]
 struct Stored {
@@ -1100,7 +1112,7 @@ impl Service {
                 "attention":["attention.get()  # own seat policy and defaults", "attention.list()  # overrides", "attention.watch('channels/builds', kind='event')  # wake", "attention.set('channels/builds', 'digest')  # wake, inbox or digest, kind defaults to conversation", "attention.forget('channels/builds', kind='event')  # restore defaults"],
                 "focus":["focus.set('Fix canvas latency')", "focus.get()  # current goal in this session’s store['focus'], or None", "focus.clear()  # leaves attention alone"],
                 "swarm":["swarm.audit()  # {sound, findings: [{invariant, code, subject, detail, repair}]}: tasks whose owner is gone, seats shown idle with an exited process, seats and workspaces with no end, reports without a verify result, disk under the build allocation","swarm.banish(task_path)  # close out a finished task in one call: accept, close, close its worker seat, release its workspaces; {banished, steps: [{step, ok, detail}]} names the blocker"],
-                "sql":["sql('select name, count(*) n from items where kind = ? group by 1 order by n desc limit 10', 'tool_call')  # rows as objects; read-only SQLite with FTS5 and JSON functions","sql.tables()  # [{name, kind, columns, about}]: events, sessions, turns, items and events_fts over every session log on this machine (your own event log; read in place, never copied), plus bus, messages and docs under a mux, and its raw databases","sql.find('make-land', mine=True)  # full-text search of messages, reasoning and tool calls, newest first: [{session, seq, at, kind, name, hit}]; text is a phrase, so punctuation is safe; sql.session is your own session id","sql.attach('mine', path)  # any other SQLite file, read-only: sql('select * from mine.t')","the index is derived and disposable: sql.path; delete it to rebuild"],
+                "sql":["sql('select name, count(*) n from items where kind = ? group by 1 order by n desc limit 10', 'tool_call')  # rows as objects; read-only SQLite with FTS5 and JSON functions","sql.tables()  # [{name, kind, columns, about}]: events, sessions, turns, items and events_fts over every session log on this machine (your own event log; read in place, never copied), runs and calls for what every python_execute run did (each nested MCP call and shell command with its redacted arguments, status, exit code and duration), plus bus, messages and docs under a mux, and its raw databases","sql.find('make-land', mine=True)  # full-text search of messages, reasoning and tool calls, newest first: [{session, seq, at, kind, name, hit}]; text is a phrase, so punctuation is safe; sql.session is your own session id","sql.attach('mine', path)  # any other SQLite file, read-only: sql('select * from mine.t')","the index is derived and disposable: sql.path; delete it to rebuild"],
                 "ios":["ios.up()  # one headless iPhone simulator on the latest installed iOS, named bboxy-main; no Simulator.app window. Needs Xcode, `brew install baguette`, and `brew install maestro` for flows","built = ios.build(project_or_workspace, scheme); ios.install(built.app); ios.launch(built.bundle, *launch_arguments)","ios.screen()  # the screen as rows {role, label, id, value, enabled, x, y, w, h}","ios.tap(label_or_id_or_row_or_point); ios.type(text); ios.swipe(start, end); ios.press('home'); ios.shot(path)","ios.flow(maestro_yaml, env=None)  # {passed, tests: [{name, passed, seconds, failure}], lines}; a failing flow is a value","ios.pane()  # the same device live in a browser pane, with touch and keyboard, for the operator","ios.down(delete=False); ios.devices()"],
                 "desktop":["d = desktop.up('ssh-host')  # the graphical desktop of another machine or a VM: a private 1280x800 X display there (needs Xvfb and x11vnc on it), reached over ssh; nothing to install here","d = desktop.connect('ssh-host', 5901)  # a VNC screen that already exists on that machine's loopback, such as a VM console; desktop.connect(port=5901) for one on this machine","d.start('xterm'); d.tap((x, y)); d.type('text\\n'); d.key('ctrl+s'); d.scroll(3); d.drag(start, end)  # points are pixels of the last shot","d.shot(path); d.pixel(x, y)  # a PNG to look at, or one colour to check without looking","d.wait(5)  # true once the screen changes; use it instead of sleep","d.clipboard('text'); d.clipboard(); d.size; d.close(); desktop.down('ssh-host')  # down stops only what up started"],
                 "loop":["loop.run(worktree, surface=['candidate.py'], locked=['score.py'], oracle=['python3', 'score.py'], propose=propose, budget={'iterations': 20, 'plateau': 5})  # a bounded keep-or-discard loop in a linked Git worktree: one change per iteration, scored by the locked oracle (last stdout line is JSON {metric}), kept as a commit or reset; returns {status, stop_reason, best, iterations, kept, discarded, seconds}","propose(state) edits files and returns a one-line description; state has iteration, best, program, banned, ledger_tail, surface. An argv list works too: the prompt arrives on stdin and the last stdout line is the description. {'task': path, 'seat': id} makes a worker seat the proposer: each report of that task is one proposal and each verdict returns to it as a task_reject reason","budget needs iterations or seconds, counted from the ledger so a new run cannot reset it; also oracle_seconds, propose_seconds, plateau, min_delta, usage (stop when an AI account is that percent used). program=path_or_KB_locator is pinned per iteration and its '## Banned' list reaches the proposer; direction='max'; fast_fail=[argv]; task=path for the commit trailer","loop.step(worktree, ...)  # one iteration, or the settlement of an interrupted one, for a cron wake; loop.ledger(worktree)  # every attempt: iteration, verdict, reason, metric, description, commit"],

@@ -432,6 +432,21 @@ impl Service {
                     .chars()
                     .take(160)
                     .collect();
+                // The request as asked, redacted and bounded: the record is
+                // rewritten on every receipt, so one huge argument is cut.
+                let asked = self.0.redactor.value(if kind == "call" {
+                    args["arguments"].clone()
+                } else {
+                    args.clone()
+                });
+                let asked = match serde_json::to_string(&asked) {
+                    Ok(text) if text.len() > ARGUMENTS => json!({
+                        "cut": text.chars().take(ARGUMENTS).collect::<String>(),
+                        "bytes": text.len(),
+                    }),
+                    _ => asked,
+                };
+                let began = tokio::time::Instant::now();
                 let sequence = {
                     let mut record = run.record.lock().await;
                     // This same record lock serializes finish/cancel with new
@@ -468,6 +483,9 @@ impl Service {
                         result: None,
                         result_resource: None,
                         label: Some(label),
+                        arguments: Some(asked),
+                        duration_ms: None,
+                        exit_code: None,
                     });
                     self.save_record(&record).await.map_err(|_| {
                         fault(
@@ -573,6 +591,8 @@ impl Service {
                 let mut record = run.record.lock().await;
                 let receipt = &mut record.children[sequence];
                 receipt.status = status.into();
+                receipt.duration_ms = Some(began.elapsed().as_millis() as u64);
+                receipt.exit_code = value["exit_code"].as_i64();
                 if bytes.len() > 16 * 1024 {
                     let path = self.0.root.join(format!("{execution}.{sequence}.result"));
                     let mut file = tokio::fs::OpenOptions::new()

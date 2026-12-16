@@ -1685,6 +1685,71 @@ async fn default_result_is_lean_and_detail_keeps_the_full_record() {
     rig.close().await;
 }
 
+// What a run did is a query: every nested MCP call and shell command is a row of
+// `calls`, with the redacted arguments that were asked, its status, exit code and
+// wall time, and the run is a row of `runs`. A later call in the same run is
+// picked up by the next look; an oversized argument is cut, not copied. The
+// control is the cleaned record: its rows go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sql_lists_every_nested_call_and_command_of_a_run() {
+    let rig = Rig::start().await;
+    let out = rig
+        .run(
+            r#"
+sh('echo calls-probe')
+sh('exit 3')
+tools.a.echo(op_id=5, payload={'n': [3, 2, 1]})
+sessions = os.path.dirname(os.path.dirname(os.path.dirname(_launch["state"])))
+me = execution.execution_id
+columns = ("select seq, kind, server, tool, label, status, exit_code, json_extract(arguments, '$.argv[2]') line, "
+           "json_extract(arguments, '$.payload.n[0]') n, duration_ms is not null timed, "
+           "abs(started_ms - ?) < 600000 dated from calls where execution = ? order by seq")
+first = Sql(sessions, {})(columns, int(time.time() * 1000), me)
+run = sql("select session = ? mine, status, calls, started_ms > 0 dated from runs where execution = ?", sql._sessions and
+          os.path.basename(os.path.dirname(os.path.dirname(_launch["state"]))), me)
+sh('true', input='x' * 9000)
+later = Sql(sessions, {})("select seq, label, json_extract(arguments, '$.bytes') > 9000 cut, "
+                          "length(arguments) < 5000 bounded from calls where execution = ? and seq = 3", me)
+names = {table.name: table.about != "" for table in sql.tables() if table.name in ("runs", "calls", "run_dirs")}
+record = os.path.join(os.path.dirname(_launch["state"]), me + ".json")
+kept = record + ".kept"
+os.rename(record, kept)
+gone = Sql(sessions, {})("select (select count(*) from calls where execution = ?) calls, "
+                         "(select count(*) from runs where execution = ?) runs", me, me)
+os.rename(kept, record)
+{"first": first, "run": run, "later": later, "names": names, "gone": gone}
+"#,
+        )
+        .await;
+    let out = &out["emitted"][0];
+    assert_eq!(
+        out["first"],
+        json!([
+            {"seq":0,"kind":"command","server":null,"tool":null,"label":"echo calls-probe","status":"succeeded","exit_code":0,"line":"echo calls-probe","n":null,"timed":1,"dated":1},
+            {"seq":1,"kind":"command","server":null,"tool":null,"label":"exit 3","status":"succeeded","exit_code":3,"line":"exit 3","n":null,"timed":1,"dated":1},
+            {"seq":2,"kind":"call","server":"a","tool":"echo","label":"a.echo","status":"succeeded","exit_code":null,"line":null,"n":3,"timed":1,"dated":1}
+        ]),
+        "{out}"
+    );
+    assert_eq!(
+        out["run"],
+        json!([{"mine":1,"status":"running","calls":3,"dated":1}]),
+        "{out}"
+    );
+    assert_eq!(
+        out["later"],
+        json!([{"seq":3,"label":"true","cut":1,"bounded":1}]),
+        "a call made after the first look is indexed, its large input cut: {out}"
+    );
+    assert_eq!(
+        out["names"],
+        json!({"runs":true,"calls":true,"run_dirs":true}),
+        "{out}"
+    );
+    assert_eq!(out["gone"], json!([{"calls":0,"runs":0}]), "{out}");
+    rig.close().await;
+}
+
 // SQL over the session logs: the index holds pointers, the log holds the events.
 // Two connections that start together index each line once; an appended line is
 // picked up by the next run and a line still being written is not; the views and
