@@ -62,7 +62,12 @@ pub(crate) struct Context {
     pub redactor: Set,
     pub output: mpsc::Sender<Internal>,
     pub max_rounds: u32,
+    /// Asked once when the model ends a turn: did it finish? (`crate::decision`)
+    pub decision: Option<Arc<crate::decision::Model>>,
 }
+/// The one message a turn check sends when the model stopped early. Labelled, so
+/// the transcript never passes it off as the operator's.
+const NUDGE: &str = "[Turn check] You ended the turn before finishing what was asked. Continue with your tools until it is done, then reply with a short summary. If you are blocked or need a decision from the operator, say so instead.";
 // The bounded lane keeps model events inline to avoid an allocation per streamed token.
 #[allow(clippy::large_enum_variant)]
 enum Message {
@@ -109,6 +114,10 @@ pub(crate) struct TurnRunner {
     pending: VecDeque<(OpId, Vec<InputBlock>)>,
     usage: Option<Usage>,
     call_usages: Vec<Usage>,
+    /// The turn check ran; it runs at most once per turn.
+    checked: bool,
+    /// Each finished tool call of this turn, as `name: completed|failed`.
+    turn_calls: Vec<String>,
 }
 impl TurnRunner {
     pub fn new(
@@ -135,6 +144,8 @@ impl TurnRunner {
             pending: VecDeque::new(),
             usage: None,
             call_usages: vec![],
+            checked: false,
+            turn_calls: vec![],
         }
     }
     pub async fn run(mut self) {
@@ -646,6 +657,9 @@ impl TurnRunner {
                         return Err("tool finish without calls".into());
                     }
                 } else {
+                    if matches!(finish, Finish::Stop) && self.keep_going().await? {
+                        return Ok(Control::Continue);
+                    }
                     return Ok(Control::Stop(match finish {
                         Finish::Stop => StopReason::EndTurn,
                         Finish::Length => StopReason::MaxTokens,
@@ -758,6 +772,11 @@ impl TurnRunner {
                     },
                 )
                 .await;
+                self.turn_calls.push(format!(
+                    "{}: {}",
+                    call.name,
+                    if output.failed { "failed" } else { "completed" }
+                ));
                 self.results.insert(index, *output);
                 if self.results.len() == self.calls.len() {
                     for (&index, call) in &self.calls {
@@ -790,6 +809,79 @@ impl TurnRunner {
                 .await;
             self.reasoning = Some(id);
             id
+        }
+    }
+    /// Once per turn, when the model ends it, ask the decision model whether it
+    /// finished. A confident "no" records a notice and one labelled nudge, then
+    /// starts the next round; `Ok(true)` means it did. Anything else, including a
+    /// failure or cancellation, ends the turn as it would have.
+    async fn keep_going(&mut self) -> Result<bool, String> {
+        let Some(model) = self.ctx.decision.clone() else {
+            return Ok(false);
+        };
+        if self.checked || self.round >= self.ctx.max_rounds {
+            return Ok(false);
+        }
+        self.checked = true;
+        let request = self
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                InputBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let reply = self
+            .ctx
+            .messages
+            .last()
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        let verdict = tokio::select! {
+            biased;
+            _ = self.group.cancel.cancelled() => return Ok(false),
+            verdict = model.turn_check(&request, &self.turn_calls, &reply) => verdict,
+        };
+        match verdict {
+            crate::decision::TurnVerdict::Continue { model, confidence } => {
+                let text = format!(
+                    "{model} judged the turn unfinished ({confidence:.2}); asking the agent to continue"
+                );
+                let item = self
+                    .started(
+                        Item::Notice {
+                            level: Level::Info,
+                            text,
+                        },
+                        None,
+                        None,
+                    )
+                    .await;
+                self.completed(item, ItemStatus::Completed).await;
+                self.user(vec![InputBlock::Text { text: NUDGE.into() }], None)
+                    .await;
+                self.group.reap().await;
+                self.next_round().await?;
+                Ok(true)
+            }
+            crate::decision::TurnVerdict::Stop => Ok(false),
+            crate::decision::TurnVerdict::Failed(reason) => {
+                let text = format!("Turn check skipped: {reason}");
+                let item = self
+                    .started(
+                        Item::Notice {
+                            level: Level::Warn,
+                            text,
+                        },
+                        None,
+                        None,
+                    )
+                    .await;
+                self.completed(item, ItemStatus::Completed).await;
+                Ok(false)
+            }
         }
     }
     async fn save_assistant(&mut self, tools: bool) {

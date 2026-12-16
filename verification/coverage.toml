@@ -253,6 +253,7 @@ models = [
     "HarnessApprovalLifecycle",
     "HarnessApprovalUnattended",
     "HarnessQuestionAutomation",
+    "HarnessTurnCheck",
     "HarnessSubscriberReplay",
     "HarnessSubscriberReplayRegistration",
     "HarnessProcessLifecycle",

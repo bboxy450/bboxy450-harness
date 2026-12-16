@@ -38,6 +38,12 @@ const DEADLINE: Duration = Duration::from_secs(5);
 /// An `api_key: "!command"` gets this long at session start.
 const KEY_COMMAND_DEADLINE: Duration = Duration::from_secs(10);
 const DEFAULT_MODEL: &str = "jev-1.14.0";
+/// Jev's probability that the agent should keep working, at or above which it is
+/// nudged once. Below it, or in any doubt, the turn ends as it would have.
+const CONTINUE: f64 = 0.8;
+/// The most recent tool calls a turn check describes.
+const MAX_CALLS: usize = 32;
+const FINISHED: &str = "Did the agent finish what the operator asked in this turn? Judge from the tool calls and the final reply. A reply that only announces or plans the remaining work is not finished. A claim of changes with no completed tool call that could have made them is not finished.";
 const MAX_OPTIONS: usize = 6;
 const MAX_CONTEXT: usize = 4096;
 const MAX_REPLY: usize = 64 * 1024;
@@ -272,6 +278,11 @@ impl Model {
             "{{\"model\":{},\"state\":{state},\"questions\":{{{questions}}}}}",
             Value::from(self.model.as_str())
         );
+        self.post(body).await
+    }
+
+    /// One System One request. Errors are worded for the operator and never carry the key.
+    async fn post(&self, body: String) -> Result<Value, String> {
         let reply = self
             .client
             .post(&self.url)
@@ -317,6 +328,76 @@ impl Model {
         }
         serde_json::from_slice(&bytes)
             .map_err(|_| "the decision model's reply was not JSON".to_owned())
+    }
+
+    /// After a native turn ends, ask whether the agent actually finished what the
+    /// operator asked. One request; it judges tool names and statuses and the final
+    /// reply, never hidden reasoning or file contents.
+    pub async fn turn_check(&self, request: &str, calls: &[String], reply: &str) -> TurnVerdict {
+        let recent = &calls[calls.len().saturating_sub(MAX_CALLS)..];
+        let calls: Vec<&str> = if recent.is_empty() {
+            vec!["none"]
+        } else {
+            recent.iter().map(String::as_str).collect()
+        };
+        let body = json!({
+            "model": self.model,
+            "state": {
+                "operator_request": cap(request),
+                "tool_calls_this_turn": calls,
+                "agent_final_reply": cap(reply),
+            },
+            "questions": {
+                "finished": {"type": "noul", "instructions": FINISHED},
+                "next": {"type": "choice", "instructions": "What should the harness do now?", "criteria": {
+                    "stop": "The turn is complete, or the agent legitimately needs the operator",
+                    "continue": "The agent stopped early and should be told to keep working with its tools",
+                }},
+            },
+        });
+        match tokio::time::timeout(DEADLINE, self.post(body.to_string())).await {
+            Ok(Ok(reply)) => turn_verdict(&reply, &self.model),
+            Ok(Err(reason)) => TurnVerdict::Failed(reason),
+            Err(_) => TurnVerdict::Failed(format!(
+                "the decision model timed out after {}s",
+                DEADLINE.as_secs()
+            )),
+        }
+    }
+}
+
+/// What the decision model made of an ended native turn.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TurnVerdict {
+    /// The agent stopped before finishing; nudge it once to keep going.
+    Continue { model: String, confidence: f64 },
+    /// The turn is done, or the agent needs the operator.
+    Stop,
+    /// The decision model could not be asked or answered nonsense. The turn
+    /// ends as before, and the reason is shown as a warning.
+    Failed(String),
+}
+
+/// Read a turn-check reply. Only a clear "continue" that agrees with a low
+/// "finished" probability keeps the turn going.
+pub fn turn_verdict(reply: &Value, default_model: &str) -> TurnVerdict {
+    let answers = &reply["answers"];
+    let finished = answers["finished"]["noul"].as_f64();
+    let keep = answers["next"]["probabilities"]["continue"].as_f64();
+    let choice = answers["next"]["choice"].as_str();
+    let (Some(finished), Some(keep), Some(choice)) = (finished, keep, choice) else {
+        return TurnVerdict::Failed("the decision model's reply was not a verdict".into());
+    };
+    if !(0.0..=1.0).contains(&finished) || !(0.0..=1.0).contains(&keep) {
+        return TurnVerdict::Failed("the decision model's reply was not a verdict".into());
+    }
+    if choice == "continue" && keep >= CONTINUE && finished < 0.5 {
+        TurnVerdict::Continue {
+            model: reply["model"].as_str().unwrap_or(default_model).to_owned(),
+            confidence: keep,
+        }
+    } else {
+        TurnVerdict::Stop
     }
 }
 
@@ -471,6 +552,67 @@ mod tests {
             schema[key] = value.clone();
         }
         schema
+    }
+
+    #[test]
+    fn only_a_clear_continue_keeps_a_turn_going() {
+        let reply = |choice: &str, keep: f64, finished: f64| {
+            json!({"model": "jev-1.14.0", "answers": {
+                "finished": {"type": "noul", "noul": finished},
+                "next": {"type": "choice", "choice": choice,
+                         "probabilities": {"stop": 1.0 - keep, "continue": keep}}}})
+        };
+        assert_eq!(
+            turn_verdict(&reply("continue", 0.97, 0.02), "fallback"),
+            TurnVerdict::Continue {
+                model: "jev-1.14.0".into(),
+                confidence: 0.97
+            }
+        );
+        // At the floor it acts; below it, or when "finished" disagrees, it does not.
+        assert!(matches!(
+            turn_verdict(&reply("continue", 0.8, 0.1), "m"),
+            TurnVerdict::Continue { .. }
+        ));
+        assert_eq!(
+            turn_verdict(&reply("continue", 0.79, 0.1), "m"),
+            TurnVerdict::Stop
+        );
+        assert_eq!(
+            turn_verdict(&reply("continue", 0.95, 0.5), "m"),
+            TurnVerdict::Stop
+        );
+        assert_eq!(
+            turn_verdict(&reply("stop", 0.02, 0.9), "m"),
+            TurnVerdict::Stop
+        );
+        // The reply's own model wins; the configured one is the fallback.
+        let mut nameless = reply("continue", 0.9, 0.1);
+        nameless.as_object_mut().unwrap().remove("model");
+        assert_eq!(
+            turn_verdict(&nameless, "jev-pinned"),
+            TurnVerdict::Continue {
+                model: "jev-pinned".into(),
+                confidence: 0.9
+            }
+        );
+    }
+
+    #[test]
+    fn a_malformed_turn_verdict_is_a_failure_not_a_judgment() {
+        for bad in [
+            json!({}),
+            json!({"answers": {"next": {"choice": "continue"}}}),
+            json!({"answers": {"finished": {"noul": 2.0},
+                   "next": {"choice": "continue", "probabilities": {"continue": 0.9}}}}),
+            json!({"answers": {"finished": {"noul": 0.1},
+                   "next": {"choice": "continue", "probabilities": {"continue": -0.1}}}}),
+        ] {
+            assert!(
+                matches!(turn_verdict(&bad, "m"), TurnVerdict::Failed(_)),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

@@ -120,6 +120,16 @@ property = "No approver implies eventual immediate unattended resolution."
 checks = ["make test-formal", "make test"]
 
 [[contract]]
+name = "HarnessTurnCheck"
+title = "A decision model may nudge an ended native turn at most once; the turn still ends exactly once."
+models = ["HarnessTurnCheck", "BrokenHarnessTurnCheck"]
+sources = ["src/engine/turn_loop.rs", "src/engine/mod.rs", "src/decision.rs", "tests/formal/models.rs"]
+implementation_tests = ["src/engine/mod.rs", "src/decision.rs"]
+assumptions = "Finite integer model of one turn: a round limit of 3, phases running/stopped/checking/ended, bounded check, nudge and ending counters. The HTTP call, its 5 s deadline, the 0.8 continue floor, the finished<0.5 agreement and reply parsing are one abstract verdict (continue or stop/fail) and remain implementation witnesses in src/decision.rs (turn_verdict tests) and src/engine/mod.rs (four real sessions against a loopback fake decision model, each checked with protocol::laws::check_transcript). Cancellation during the check is the stop/fail verdict; the turn task's own cancel path is HarnessTurnLifecycle. Weak fairness of ModelStops, AskTurnCheck, EndWithoutCheck and VerdictStopOrFail only. The control removes the once-per-turn guard and must violate AtMostOneNudge. No refinement proof."
+property = "At most one nudge per turn; exactly one ending; the round limit holds; every checked turn ends under weak fairness."
+checks = ["make test-formal", "make test"]
+
+[[contract]]
 name = "HarnessQuestionAutomation"
 title = "A decision model answers an open question at most once, never after the human, a cancel or the switch."
 models = ["HarnessQuestionAutomation", "BrokenHarnessQuestionAutomation"]

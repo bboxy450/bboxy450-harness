@@ -146,6 +146,8 @@ pub struct SessionActor {
     recall: Option<crate::dream::recall::Context>,
     launch_yolo: bool,
     dream_owner: crate::dream::c1::DreamOwner,
+    /// The machine's decision model, asked when a turn ends (`decision-model.json`).
+    decision: Option<Arc<crate::decision::Model>>,
 }
 impl SessionActor {
     pub async fn open(
@@ -313,10 +315,18 @@ impl SessionActor {
                     .await?;
             }
         }
+        let (decision, decision_notice) = match config.sessions.parent() {
+            Some(root) => match crate::decision::Model::load(root, &config.redactor).await {
+                Ok(model) => (model.map(Arc::new), None),
+                Err(error) => (None, Some(format!("Turn check unavailable: {error}"))),
+            },
+            None => (None, None),
+        };
         for (level, text) in notice
             .into_iter()
             .map(|text| (Level::Error, text))
             .chain(launch.notices.into_iter().map(|text| (Level::Warn, text)))
+            .chain(decision_notice.into_iter().map(|text| (Level::Warn, text)))
             .chain(
                 config
                     .redactor
@@ -456,6 +466,7 @@ impl SessionActor {
             append_system_prompt: launch.append_system_prompt,
             launch_yolo: launch.yolo,
             dream_owner: launch.dream_owner,
+            decision,
         };
         Ok(actor)
     }
@@ -639,6 +650,7 @@ impl SessionActor {
             redactor: self.config.redactor.clone(),
             output: self.output.clone(),
             max_rounds: self.config.max_rounds,
+            decision: self.decision.clone(),
         };
         self.running = Some(Running {
             turn,
@@ -1514,6 +1526,214 @@ mod hardening_tests {
             .await
             .unwrap()
             .unwrap()
+    }
+    /// A stand-in for Jev at one loopback endpoint: answers every POST with
+    /// `reply` and counts the requests.
+    async fn fake_jev(reply: serde_json::Value) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = count.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = stream.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+                        let len = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if buf.len() >= end + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                seen.fetch_add(1, Ordering::SeqCst);
+                let body = reply.to_string();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all((head + &body).as_bytes()).await;
+            }
+        });
+        (url, count)
+    }
+    fn jev(choice: &str, keep: f64, finished: f64) -> serde_json::Value {
+        serde_json::json!({"model": "jev-1.14.0", "answers": {
+            "finished": {"type": "noul", "noul": finished},
+            "next": {"type": "choice", "choice": choice, "confidence": 0.9,
+                     "probabilities": {"stop": 1.0 - keep, "continue": keep}}}})
+    }
+    /// One real session whose model ends each round with plain text. Returns the
+    /// durable log, the model requests and the decision-model requests.
+    async fn checked_turn(reply: Option<serde_json::Value>) -> (Vec<Envelope>, usize, usize) {
+        let temp = tempfile::tempdir().unwrap();
+        let (url, asked) = match reply {
+            Some(reply) => fake_jev(reply).await,
+            None => {
+                // A port nobody listens on: the check fails and must not change the turn.
+                let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let url = format!("http://{}/v1/systemone", closed.local_addr().unwrap());
+                drop(closed);
+                (url, Arc::new(std::sync::atomic::AtomicUsize::new(0)))
+            }
+        };
+        std::fs::write(
+            temp.path().join(crate::decision::FILE),
+            serde_json::json!({"url": url, "api_key": "test-key"}).to_string(),
+        )
+        .unwrap();
+        let session = SessionId::new();
+        let requests = Arc::new(Mutex::new(vec![]));
+        let text = include_bytes!("../../tests/fixtures/sse/text.sse").to_vec();
+        let provider = Recording {
+            inner: provider::ScriptedProvider::new(vec![text.clone(), text]),
+            requests: requests.clone(),
+        };
+        let config = Config {
+            meta: SessionMeta {
+                vcs: None,
+                dream: None,
+                source: None,
+                session,
+                cwd: temp.path().into(),
+                profile: None,
+                fork: None,
+                protocol: PROTOCOL,
+                harness: "test".into(),
+                created_ms: 0,
+            },
+            sessions: temp.path().join("sessions"),
+            profiles: temp.path().join("profiles"),
+            provider: Arc::new(provider),
+            model: "scripted".into(),
+            policy: Policy::new(Unattended::Deny),
+            redactor: Set::default(),
+            max_rounds: 4,
+            profile_error: None,
+        };
+        let (gateway, task) = SessionActor::load_with_mcp(
+            config,
+            OpId::new(),
+            None,
+            Default::default(),
+            LaunchOptions::default(),
+        )
+        .await
+        .unwrap();
+        let mut sub = gateway
+            .subscribe(crate::gateway::Subscribe {
+                session,
+                after: None,
+                ephemeral: false,
+                tail: None,
+            })
+            .unwrap();
+        gateway
+            .send(envelope(
+                &gateway,
+                Op::UserTurn {
+                    blocks: vec![InputBlock::Text {
+                        text: "Change the port to 8080 in config.toml.".into(),
+                    }],
+                    mode: TurnMode::Queue,
+                },
+            ))
+            .unwrap();
+        while !matches!(event(&mut sub).await.event, Event::TurnEnded { .. }) {}
+        gateway.send(envelope(&gateway, Op::Close)).unwrap();
+        task.await.unwrap().unwrap();
+        let log = std::fs::read_to_string(
+            temp.path()
+                .join("sessions")
+                .join(format!("{session}.jsonl")),
+        )
+        .unwrap();
+        let events: Vec<Envelope> = log
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        crate::protocol::laws::check_transcript(&events).unwrap();
+        let sent = requests.lock().unwrap().len();
+        (events, sent, asked.load(Ordering::SeqCst))
+    }
+    fn notices(events: &[Envelope]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match &e.event {
+                Event::ItemCompleted {
+                    body: Item::Notice { text, .. },
+                    ..
+                } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+    fn nudges(events: &[Envelope]) -> usize {
+        events
+            .iter()
+            .filter(|e| matches!(&e.event, Event::ItemCompleted { body: Item::UserMessage { blocks }, .. }
+                if blocks.iter().any(|b| matches!(b, InputBlock::Text { text } if text.starts_with("[Turn check]")))))
+            .count()
+    }
+    fn endings(events: &[Envelope]) -> usize {
+        events
+            .iter()
+            .filter(|e| matches!(e.event, Event::TurnEnded { .. }))
+            .count()
+    }
+    #[tokio::test]
+    async fn an_unfinished_turn_is_nudged_once_then_ends() {
+        let (events, sent, asked) = checked_turn(Some(jev("continue", 0.97, 0.02))).await;
+        // One check, one nudge, one more round; the second stop is never re-checked.
+        assert_eq!(
+            (sent, asked, nudges(&events), endings(&events)),
+            (2, 1, 1, 1)
+        );
+        assert!(
+            notices(&events)
+                .iter()
+                .any(|n| n.contains("judged the turn unfinished"))
+        );
+    }
+    #[tokio::test]
+    async fn a_finished_turn_ends_without_a_nudge() {
+        let (events, sent, asked) = checked_turn(Some(jev("stop", 0.02, 0.95))).await;
+        assert_eq!(
+            (sent, asked, nudges(&events), endings(&events)),
+            (1, 1, 0, 1)
+        );
+    }
+    #[tokio::test]
+    async fn a_doubtful_continue_ends_the_turn() {
+        // "continue" below the floor, or contradicted by "finished", is not acted on.
+        for reply in [jev("continue", 0.6, 0.1), jev("continue", 0.95, 0.7)] {
+            let (events, sent, _) = checked_turn(Some(reply)).await;
+            assert_eq!((sent, nudges(&events), endings(&events)), (1, 0, 1));
+        }
+    }
+    #[tokio::test]
+    async fn an_unreachable_decision_model_leaves_the_turn_unchanged() {
+        let (events, sent, asked) = checked_turn(None).await;
+        assert_eq!(
+            (sent, asked, nudges(&events), endings(&events)),
+            (1, 0, 0, 1)
+        );
+        assert!(
+            notices(&events)
+                .iter()
+                .any(|n| n.starts_with("Turn check skipped"))
+        );
     }
     #[tokio::test]
     async fn launch_context_is_in_the_first_scripted_request_stable_prefix() {

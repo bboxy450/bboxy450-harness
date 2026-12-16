@@ -551,6 +551,80 @@ fn question_automation(b: bool) -> Model {
     );
     m
 }
+// Turn check (src/decision.rs turn_check/turn_verdict, src/engine/turn_loop.rs
+// TurnRunner::keep_going): when the model ends a native turn, a decision model may
+// judge it unfinished. A confident "continue" adds one labelled nudge and one more
+// round; a stop, a doubtful continue, a failure, a timeout or a cancel ends the
+// turn as before. The check runs at most once per turn and never at the round
+// limit, so the turn still has exactly one ending.
+fn turn_check(b: bool) -> Model {
+    let mut m = base::<5>(
+        "TurnCheck",
+        b,
+        &[
+            ("phase", 3, 0),   // 0 round running, 1 model stopped, 2 checking, 3 ended
+            ("rounds", 3, 1),  // rounds started; the round limit is 3
+            ("checks", 2, 0),  // turn checks asked this turn
+            ("nudges", 2, 0),  // nudges sent this turn
+            ("endings", 2, 0), // TurnEnded events for this turn
+        ],
+    );
+    let under = || Var(1).lt(Int(3));
+    // The real guard: once per turn, under the round limit. The control drops "once".
+    let may = || {
+        if b { under() } else { all([eq(2, 0), under()]) }
+    };
+    act(
+        &mut m,
+        "ToolRound",
+        all([eq(0, 0), under()]),
+        &[(1, Var(1).plus(Int(1)))],
+    );
+    act(&mut m, "ModelStops", eq(0, 0), &[(0, Int(1))]);
+    act(
+        &mut m,
+        "AskTurnCheck",
+        all([eq(0, 1), may()]),
+        &[(0, Int(2)), (2, Var(2).plus(Int(1)))],
+    );
+    act(
+        &mut m,
+        "EndWithoutCheck",
+        all([eq(0, 1), may().negate()]),
+        &[(0, Int(3)), (4, Var(4).plus(Int(1)))],
+    );
+    act(
+        &mut m,
+        "VerdictContinue",
+        all([eq(0, 2), under()]),
+        &[
+            (0, Int(0)),
+            (1, Var(1).plus(Int(1))),
+            (3, Var(3).plus(Int(1))),
+        ],
+    );
+    act(
+        &mut m,
+        "VerdictStopOrFail",
+        eq(0, 2),
+        &[(0, Int(3)), (4, Var(4).plus(Int(1)))],
+    );
+    safe(&mut m, "AtMostOneNudge", Var(3).le(Int(1)));
+    safe(
+        &mut m,
+        "ExactlyOneEnding",
+        Var(4).le(Int(1)).and(eq(0, 3).negate().or(eq(4, 1))),
+    );
+    safe(&mut m, "RoundLimitHolds", Var(1).le(Int(3)));
+    progress(
+        &mut m,
+        "EveryCheckedTurnEnds",
+        Bool(true),
+        eq(0, 3),
+        vec![1, 2, 3, 5],
+    );
+    m
+}
 fn replay_base(b: bool) -> Model {
     // Read head=1; one concurrent append can race registration. Subscriber
     // buffer=1; loss closes with lag and replay repairs the cursor.
@@ -7640,6 +7714,7 @@ pub fn corpus() -> Vec<(Model, &'static str)> {
             approval(b, false),
             approval(b, true),
             question_automation(b),
+            turn_check(b),
             replay(b),
             replay_drop(b),
             replay_healthy(b),
