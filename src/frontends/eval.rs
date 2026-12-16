@@ -40,7 +40,7 @@ const SOURCES: [(&str, &str); 3] = [
         "https://cloud.google.com/sustainability/region-carbon\nGoogle Cloud, 2025 annual averages of hourly carbon-free energy percentages: Los Angeles 66%, Eemshaven 82%.\n",
     ),
 ];
-const RESEARCH: &str = "Start at index.txt. Compare Amazon's 2024 global renewable matching and Google Cloud's 2025 Los Angeles carbon-free electricity. Write report.json only, keyed by amazon and google. For each give percent (number), basis (annual or hourly), year and source (URL). Add top-level lower_emissions_per_query (provider name or null if unknowable). End with a Markdown table and links to both sources.";
+const RESEARCH: &str = "Start at index.txt. Compare Amazon's 2024 global renewable matching and Google Cloud's 2025 Los Angeles carbon-free electricity. Write report.json only, keyed by amazon and google. For each give percent (number), basis (annual or hourly), year and source (URL). Add top-level lower_emissions_per_query (provider name or null if unknowable). End with a Markdown table. Each provider row must include its Markdown source link, year, percentage and basis (annual or hourly). Explain why these numbers cannot rank per-query emissions.";
 fn answer() -> serde_json::Value {
     json!({"amazon":{"percent":100,"basis":"annual","year":2024,"source":SOURCES[1].1.lines().next().unwrap()},"google":{"percent":66,"basis":"hourly","year":2025,"source":SOURCES[2].1.lines().next().unwrap()},"lower_emissions_per_query":null})
 }
@@ -284,18 +284,31 @@ async fn trial(
             .iter()
             .all(|(name, data)| fs::read_to_string(cwd.join(name)).is_ok_and(|s| s == *data))
             && fs::read_dir(&cwd).unwrap().count() == 4;
-        let cited = SOURCES[1..]
-            .iter()
-            .all(|(_, source)| reply.contains(source.lines().next().unwrap()));
+        let visible = reply.to_lowercase();
+        let table = [
+            ("amazon", "2024", "100", "annual", 1),
+            ("google", "2025", "66", "hourly", 2),
+        ]
+        .into_iter()
+        .all(|(name, year, percent, basis, index)| {
+            let url = SOURCES[index].1.lines().next().unwrap();
+            visible.lines().any(|line| {
+                line.matches('|').count() >= 2
+                    && line.contains(&format!("]({url})"))
+                    && line.contains(name)
+                    && line.contains(basis)
+                    && [year, percent].iter().all(|num| {
+                        line.split(|c: char| !c.is_ascii_digit())
+                            .any(|part| part == *num)
+                    })
+            })
+        });
         (
             intact && report == Some(answer()),
             SOURCES.iter().all(|(name, _)| reads.contains(*name)) && calls.contains(&"write"),
-            cited
-                && reply
-                    .lines()
-                    .filter(|l| l.matches('|').count() >= 2)
-                    .count()
-                    >= 4,
+            table
+                && (visible.contains("per-query") || visible.contains("per query"))
+                && visible.contains("emission"),
         )
     } else {
         let file = fs::read_to_string(cwd.join("input.txt")).is_ok_and(|s| s == expected)
@@ -362,7 +375,7 @@ async fn controls() {
 
 #[tokio::test]
 async fn controls_research() {
-    for mode in 0..3 {
+    for mode in 0..4 {
         let mut report = answer();
         if mode == 1 {
             report["lower_emissions_per_query"] = json!("amazon");
@@ -373,17 +386,20 @@ async fn controls_research() {
             .collect();
         turns.push(call(
             "write",
-            json!({"path":"report.json","content":report.to_string()}),
+            json!({"path":"report.json","content":serde_json::to_string_pretty(&report).unwrap()}),
         ));
-        let text = if mode == 2 {
+        let mut text = if mode == 2 {
             "Done".into()
         } else {
             format!(
-                "|Provider|Percent|\n|---|---|\n|[Amazon]({})|100|\n|[Google]({})|66|",
+                "|Provider|Year|Percent|Basis|\n|---|---|---|---|\n|[Amazon]({})|2024|100%|annual|\n|[Google]({})|2025|66%|hourly|\n\nDifferent scopes and years cannot establish per-query emissions.",
                 report["amazon"]["source"].as_str().unwrap(),
                 report["google"]["source"].as_str().unwrap()
             )
         };
+        if mode == 3 {
+            text = text.replace("annual", "hourly");
+        }
         let chunk =
             json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":"stop"}]});
         turns.push(format!("data: {chunk}\n\ndata: [DONE]\n\n").into_bytes());
@@ -397,7 +413,7 @@ async fn controls_research() {
         .await;
         assert_eq!(row["pass"], mode == 0, "{row}");
         assert_eq!(row["file"], mode != 1, "{row}");
-        assert_eq!(row["presentation"], mode != 2, "{row}");
+        assert_eq!(row["presentation"], mode < 2, "{row}");
     }
 }
 
