@@ -821,7 +821,11 @@ impl TrialCapability {
                 .map_err(|_| "trial truncate failed")?;
             let unified = trial_safe_text(&diff(Path::new(path), &before, content), &ctx.redactor);
             Ok((
-                truncate(&unified, 50 * 1024),
+                // The GUI keeps the diff. The model already supplied the complete file.
+                format!(
+                    "Write succeeded ({} bytes). If the task is complete, reply now without more tools.",
+                    content.len()
+                ),
                 vec![Item::FileChange {
                     path: PathBuf::from(path),
                     change: if existed {
@@ -1144,16 +1148,20 @@ mod trial_tests {
                 .collect::<Vec<_>>(),
             ["read", "write"]
         );
+        let write = registry
+            .run(
+                "write",
+                json!({"path":"fixed","content":"private result"}),
+                ctx.clone(),
+                Some(Permit::approval("write".into(), 1)),
+            )
+            .await;
+        assert!(!write.failed);
+        assert!(matches!(&write.output[..], [OutputBlock::Text { text }]
+            if text.starts_with("Write succeeded (14 bytes).") && !text.contains("private result")));
         assert!(
-            !registry
-                .run(
-                    "write",
-                    json!({"path":"fixed","content":"private result"}),
-                    ctx.clone(),
-                    Some(Permit::approval("write".into(), 1))
-                )
-                .await
-                .failed
+            matches!(&write.changes[..], [Item::FileChange { unified, .. }]
+            if unified.contains("+private result"))
         );
         let read = registry
             .run("read", json!({"path":"fixed"}), ctx.clone(), None)

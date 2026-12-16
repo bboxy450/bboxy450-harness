@@ -394,7 +394,7 @@ test-dream-mcp: test-dream-read-closure-codec test-dream-read-private-controls t
 
 .PHONY: test-native-eval eval-native
 test-native-eval: test-python-signatures
-	cargo nextest run --offline --locked --jobs 2 --no-default-features --target-dir "$(TARGET_DIR)" --lib -E 'test(frontends::eval::controls) | test(trial_launch_tests) | test(python_execute::tests)'
+	cargo nextest run --offline --locked --jobs 2 --no-default-features --target-dir "$(TARGET_DIR)" --lib -E 'test(frontends::eval::controls) | test(tools::trial_tests) | test(trial_launch_tests) | test(python_execute::tests)'
 
 eval-native:
 	python3 -I scripts/eval-native.py "$(TARGET_DIR)"
