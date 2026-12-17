@@ -17,6 +17,72 @@ import time
 import urllib.request
 
 
+# Inspired by LEDGER (OpenWiki's evaluation), https://github.com/langchain-ai/openwiki
+# (MIT); no code copied. Every trial ends in exactly one outcome, all rates share one
+# denominator, and a score is recomputed from the whole ledger, never a running delta.
+UNAVAILABLE = ("RateLimited", "Transient", "timeout", "Auth")
+OUTCOMES = ("passed", "failed", "fault", "unavailable")
+
+
+def outcome(row):
+    """The one outcome of a ledger row.
+
+    unavailable: the provider did not serve the trial; says nothing about the harness.
+    fault: the harness broke a protocol law, the GUI disagreed with replay, or we sent
+    a request the provider refused; our bug whatever the model did.
+    passed: graded correct with a clean exit. failed: everything else the model did.
+    """
+    if row.get("ending") in UNAVAILABLE:
+        return "unavailable"
+    if not row.get("laws") or not row.get("gui") or row.get("ending") == "BadRequest":
+        return "fault"
+    if row.get("pass") and row.get("exit", 0) == 0:
+        return "passed"
+    return "failed"
+
+
+def score(rows):
+    """Four counts over one denominator, their rates, and the metric a locked loop.run
+    scorer reads: the pass rate over trials a provider actually served."""
+    counts = {name: 0 for name in OUTCOMES}
+    for row in rows:
+        counts[outcome(row)] += 1
+    total = sum(counts.values())
+    served = total - counts["unavailable"]
+    return dict(metric=round(counts["passed"] / served, 4) if served else 0.0,
+                trials=total, **counts,
+                rates={name: round(n / total, 4) if total else 0.0 for name, n in counts.items()})
+
+
+def key(row):
+    return (row.get("model"), row.get("case"), bool(row.get("research")))
+
+
+def compare(rows, before, after):
+    """Matched cases only: a (model, case) pair counts when both sources ran it and a
+    provider served it in both. One trial per side is never a claim."""
+    sides = {}
+    for row in rows:
+        if row.get("source") in (before, after) and outcome(row) != "unavailable":
+            sides.setdefault(key(row), {}).setdefault(row["source"], []).append(row)
+    matched = {k: v for k, v in sides.items() if before in v and after in v}
+    pick = lambda source: [r for v in matched.values() for r in v[source]]
+    first, second = score(pick(before)), score(pick(after))
+    changes = []
+    for k, v in sorted(matched.items(), key=lambda item: str(item[0])):
+        was, now = score(v[before])["metric"], score(v[after])["metric"]
+        if was != now:
+            changes.append(dict(model=k[0], case=k[1], research=k[2], before=was, after=now))
+    claim = min(first["trials"], second["trials"]) >= 2
+    return dict(metric=second["metric"], delta=round(second["metric"] - first["metric"], 4),
+                matched=len(matched), claim=claim, before=first, after=second, changes=changes)
+
+
+def ledger(path):
+    with open(path) as lines:
+        return [json.loads(line) for line in lines if line.strip()]
+
+
 def api(path, key=None):
     request = urllib.request.Request("https://openrouter.ai/api/v1/" + path)
     if key:
@@ -134,6 +200,7 @@ def main():
                             json.dump(row, receipt, indent=2)
                     print(json.dumps(row), file=ledger, flush=True)
                     print(json.dumps(row), flush=True)
+                    ROWS.append(row)
                     if not paid:
                         time.sleep(max(0, 3.2 * row["requests"] - (time.monotonic() - started)))
                     if row["ending"] in ("RateLimited", "Transient", "timeout"):
@@ -150,5 +217,25 @@ def main():
         return 1 if failures else (0 if completed else 75)
 
 
+ROWS = []
+
+
+def report():
+    """`score LEDGER [SOURCE]` and `compare LEDGER BEFORE AFTER`: read-only, no model,
+    no key. The last stdout line is JSON with a `metric`."""
+    verb, path, *sources = sys.argv[1:]
+    rows = ledger(path)
+    if verb == "score" and len(sources) <= 1:
+        print(json.dumps(score([r for r in rows if not sources or r.get("source") == sources[0]])))
+    elif verb == "compare" and len(sources) == 2:
+        print(json.dumps(compare(rows, *sources)))
+    else:
+        sys.exit("usage: eval-native.py score LEDGER [SOURCE] | compare LEDGER BEFORE AFTER")
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    if len(sys.argv) > 2 and sys.argv[1] in ("score", "compare"):
+        sys.exit(report())
+    code = main()
+    print(json.dumps(score(ROWS)))
+    sys.exit(code)
