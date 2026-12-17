@@ -192,6 +192,9 @@ struct Record {
     output_tail: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_command: Option<wake::CommandOutcome>,
+    /// `focus` and `attention`, at most every two minutes (worker `_remind`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reminder: Option<Value>,
 }
 struct Run {
     source: Arc<str>,
@@ -446,6 +449,7 @@ impl Service {
                         displayed: vec![],
                         children: vec![],
                         stored: vec![],
+                        reminder: None,
                         edits: vec![],
                         duration_ms: None,
                         wake_pending: false,
@@ -611,6 +615,7 @@ impl Service {
                 displayed: vec![],
                 children: vec![],
                 stored: vec![],
+                reminder: None,
                 edits: vec![],
                 duration_ms: None,
                 wake_pending: false,
@@ -749,7 +754,7 @@ impl Service {
             return json!({"execution_id":record.execution_id,"status":record.status,"cwd":record.cwd,
             "context":record.context,"pid":record.pid,"exit_code":record.exit_code,"signal":record.signal,
             "output":record.output.get(offset..end).unwrap_or_default(),"next_cursor":(end<record.output.len() || running).then(||end.to_string()),
-            "omitted_bytes":record.omitted_bytes,"emitted":record.emitted,"displayed":record.displayed,"stored":record.stored,"edits":record.edits,"duration_ms":record.duration_ms,"children":record.children.iter().map(|c|json!({"id":c.id,"sequence":c.sequence,"kind":c.kind,"label":c.label,"server":c.server,"tool":c.tool,"arguments_digest":c.arguments_digest,"server_generation":c.server_generation,"schema_digest":c.schema_digest,"status":c.status,"result_cursor":format!("child:{}:0",c.sequence)})).collect::<Vec<_>>(),
+            "omitted_bytes":record.omitted_bytes,"emitted":record.emitted,"displayed":record.displayed,"stored":record.stored,"reminder":record.reminder,"edits":record.edits,"duration_ms":record.duration_ms,"children":record.children.iter().map(|c|json!({"id":c.id,"sequence":c.sequence,"kind":c.kind,"label":c.label,"server":c.server,"tool":c.tool,"arguments_digest":c.arguments_digest,"server_generation":c.server_generation,"schema_digest":c.schema_digest,"status":c.status,"result_cursor":format!("child:{}:0",c.sequence)})).collect::<Vec<_>>(),
             "error":record.error.as_ref().map(|failure|failure.get("error").unwrap_or(failure)),
             "failure":record.error,"hints":record.error.as_ref().and_then(|failure|failure.get("hints")).cloned().unwrap_or_else(||json!([])),"retry_script":false});
         }
@@ -807,17 +812,31 @@ impl Service {
         if !record.stored.is_empty() {
             lean["stored"] = json!(record.stored);
         }
+        if let Some(reminder) = &record.reminder {
+            for key in ["focus", "attention"] {
+                if let Some(value) = reminder.get(key) {
+                    lean[key] = value.clone();
+                }
+            }
+        }
         if let Some(duration) = record.duration_ms {
             lean["duration_ms"] = json!(duration);
         }
-        lean["calls"] = json!(record.children.len());
+        lean["calls"] = json!(
+            record
+                .children
+                .iter()
+                .filter(|c| c.kind != "reminder")
+                .count()
+        );
         // What the run did, in order, for the card a person reads: the first
         // STEPS calls and every edit, each a short line, never their data.
-        if !record.children.is_empty() {
+        if record.children.iter().any(|c| c.kind != "reminder") {
             lean["steps"] = json!(
                 record
                     .children
                     .iter()
+                    .filter(|c| c.kind != "reminder")
                     .take(STEPS)
                     .map(|c| json!([c.label.clone().unwrap_or_else(|| c.kind.clone()), c.status]))
                     .collect::<Vec<_>>()
@@ -829,6 +848,7 @@ impl Service {
         let failed = record
             .children
             .iter()
+            .filter(|child| child.kind != "reminder")
             .filter(|child| matches!(child.status.as_str(), "failed" | "unknown"))
             .count();
         if failed > 0 {
@@ -1122,7 +1142,7 @@ impl Service {
                 "search code":["tools.bboxy_code.search(patterns=['fn run', 'Seat::'], paths=['src'], before=2, context=5, ignore_case=False, all=False)  # rg -n -B -A -i --hidden --no-ignore, structured hits with their enclosing item","tools.bboxy_code.read(requests=[{'path': p, 'around': line}])  # the whole fn around a line; instead of sed -n","tools.bboxy_code.symbol(names=['Seat'], refs=True) / .files(glob='*.rs') / .outline(paths=[p])"],
                 "shell and files":["sh('git status --porcelain').out  # .out .err .code .ok .json(); check=True raises","fs.replace(path, old, new, count=1)  # refuses and says what it found unless old occurs exactly count times","fs.lines(path, start, end)  # numbered lines","commands.run([executable, *args], input=None, json_input=value, cwd=None, check=False)  # exact argv, async"],
                 "attention":["attention.get()  # own seat policy and defaults", "attention.list()  # overrides", "attention.watch('channels/builds', kind='event')  # wake", "attention.set('channels/builds', 'digest')  # wake, inbox or digest, kind defaults to conversation", "attention.forget('channels/builds', kind='event')  # restore defaults"],
-                "focus":["focus.set('Fix canvas latency')", "focus.get()  # current goal in this session’s store['focus'], or None", "focus.clear()  # leaves attention alone"],
+                "focus":["every two minutes at most, a result carries top-level `focus` (your goal) and `attention` (your live tasks): keep working toward them; close a finished task so it leaves attention", "focus.set('Fix canvas latency')", "focus.get()  # current goal in this session’s store['focus'], or None", "focus.clear()  # leaves attention alone"],
                 "swarm":["swarm.audit()  # {sound, findings: [{invariant, code, subject, detail, repair}]}: tasks whose owner is gone, seats shown idle with an exited process, seats and workspaces with no end, reports without a verify result, disk under the build allocation","swarm.banish(task_path)  # close out a finished task in one call: accept, close, close its worker seat, release its workspaces; {banished, steps: [{step, ok, detail}]} names the blocker"],
                 "sql":["sql('select name, count(*) n from items where kind = ? group by 1 order by n desc limit 10', 'tool_call')  # rows as objects; read-only SQLite with FTS5 and JSON functions","sql.tables()  # [{name, kind, columns, about}]: events, sessions, turns, items and events_fts over every session log on this machine (your own event log; read in place, never copied), runs and calls for what every python_execute run did (each nested MCP call and shell command with its redacted arguments, status, exit code and duration), plus bus, messages and docs under a mux, and its raw databases","sql.find('make-land', mine=True)  # full-text search of messages, reasoning and tool calls, newest first: [{session, seq, at, kind, name, hit}]; text is a phrase, so punctuation is safe; sql.session is your own session id","sql.attach('mine', path)  # any other SQLite file, read-only: sql('select * from mine.t')","the index is derived and disposable: sql.path; delete it to rebuild"],
                 "ios":["ios.up()  # one headless iPhone simulator on the latest installed iOS, named bboxy-main; no Simulator.app window. Needs Xcode, `brew install baguette`, and `brew install maestro` for flows","built = ios.build(project_or_workspace, scheme); ios.install(built.app); ios.launch(built.bundle, *launch_arguments)","ios.screen()  # the screen as rows {role, label, id, value, enabled, x, y, w, h}","ios.tap(label_or_id_or_row_or_point); ios.type(text); ios.swipe(start, end); ios.press('home'); ios.shot(path)","ios.flow(maestro_yaml, env=None)  # {passed, tests: [{name, passed, seconds, failure}], lines}; a failing flow is a value","ios.pane()  # the same device live in a browser pane, with touch and keyboard, for the operator","ios.down(delete=False); ios.devices()"],
@@ -1285,7 +1305,11 @@ impl Service {
             "timed_out"
         } else if output.code != Some(0) {
             "failed"
-        } else if record.children.iter().any(|c| c.status != "succeeded") {
+        } else if record
+            .children
+            .iter()
+            .any(|c| c.status != "succeeded" && c.kind != "reminder")
+        {
             "completed_with_errors"
         } else {
             "completed"

@@ -2713,6 +2713,56 @@ async def _main():
         emit(final)
 
 
+REMIND_EVERY = 120
+
+
+def _remind(now=None):
+    """Every REMIND_EVERY seconds at most, the run's result carries this seat's
+    `focus` and `attention` as two short fields, so the goal stays in the model's
+    visible context while it works and costs nothing while it is idle (operator,
+    2026-12-17). The marker is a file in the session store; nothing is a wake."""
+    now = time.time() if now is None else now
+    marker = os.path.join(store._directory, ".reminded")
+    try:
+        if now - os.stat(marker).st_mtime < REMIND_EVERY:
+            return None
+    except FileNotFoundError:
+        pass
+    fields = {}
+    goal = focus.get()
+    if goal:
+        fields["focus"] = goal
+    try:
+        # Quiet: the lookup keeps its receipt but is not one of the run's steps.
+        response = _rpc_sync("call", {"server": "bboxy", "tool": "attention_get", "arguments": {},
+                                      "op_id": None, "timeout_ms": 5000, "quiet": True})
+        result = response["result"]
+        seen = None if result.get("isError") else MCPResult(result, response["request_op_id"]).data
+        seen = seen if isinstance(seen, dict) else None
+    except BaseException:
+        seen = None
+    if isinstance(seen, dict):
+        summary = {}
+        tasks = [t.get("title") or t.get("path") for t in seen.get("tasks") or [] if isinstance(t, dict)]
+        if tasks:
+            summary["tasks"] = [str(t)[:120] for t in tasks[:5]]
+        rules = len((seen.get("policy") or {}).get("rules") or [])
+        if rules:
+            summary["rules"] = rules
+        if seen.get("muted"):
+            summary["muted"] = True
+        if summary:
+            fields["attention"] = summary
+    if not fields:
+        return None
+    os.makedirs(store._directory, mode=0o700, exist_ok=True)
+    with open(marker, "a"):
+        pass
+    os.utime(marker, (now, now))
+    _rpc_sync("reminder", fields)
+    return fields
+
+
 def _report(error):
     """The traceback from the script's own first frame down, not the worker's."""
     trace = error.__traceback__
@@ -2722,7 +2772,13 @@ def _report(error):
 
 
 try:
-    asyncio.run(_main())
+    try:
+        asyncio.run(_main())
+    finally:
+        try:
+            _remind()
+        except BaseException:
+            pass
 except SystemExit as stop:
     # sys.exit() or sys.exit(0) ends a script that is done.
     sys.exit(stop.code)

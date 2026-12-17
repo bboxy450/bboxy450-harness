@@ -634,6 +634,8 @@ fn python_steps(value: &serde_json::Value) -> Vec<(String, String)> {
             .collect(),
         (_, Value::Array(children)) => children
             .iter()
+            // A reminder's lookup is for the model, not a step a person reads.
+            .filter(|c| c["kind"] != "reminder")
             .map(|c| {
                 let line = c["label"].as_str().map(str::to_owned).unwrap_or_else(|| {
                     match (c["server"].as_str(), c["tool"].as_str()) {

@@ -281,6 +281,29 @@ impl Service {
                 })?;
                 Ok(Value::Null)
             }
+            Some("reminder") => {
+                let mut record = run.record.lock().await;
+                let text = |value: &Value| self.0.redactor.value(value.clone());
+                let mut reminder = json!({});
+                if let Some(goal) = args["focus"].as_str() {
+                    reminder["focus"] = json!(
+                        text(&json!(goal))
+                            .as_str()
+                            .unwrap_or_default()
+                            .chars()
+                            .take(200)
+                            .collect::<String>()
+                    );
+                }
+                if args["attention"].is_object() {
+                    reminder["attention"] = text(&args["attention"]);
+                }
+                record.reminder = Some(reminder);
+                self.save_record(&record)
+                    .await
+                    .map_err(|_| fault("execution_storage", "cannot persist the reminder"))?;
+                Ok(Value::Null)
+            }
             Some("stored") => {
                 let mut record = run.record.lock().await;
                 if record.status != "running" {
@@ -473,7 +496,12 @@ impl Service {
                     record.children.push(Child {
                         id: operation,
                         sequence,
-                        kind: kind.into(),
+                        // A reminder's lookup keeps its receipt but is not one of the run's steps.
+                        kind: if args["quiet"] == true {
+                            "reminder".into()
+                        } else {
+                            kind.into()
+                        },
                         server: args["server"].as_str().map(str::to_owned),
                         tool: args["tool"].as_str().map(str::to_owned),
                         arguments_digest: digest(args),

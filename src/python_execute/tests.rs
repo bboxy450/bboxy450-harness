@@ -430,10 +430,8 @@ emit({'big': 'x' * 200000})
     assert_eq!(value["status"], "completed", "{value}");
     // The card's lines: each call as `server.tool`, `sh` as its own line, and
     // each fs.replace that wrote as `path`, its first line and the line counts.
-    let labels: Vec<&str> = value["children"]
-        .as_array()
-        .unwrap()
-        .iter()
+    let labels: Vec<&str> = steps_of(&value)
+        .into_iter()
         .map(|c| c["label"].as_str().unwrap())
         .collect();
     assert_eq!(
@@ -816,13 +814,23 @@ async fn large_nested_result_is_paged_as_complete_json_and_stdout_budget_is_expl
     rig.close().await;
 }
 
+/// A run's receipts without the reminder's attention lookup (worker `_remind`).
+fn steps_of(value: &Value) -> Vec<&Value> {
+    value["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["kind"] != "reminder")
+        .collect()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn changed_mcp_catalogue_is_live_without_restarting_python() {
     let rig = Rig::start().await;
     let value=rig.run("import asyncio\nawait mcp.call('a','change',{})\nfor _ in range(100):\n    page=await mcp.tools('a')\n    if page.tools[0].description.endswith(':1'):\n        break\n    await asyncio.sleep(0.01)\nelse:\n    raise AssertionError('list_changed was not consumed')\nadded=await mcp.call('a','added_1',{})\nemit(added.structured.name)").await;
     assert_eq!(value["status"], "completed", "{value}");
     assert_eq!(value["emitted"], json!(["added_1"]));
-    assert_eq!(value["children"].as_array().unwrap().len(), 2);
+    assert_eq!(steps_of(&value).len(), 2);
     rig.close().await;
 }
 
@@ -832,7 +840,7 @@ async fn missing_tool_refreshes_once_before_dispatch_and_never_replays() {
     let value=rig.run("await mcp.call('a','change_silent',{})\nadded=await mcp.call('a','added_1',{})\nemit(added.structured.name)\ntry:\n    await mcp.call('a','still_absent',{})\nexcept ToolError as error:\n    emit(error.code)").await;
     assert_eq!(value["status"], "completed_with_errors", "{value}");
     assert_eq!(value["emitted"], json!(["added_1", "tool_unavailable"]));
-    assert_eq!(value["children"].as_array().unwrap().len(), 3);
+    assert_eq!(steps_of(&value).len(), 3);
     rig.close().await;
 }
 
@@ -1388,6 +1396,60 @@ assert focus.set("  fix latency ") == "fix latency"
         .run("assert focus.get() == 'fix latency'\nfocus.clear()\nfocus.clear()\nassert focus.get() is None")
         .await;
     assert_eq!(second["status"], "completed", "{second}");
+    rig.close().await;
+}
+
+// The goal stays in view: a run's result carries `focus` at most every two
+// minutes, never on the runs in between, and again once the time has passed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn focus_hint_rides_on_results_at_most_every_two_minutes() {
+    // Backdates the throttle marker: the next result is due a reminder.
+    const AGE: &str = "import os\nos.utime(os.path.join(store._directory, '.reminded'), (0, 0))";
+    let rig = Rig::start().await;
+    let first = rig.run("1").await;
+    assert!(
+        first["reminder"].get("focus").is_none(),
+        "no focus, no field: {first}"
+    );
+    let set = rig.run("focus.set('ship the release')").await;
+    assert_eq!(set["reminder"]["focus"], "ship the release", "{set}");
+    // The attention lookup keeps a receipt but never changes how the run ended.
+    assert_eq!(set["status"], "completed", "{set}");
+    assert!(
+        set["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["kind"] == "reminder"),
+        "{set}"
+    );
+    let soon = rig.run("2").await;
+    assert!(soon["reminder"].is_null(), "shown a moment ago: {soon}");
+    let aged = rig.run(AGE).await;
+    assert_eq!(
+        aged["reminder"]["focus"], "ship the release",
+        "two minutes passed: {aged}"
+    );
+    // What the model reads carries it as a top-level field.
+    let lean = rig
+        .call(
+            "python_execution_get",
+            json!({"execution_id": aged["execution_id"]}),
+        )
+        .await;
+    assert_eq!(lean["focus"], "ship the release", "{lean}");
+    assert!(
+        lean.get("steps").is_none() && lean["calls"] == 0,
+        "the lookup is not a step: {lean}"
+    );
+    let failed = rig.run(&format!("{AGE}\nraise ValueError('x')")).await;
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(
+        failed["reminder"]["focus"], "ship the release",
+        "a failed run reminds too: {failed}"
+    );
+    let cleared = rig.run(&format!("{AGE}\nfocus.clear()")).await;
+    assert!(cleared["reminder"].get("focus").is_none(), "{cleared}");
     rig.close().await;
 }
 
