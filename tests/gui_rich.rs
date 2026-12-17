@@ -14,7 +14,8 @@ fn open_runs(
 ) -> bboxy450_harness::frontends::gui::rich::Faces {
     let mut faces = faces.clone();
     for (id, row) in &transcript.items {
-        if row.kind == bboxy450_harness::protocol::ItemKind::ToolCall {
+        use bboxy450_harness::protocol::ItemKind as K;
+        if matches!(row.kind, K::ToolCall | K::Terminal | K::FileChange) {
             let mut face = faces.get(id).cloned().unwrap_or_default();
             face.group_open = true;
             faces.insert(*id, face);
@@ -174,9 +175,13 @@ async fn markdown_output_read_renders_headings_lists_and_scrolls_without_reparsi
     let mut bridge = Bridge::new(Arc::new(Wake));
     bridge.replay(path);
     ready(&mut bridge).await;
+    bridge.toggle(id, Toggle::Group);
     bridge.toggle(id, Toggle::Output);
     until(&mut bridge, |b| {
-        b.state.faces.get(&id).is_some_and(|f| f.output_closed)
+        b.state
+            .faces
+            .get(&id)
+            .is_some_and(|f| f.output_closed && f.group_open)
     })
     .await;
     let parsed = bridge
@@ -613,12 +618,13 @@ async fn the_view_shows_live_tool_role_and_tail_then_the_full_terminal_blob() {
     // Always release it before asserting on that frame.
     let live = match observed {
         Ok((id, tool)) => {
+            bridge.toggle(tool, Toggle::Group);
             bridge.toggle(tool, Toggle::Output);
             until(&mut bridge, |b| {
                 b.state
                     .faces
                     .get(&tool)
-                    .is_some_and(|face| face.output_closed)
+                    .is_some_and(|face| face.output_closed && face.group_open)
             })
             .await;
             Some((id, tool, view.render(&bridge.state, [1120., 1200.])))
@@ -630,7 +636,14 @@ async fn the_view_shows_live_tool_role_and_tail_then_the_full_terminal_blob() {
     let (id, tool, live) = live.expect("live terminal tail never projected");
     let live = live.unwrap();
     assert!(live.item_text(id).unwrap().contains("LIVE-TAIL"));
-    assert!(live.item_text(tool).unwrap().starts_with("sh"));
+    // the call's own head, under its "Calling 1 tool…" row
+    let head = bboxy450_harness::frontends::gui::view::find(
+        live.layout.as_ref().unwrap(),
+        &format!("toolhead/{tool}"),
+    )
+    .map(bboxy450_harness::frontends::gui::view::layout_text)
+    .unwrap();
+    assert!(head.starts_with("sh"), "{head}");
     let status_key = format!("tool/{tool}/status");
     let status = |frame: &bboxy450_harness::frontends::gui::view::Frame| {
         let node = bboxy450_harness::frontends::gui::view::find(
@@ -2131,6 +2144,7 @@ async fn quiet_code_acp_name_title_python_and_shell_keep_bounded_accessible_sour
                             Face {
                                 arguments_closed: expanded,
                                 source: highlighted && expanded,
+                                group_open: true,
                                 ..Default::default()
                             },
                         )]
@@ -2276,6 +2290,7 @@ async fn quiet_code_large_mcp_expansion_raster_preserves_unicode_first_and_last_
                 id,
                 Face {
                     output_closed: true,
+                    group_open: true,
                     ..Default::default()
                 },
             )]
@@ -3083,11 +3098,17 @@ async fn an_unpolled_python_run_stops_spinning_when_its_turn_ends() {
         let source = Arc::new(source);
         let layout = runtime::blocking(move || {
             let mut preparer = Preparer::default();
+            let faces = open_runs(&source, &Default::default());
             let state = FrameState {
                 transcript: source.clone(),
                 ready: true,
                 replay: true,
-                prepared: Some(Arc::new(preparer.prepare(source, 760.).unwrap())),
+                prepared: Some(Arc::new(
+                    preparer
+                        .prepare_with_faces(source, 760., &faces)
+                        .unwrap(),
+                )),
+                faces: Arc::new(faces),
                 ..Default::default()
             };
             HarnessView::default()

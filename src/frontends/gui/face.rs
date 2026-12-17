@@ -1890,10 +1890,11 @@ pub fn calls_row(
     ink: &Ink,
 ) -> c::Element {
     let tint = mix(ink.seat, ink.dim, 0.7);
-    let title = if running {
-        format!("Calling {n} tools…")
-    } else {
-        format!("{n} tools called")
+    let title = match (running, n) {
+        (true, 1) => "Calling 1 tool…".to_owned(),
+        (true, _) => format!("Calling {n} tools…"),
+        (false, 1) => "1 tool called".to_owned(),
+        (false, _) => format!("{n} tools called"),
     };
     let mut kids = vec![
         fixed(named(

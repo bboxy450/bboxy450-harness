@@ -268,7 +268,7 @@ impl Folds {
         let mut run_turn = None;
         let mut runs: Vec<Vec<ItemId>> = vec![];
         let flush = |run: &mut Vec<ItemId>, runs: &mut Vec<Vec<ItemId>>| {
-            if run.len() > 1 {
+            if !run.is_empty() {
                 runs.push(std::mem::take(run));
             }
             run.clear();
@@ -485,7 +485,12 @@ impl Preparer {
         }
         // a parallel-call group member is inset 14px behind the rail (.hx-group padding-left)
         let group = folds.group.get(&id).copied();
-        let inset = if group.is_some() { 14. } else { 0. };
+        // a run of one has no rail: its card stays at the feed's column
+        let inset = if group.is_some_and(|(_, n)| n > 1) {
+            14.
+        } else {
+            0.
+        };
         let body: c::Element = match &row.body {
             _ if folds.calls.contains_key(&id) => {
                 let run = &folds.calls[&id];
@@ -1176,7 +1181,11 @@ impl Preparer {
         };
         let body = match group {
             Some((i, n)) => {
-                let member = f::group_member(body, i, n, &ink);
+                let member = if n == 1 {
+                    body
+                } else {
+                    f::group_member(body, i, n, &ink)
+                };
                 if i == 0 {
                     f::vstack(
                         vec![
@@ -1278,6 +1287,7 @@ impl Preparer {
         // .hx-group: margin-top 12 above the caption's 15px box; the 6px member gap is inside
         // the rail column, so the members themselves touch
         let (top, bottom) = match group {
+            Some((0, 1)) => (top, bottom),
             Some((0, _)) => (top, 0.),
             Some((i, n)) if i + 1 == n => (0., bottom),
             Some(_) => (0., 0.),

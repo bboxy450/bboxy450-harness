@@ -850,9 +850,35 @@ async fn hand_state(rows: Vec<bboxy450_harness::frontends::gui::model::ViewItem>
         replay: true,
         ..Default::default()
     };
-    let mut preparer = Preparer::default();
+    // These tests are about the cards: every call's row is toggled open onto its card.
+    let faces: bboxy450_harness::frontends::gui::rich::Faces = state
+        .transcript
+        .items
+        .values()
+        .filter(|r| {
+            matches!(
+                r.kind,
+                ItemKind::ToolCall | ItemKind::Terminal | ItemKind::FileChange
+            )
+        })
+        .map(|r| {
+            (
+                r.id,
+                bboxy450_harness::frontends::gui::rich::Face {
+                    group_open: true,
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    state.faces = Arc::new(faces.clone());
+    let source = state.transcript.clone();
     state.prepared = Some(Arc::new(
-        prepare(&mut preparer, state.transcript.clone(), 900.).await,
+        bboxy450_harness::runtime::blocking(move || {
+            Preparer::default().prepare_with_faces(source, 900., &faces)
+        })
+        .await
+        .unwrap(),
     ));
     state
 }
@@ -1146,6 +1172,22 @@ async fn live_terminal_heads_snapshots_and_completed_blob_reach_the_view() {
     })
     .await
     .unwrap();
+    // the call's row is toggled open onto its card
+    let call = bridge.state.transcript.items[&terminal_id]
+        .parent
+        .unwrap_or(terminal_id);
+    bridge.toggle(call, bboxy450_harness::frontends::gui::rich::Toggle::Group);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            bridge.drain(Duration::from_micros(300));
+            if bridge.state.faces.get(&call).is_some_and(|f| f.group_open) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
     let mut view = HarnessView::default();
     let frame = view.render(&bridge.state, [1120., 7000.]).unwrap();
     let text = frame.item_text(terminal_id).unwrap();
@@ -1423,6 +1465,7 @@ async fn v1_additions_have_quiet_notices_and_no_native_rows() {
         read,
         bboxy450_harness::frontends::gui::rich::Face {
             output_closed: true,
+            group_open: true,
             ..Default::default()
         },
     );
@@ -1808,7 +1851,7 @@ fn caption(layout: &bbt_ui::components::Layout, id: ItemId) -> Option<String> {
 /// The run row's count: the N of "N tools called".
 fn calls(layout: &bbt_ui::components::Layout, id: ItemId) -> Option<usize> {
     let text = caption(layout, id)?;
-    assert!(text.contains("tools called"), "{text}");
+    assert!(text.contains(" called"), "{text}");
     text.split_whitespace().next()?.parse().ok()
 }
 fn has_card(layout: &bbt_ui::components::Layout, id: ItemId) -> bool {
@@ -1857,7 +1900,7 @@ async fn loop_card_folds_through_the_latest_repeat_and_leaves_the_live_tail() {
         say(19, "Landed."),          // 9: a new run, a card of its own
     ];
     let ids: Vec<ItemId> = rows.iter().map(|r| r.id).collect();
-    let layout = face_layout(rows).await;
+    let layout = face_layout_open(rows, &[ids[4]]).await;
     let card = |i: usize| find(&layout, &format!("loop/{}", ids[i]));
     let first = card(1).expect("the first repeat opens the card");
     let head = bboxy450_harness::frontends::gui::view::layout_text(first);
@@ -1904,12 +1947,19 @@ async fn tool_calls_in_a_run_collapse_into_one_row() {
             },
         )
     };
-    // one call: no caption, the card at the feed's column
+    // one call: the same row, no card; open, its card sits at the feed's column, no rail
     let one = vec![thought(1), read(3)];
     let (t, a) = (one[0].id, one[1].id);
-    let layout = face_layout(one).await;
-    assert_eq!(caption(&layout, a), None);
+    let layout = face_layout(one.clone()).await;
+    assert_eq!(
+        caption(&layout, a).as_deref().map(str::trim),
+        Some("1 tool called read")
+    );
     assert_eq!(caption(&layout, t), None);
+    assert!(!has_card(&layout, a));
+    let layout = face_layout_open(one, &[a]).await;
+    assert_eq!(calls(&layout, a), Some(1));
+    assert!(has_card(&layout, a));
     let column = card_x(&layout, a);
 
     // two calls in one round: one row on the first, no card drawn
@@ -1957,8 +2007,7 @@ async fn tool_calls_in_a_run_collapse_into_one_row() {
     ];
     let ids: Vec<ItemId> = rounds.iter().map(|r| r.id).collect();
     let layout = face_layout(rounds).await;
-    assert_eq!(caption(&layout, ids[0]), None);
-    assert!((card_x(&layout, ids[0]) - column).abs() < 0.5);
+    assert_eq!(calls(&layout, ids[0]), Some(1));
     assert_eq!(calls(&layout, ids[2]), Some(2));
     assert_eq!(caption(&layout, ids[3]), None);
     assert_eq!(calls(&layout, ids[5]), Some(2));
@@ -1970,7 +2019,7 @@ async fn tool_calls_in_a_run_collapse_into_one_row() {
     let turns = vec![read(1), other];
     let ids: Vec<ItemId> = turns.iter().map(|r| r.id).collect();
     let layout = face_layout(turns).await;
-    assert!(ids.iter().all(|id| caption(&layout, *id).is_none()));
+    assert!(ids.iter().all(|id| calls(&layout, *id) == Some(1)));
 
     // a usage item between two calls: the web never mounts it, so the two still share a rail
     let usage: Item = serde_json::from_value(
@@ -2000,7 +2049,7 @@ async fn search_head_says_where_and_hits_mark_each_match() {
         ),
     );
     let id = grep.id;
-    let layout = face_layout(vec![grep]).await;
+    let layout = face_layout_open(vec![grep], &[id]).await;
     let head = layout_text(find(&layout, &format!("toolhead/{id}")).unwrap());
     let (verb, pattern, place) = (
         head.find("Search").unwrap(),
