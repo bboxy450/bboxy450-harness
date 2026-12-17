@@ -2198,8 +2198,9 @@ pub fn thought_row(
                 format!("{key}/icon"),
                 status_disc(&if live { Status::Running } else { Status::Done }, ink),
             ),
-            left: TIMELINE_CENTER - 9.,
-            bottom: 0.,
+            // the 13 px disc, centred on the timeline axis and in the 18 px line
+            left: TIMELINE_CENTER - 6.5,
+            bottom: 2.5,
         }],
     })];
     if let Some(label) = label {
