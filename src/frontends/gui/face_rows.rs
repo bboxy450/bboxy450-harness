@@ -561,7 +561,7 @@ impl Preparer {
                 // block too, under its own caption, with the body as Markdown.
                 let injected = f::injected_turn(&text);
                 let (caption, record, prose) = match &injected {
-                    Some(i) => (i.caption, Some(i.record.clone()), i.body),
+                    Some(i) => (i.caption, Some(i.record.clone()), &*i.body),
                     None => match f::trailing_object(&text) {
                         Some((prose, value)) => ("YOU", Some(value), prose),
                         None => ("YOU", None, text.as_str()),

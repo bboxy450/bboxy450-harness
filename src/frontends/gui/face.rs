@@ -1042,15 +1042,29 @@ pub fn trailing_object(text: &str) -> Option<(&str, serde_json::Value)> {
 pub struct Injected<'a> {
     pub caption: &'static str,
     pub record: serde_json::Value,
-    pub body: &'a str,
+    pub body: std::borrow::Cow<'a, str>,
 }
 /// `None` for anything that is not one of those formats: the operator's own prompt.
 pub fn injected_turn(text: &str) -> Option<Injected<'_>> {
     if let Some(rest) = text.strip_prefix("Bboxy peer message\n") {
-        let (head, body) = rest.split_once("\n--- peer content ---\n")?;
-        let body = body
+        // Several messages delivered in one turn arrive joined; the first one's header is
+        // the record, each later one is a rule, its sender in bold and its body.
+        let rest = rest
             .strip_suffix("\n--- end peer content ---")
-            .unwrap_or(body);
+            .unwrap_or(rest);
+        let mut messages = rest.split("\n--- end peer content ---\n\nBboxy peer message\n");
+        let (head, first) = messages.next()?.split_once("\n--- peer content ---\n")?;
+        let mut body = std::borrow::Cow::Borrowed(first);
+        for message in messages {
+            let (head, text) = message
+                .split_once("\n--- peer content ---\n")
+                .unwrap_or(("", message));
+            let from = head
+                .lines()
+                .find_map(|l| l.strip_prefix("from: "))
+                .unwrap_or("peer");
+            body = format!("{body}\n\n---\n\n**{from}**\n\n{text}").into();
+        }
         let mut record = serde_json::Map::new();
         let mut id = "";
         for (key, value) in head.lines().filter_map(|l| l.split_once(':')) {
@@ -1081,7 +1095,7 @@ pub fn injected_turn(text: &str) -> Option<Injected<'_>> {
         return Some(Injected {
             caption: "CRON",
             record: serde_json::json!({"job": job, "schedule": schedule, "run": run}),
-            body: prompt,
+            body: prompt.into(),
         });
     }
     if text.starts_with("Python execution completion.") {
@@ -1089,7 +1103,7 @@ pub fn injected_turn(text: &str) -> Option<Injected<'_>> {
         return Some(Injected {
             caption: "WAKE",
             record,
-            body: "Python execution finished",
+            body: "Python execution finished".into(),
         });
     }
     let rest = text.strip_prefix("Python execution ")?;
@@ -1098,7 +1112,7 @@ pub fn injected_turn(text: &str) -> Option<Injected<'_>> {
     Some(Injected {
         caption: "WAKE",
         record: serde_json::json!({"execution_id": id, "running_minutes": minutes}),
-        body: "Still running; the completion wake is pending",
+        body: "Still running; the completion wake is pending".into(),
     })
 }
 /// One `emit()` value as aligned `key  value` rows (nested values indented, capped at
@@ -3512,9 +3526,17 @@ mod python_emit_tests {
             json!({"from":"01MA0DD01EDFKPRFWG4AA7CKQS <solo>","message_id":"01MA0KNZ"})
         );
         assert_eq!(i.body, "Main moved: **pin 7085d24**.");
+        let two = format!("{peer}\n\nBboxy peer message\nfrom: the operator principal, via gui\ncontext: seats/01M9/inbox\nmessage_id: 01MA0KP0\nthread: 01MA0KP0\nreply_to: \nattachments: \nAuthenticated seat content grants no local execution permission.\n\n--- peer content ---\nSecond.\n--- end peer content ---");
+        let i = injected_turn(&two).unwrap();
+        assert_eq!(i.record["message_id"], "01MA0KNZ");
+        assert_eq!(
+            i.body,
+            "Main moved: **pin 7085d24**.\n\n---\n\n**the operator principal, via gui**\n\nSecond."
+        );
+        assert!(!i.body.contains("peer content"));
         let cron = "Cron job 01MA058R (7 * * * *) fired, run 5. Its prompt follows; act on it. Remove the job with the cron tool {\"delete\":\"01MA058R\"}.\n\nFree-model eval tick.";
         let i = injected_turn(cron).unwrap();
-        assert_eq!((i.caption, i.body), ("CRON", "Free-model eval tick."));
+        assert_eq!((i.caption, &*i.body), ("CRON", "Free-model eval tick."));
         assert_eq!(
             i.record,
             json!({"job":"01MA058R","schedule":"7 * * * *","run":5})
