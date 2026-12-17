@@ -1495,7 +1495,11 @@ pub fn interrupt_block(
 /// The 9 px stop square of a soft receipt or a stopped tool, in an 11 px icon slot.
 /// One butt-capped stroke as wide as the square: filled paths paint offset in this renderer.
 pub fn stop_glyph(color: Rgba) -> c::Element {
-    let mut e = icon("stopfill", color, 11., 9. * 16. / 11.);
+    stop_glyph_sized(color, 11., 9.)
+}
+/// A `square` px stop square in a `slot` px icon slot.
+fn stop_glyph_sized(color: Rgba, slot: f32, square: f32) -> c::Element {
+    let mut e = icon("stopfill", color, slot, square * 16. / slot);
     if let c::Element::Path(p) = &mut e {
         p.stroke.cap = LineCap::Butt;
     }
@@ -1558,11 +1562,12 @@ pub fn dots(seat: Rgba) -> c::Element {
 }
 pub fn status_disc(st: &Status, ink: &Ink) -> c::Element {
     match st {
-        Status::Running => tile(c::Element::Spacer, 18., 9., ink.seat),
-        Status::Asking => icon("shield", ink.ask, 14., 1.6),
-        Status::Done => tile(icon("check", ink.surface, 11., 2.4), 18., 9., ink.ok),
-        Status::Failed | Status::Denied => tile(icon("x", ink.surface, 11., 2.4), 18., 9., ink.bad),
-        Status::Stopped => tile(stop_glyph(ink.surface), 18., 9., ink.dim),
+        // 13 px discs: about 30% under the first 18 px ones (operator, 2026-12-17)
+        Status::Running => tile(c::Element::Spacer, 13., 6.5, ink.seat),
+        Status::Asking => icon("shield", ink.ask, 10., 1.6),
+        Status::Done => tile(icon("check", ink.surface, 8., 2.4), 13., 6.5, ink.ok),
+        Status::Failed | Status::Denied => tile(icon("x", ink.surface, 8., 2.4), 13., 6.5, ink.bad),
+        Status::Stopped => tile(stop_glyph_sized(ink.surface, 8., 6.5), 13., 6.5, ink.dim),
     }
 }
 
