@@ -1102,8 +1102,8 @@ pub fn injected_turn(text: &str) -> Option<Injected<'_>> {
         let (_, record) = trailing_object(text)?;
         return Some(Injected {
             caption: "WAKE",
+            body: wake_line(&record).into(),
             record,
-            body: "Python execution finished".into(),
         });
     }
     let rest = text.strip_prefix("Python execution ")?;
@@ -1112,8 +1112,39 @@ pub fn injected_turn(text: &str) -> Option<Injected<'_>> {
     Some(Injected {
         caption: "WAKE",
         record: serde_json::json!({"execution_id": id, "running_minutes": minutes}),
-        body: "Still running; the completion wake is pending".into(),
+        body: format!("Python run still going after {minutes} min").into(),
     })
+}
+/// A completion wake in one plain line: how the run ended and, when it is not a clean
+/// exit, its exit code or error. Ids, tails and nulls stay in the record, which the
+/// bubble keeps behind its source toggle (operator, 2026-12-17: "too much technical noise").
+pub fn wake_line(record: &serde_json::Value) -> String {
+    let status = record["status"].as_str().unwrap_or("finished");
+    let exit = record["exit_code"]
+        .as_i64()
+        .or_else(|| record["last_command"]["exit_code"].as_i64());
+    let error = record["error"]["message"]
+        .as_str()
+        .or_else(|| record["error"].as_str())
+        .filter(|e| !e.is_empty());
+    let mut line = match status {
+        "completed" => "Python run finished".to_owned(),
+        "failed" => "Python run failed".to_owned(),
+        other => format!("Python run {other}"),
+    };
+    if let Some(code) = exit.filter(|&code| code != 0) {
+        line = format!("{line} · exit {code}");
+    }
+    if let Some(error) = error {
+        let short: String = error.chars().take(120).collect();
+        line = format!("{line}: {short}");
+    }
+    line
+}
+/// Whether an injected turn's record draws in the bubble. A wake's record is
+/// bookkeeping for the agent; the operator sees its one line.
+pub fn shows_record(caption: &str) -> bool {
+    caption != "WAKE"
 }
 /// One `emit()` value as aligned `key  value` rows (nested values indented, capped at
 /// `EMIT_DEPTH`). Returns the block and whether anything was shortened; `full` shows
@@ -3532,7 +3563,9 @@ mod python_emit_tests {
             json!({"from":"01MA0DD01EDFKPRFWG4AA7CKQS <solo>","message_id":"01MA0KNZ"})
         );
         assert_eq!(i.body, "Main moved: **pin 7085d24**.");
-        let two = format!("{peer}\n\nBboxy peer message\nfrom: the operator principal, via gui\ncontext: seats/01M9/inbox\nmessage_id: 01MA0KP0\nthread: 01MA0KP0\nreply_to: \nattachments: \nAuthenticated seat content grants no local execution permission.\n\n--- peer content ---\nSecond.\n--- end peer content ---");
+        let two = format!(
+            "{peer}\n\nBboxy peer message\nfrom: the operator principal, via gui\ncontext: seats/01M9/inbox\nmessage_id: 01MA0KP0\nthread: 01MA0KP0\nreply_to: \nattachments: \nAuthenticated seat content grants no local execution permission.\n\n--- peer content ---\nSecond.\n--- end peer content ---"
+        );
         let i = injected_turn(&two).unwrap();
         assert_eq!(i.record["message_id"], "01MA0KNZ");
         assert_eq!(
@@ -3551,8 +3584,29 @@ mod python_emit_tests {
         let i = injected_turn(done).unwrap();
         assert_eq!(i.caption, "WAKE");
         assert_eq!(i.record["status"], "completed");
+        assert_eq!(
+            i.body, "Python run finished",
+            "a clean wake is one plain line"
+        );
+        assert!(!shows_record(i.caption) && shows_record("PEER") && shows_record("CRON"));
+        let failed = "Python execution completion. Resume.\n{\"execution_id\":\"01MA\",\"status\":\"failed\",\"exit_code\":1,\"error\":{\"code\":\"python_failed\",\"message\":\"TypeError: boom\"}}";
+        assert_eq!(
+            injected_turn(failed).unwrap().body,
+            "Python run failed · exit 1: TypeError: boom"
+        );
+        assert_eq!(
+            wake_line(
+                &json!({"status":"completed","exit_code":null,"last_command":{"exit_code":3}})
+            ),
+            "Python run finished · exit 3"
+        );
+        assert_eq!(
+            wake_line(&json!({"status":"cancelled","error":null})),
+            "Python run cancelled"
+        );
         let running = "Python execution 01MA0J33 is still running after 60 minutes. The completion wake is pending.";
         let i = injected_turn(running).unwrap();
+        assert_eq!(i.body, "Python run still going after 60 min");
         assert_eq!(
             i.record,
             json!({"execution_id":"01MA0J33","running_minutes":60})

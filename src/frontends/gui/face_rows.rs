@@ -561,7 +561,12 @@ impl Preparer {
                 // block too, under its own caption, with the body as Markdown.
                 let injected = f::injected_turn(&text);
                 let (caption, record, prose) = match &injected {
-                    Some(i) => (i.caption, Some(i.record.clone()), &*i.body),
+                    // A wake is one line; its record stays behind the source toggle.
+                    Some(i) => (
+                        i.caption,
+                        f::shows_record(i.caption).then(|| i.record.clone()),
+                        &*i.body,
+                    ),
                     None => match f::trailing_object(&text) {
                         Some((prose, value)) => ("YOU", Some(value), prose),
                         None => ("YOU", None, text.as_str()),
