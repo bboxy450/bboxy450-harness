@@ -2079,8 +2079,9 @@ rm -rf "$dir"; echo stopped
     def local(self, app=None, _fake=None):
         """This Mac's own screen. Prefer `desktop.local(app="Safari")`: the screen is
         then that app's front window, covered or not, and `type` and `key` go to that
-        app alone, so the operator keeps their pointer and can go on working. Clicks,
-        scroll and drag are not delivered in one-app mode yet: use keys there. With no
+        app alone, so the operator keeps their pointer and can go on working. A tap there
+        presses the control under it through Accessibility (a gap presses nothing);
+        scroll and drag are posted to the window and may not arrive. With no
         app it is the whole main display and the operator's own pointer and keyboard,
         where everything works: bring the target forward with `open -a`, check the
         pixel under a point before a tap, and do only what the operator asked.

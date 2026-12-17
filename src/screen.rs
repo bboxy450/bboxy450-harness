@@ -279,6 +279,25 @@ fn local(_app: Option<&str>) -> Result<Box<dyn Screen>, String> {
     Err("desktop_local_unsupported: this machine's own screen is served on macOS only; use desktop.up(host) for an X display".into())
 }
 
+/// What a button change does to one app. A single left click there is first
+/// an Accessibility press of the control under it, and the release of a press
+/// is already spent; everything else, and a press that found nothing, is posted.
+#[derive(Debug, PartialEq)]
+enum Click {
+    Press,
+    Spent,
+    Post,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn click(one_app: bool, bit: u8, down: bool, clicks: i64, pressed: bool) -> Click {
+    match (one_app && bit == 1 && clicks == 1, down, pressed) {
+        (true, true, _) => Click::Press,
+        (true, false, true) => Click::Spent,
+        _ => Click::Post,
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn local(app: Option<&str>) -> Result<Box<dyn Screen>, String> {
     mac::Mac::open(app).map(|screen| Box::new(screen) as Box<dyn Screen>)
@@ -393,8 +412,74 @@ mod mac {
         fn CFRunLoopGetCurrent() -> Ref;
         fn CFRunLoopAddSource(run_loop: Ref, source: Ref, mode: Ref);
         fn CFRunLoopRun();
+        fn CFStringCreateWithCString(
+            allocator: Ref,
+            text: *const std::ffi::c_char,
+            encoding: u32,
+        ) -> Ref;
+        fn CFEqual(left: Ref, right: Ref) -> bool;
         #[allow(non_upper_case_globals)]
         static kCFRunLoopCommonModes: Ref;
+    }
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn AXUIElementCreateApplication(pid: i32) -> Ref;
+        fn AXUIElementCopyElementAtPosition(app: Ref, x: f32, y: f32, element: *mut Ref) -> i32;
+        fn AXUIElementCopyActionNames(element: Ref, names: *mut Ref) -> i32;
+        fn AXUIElementCopyAttributeValue(element: Ref, attribute: Ref, value: *mut Ref) -> i32;
+        fn AXUIElementPerformAction(element: Ref, action: Ref) -> i32;
+    }
+
+    /// Presses the control under `at` in the app `pid`, as Accessibility does for
+    /// a person who cannot use a pointer: the element there, or the nearest
+    /// container of it that can be pressed. A click posted to a process carries no
+    /// window, and AppKit and SwiftUI views drop it; a press needs none. False when
+    /// nothing there can be pressed, a gap between buttons for one.
+    fn press(pid: i32, at: Point) -> bool {
+        // SAFETY: every object below is created or copied here, checked for null,
+        // and released once; the strings are NUL-terminated literals.
+        unsafe {
+            let name = |text: &[u8]| {
+                CFStringCreateWithCString(std::ptr::null(), text.as_ptr().cast(), 0x0800_0100)
+            };
+            let (action, parent) = (name(b"AXPress\0"), name(b"AXParent\0"));
+            let app = AXUIElementCreateApplication(pid);
+            let mut element: Ref = std::ptr::null();
+            let mut pressed = false;
+            if !app.is_null()
+                && AXUIElementCopyElementAtPosition(app, at.x as f32, at.y as f32, &mut element)
+                    == 0
+            {
+                // The label inside a button is hit first; the window is far above.
+                for _ in 0..4 {
+                    if element.is_null() {
+                        break;
+                    }
+                    let mut names: Ref = std::ptr::null();
+                    let can = AXUIElementCopyActionNames(element, &mut names) == 0
+                        && !names.is_null()
+                        && (0..CFArrayGetCount(names))
+                            .any(|at| CFEqual(CFArrayGetValueAtIndex(names, at), action));
+                    if !names.is_null() {
+                        CFRelease(names);
+                    }
+                    if can {
+                        pressed = AXUIElementPerformAction(element, action) == 0;
+                        break;
+                    }
+                    let mut up: Ref = std::ptr::null();
+                    AXUIElementCopyAttributeValue(element, parent, &mut up);
+                    CFRelease(element);
+                    element = up;
+                }
+            }
+            for object in [element, app, action, parent] {
+                if !object.is_null() {
+                    CFRelease(object);
+                }
+            }
+            pressed
+        }
     }
 
     /// One window of the on-screen list.
@@ -517,6 +602,9 @@ mod mac {
         buttons: u8,
         flags: u64,
         last_press: Option<(Instant, u16, u16, i64)>,
+        /// The left button went down as an Accessibility press: its release and
+        /// any drag are already spent.
+        pressed: bool,
         /// The one app this screen is: its window, its process, the window's corner.
         target: Option<(u32, i32, Point)>,
     }
@@ -578,6 +666,7 @@ mod mac {
                     buttons: 0,
                     flags: 0,
                     last_press: None,
+                    pressed: false,
                 })
             }
         }
@@ -591,7 +680,13 @@ mod mac {
                 CGEventSetFlags(event, self.flags);
                 CGEventSetIntegerValueField(event, 42, MARK);
                 match self.target {
-                    Some((_, pid, _)) => CGEventPostToPid(pid, event),
+                    Some((window, pid, _)) => {
+                        // A mouse event names the window it is over (fields 91 and
+                        // 92); posted to a process it otherwise names none.
+                        CGEventSetIntegerValueField(event, 91, window as i64);
+                        CGEventSetIntegerValueField(event, 92, window as i64);
+                        CGEventPostToPid(pid, event)
+                    }
                     None => CGEventPost(0, event),
                 }
                 CFRelease(event);
@@ -758,6 +853,20 @@ mod mac {
                 } else {
                     self.last_press.map_or(1, |press| press.3)
                 };
+                match super::click(self.target.is_some(), bit, pressed, clicks, self.pressed) {
+                    super::Click::Press => {
+                        let pid = self.target.map_or(0, |target| target.1);
+                        self.pressed = press(pid, at);
+                        if self.pressed {
+                            continue;
+                        }
+                    }
+                    super::Click::Spent => {
+                        self.pressed = false;
+                        continue;
+                    }
+                    super::Click::Post => {}
+                }
                 // SAFETY: a null source is the documented default event source.
                 let event = unsafe {
                     CGEventCreateMouseEvent(
@@ -788,7 +897,7 @@ mod mac {
                     });
                 }
             }
-            if !changed {
+            if !changed && !self.pressed {
                 let held = kinds.iter().find(|kind| buttons & kind.0 != 0);
                 let (kind, button) = held.map_or((5, 0), |kind| (kind.4, kind.1));
                 // SAFETY: as above.
@@ -905,5 +1014,27 @@ mod tests {
             head + frame
         );
         assert_eq!(run(Box::new(Fake::new(2, 2)), true), head + 2 * frame);
+    }
+
+    // One app: a single left click presses, its release is spent; the whole
+    // display, other buttons, double clicks and unpressed releases post events.
+    #[test]
+    fn desktop_local_one_app_click_presses_then_spends_its_release() {
+        use Click::*;
+        for (one_app, bit, down, clicks, pressed, want) in [
+            (true, 1, true, 1, false, Press),
+            (true, 1, false, 1, true, Spent),
+            (true, 1, false, 1, false, Post),
+            (true, 1, true, 2, false, Post),
+            (true, 4, true, 1, false, Post),
+            (false, 1, true, 1, false, Post),
+            (false, 1, false, 1, true, Post),
+        ] {
+            assert_eq!(
+                click(one_app, bit, down, clicks, pressed),
+                want,
+                "{one_app} {bit} {down} {clicks} {pressed}"
+            );
+        }
     }
 }
