@@ -2010,7 +2010,13 @@ class Desktop:
         d = desktop.connect("vm-host", 5901)    # a screen that already exists: a VM console
         d = desktop.connect(port=5901)          # the same on this machine (QEMU, UTM)
 
-        d = desktop.local()                     # this Mac's own screen, once macOS allows it
+        d = desktop.local(app="Notes")          # one app on this Mac, beside the operator
+        d = desktop.local()                     # this Mac's whole display, once macOS allows it
+
+    Computer use is a loop: look (`d.shot(path)`, then open the PNG), act (one
+    tap, type or key), check (`d.wait(3)`, then a new shot or `d.pixel`). Points
+    are pixels of the last shot: shoot again after anything moves, and never
+    click a point you have not seen. Prefer keys to the pointer when both work.
 
     `host` is anything `ssh host` reaches without a prompt. `up` needs `Xvfb` and
     `x11vnc` there and keeps its state in one directory on that machine, so any
@@ -2072,9 +2078,12 @@ rm -rf "$dir"; echo stopped
 
     def local(self, app=None, _fake=None):
         """This Mac's own screen. Prefer `desktop.local(app="Safari")`: the screen is
-        then that app's front window, covered or not, and clicks and keys go to that
-        app alone, so the operator keeps their pointer and can go on working. With no
-        app it is the whole main display and the operator's own pointer and keyboard.
+        then that app's front window, covered or not, and `type` and `key` go to that
+        app alone, so the operator keeps their pointer and can go on working. Clicks,
+        scroll and drag are not delivered in one-app mode yet: use keys there. With no
+        app it is the whole main display and the operator's own pointer and keyboard,
+        where everything works: bring the target forward with `open -a`, check the
+        pixel under a point before a tap, and do only what the operator asked.
         The harness serves it to this call alone, over a pipe. macOS asks the operator
         once to allow screen recording and control for the app; until then this raises
         with the setting to change. The operator's Esc stops it: the next call raises
