@@ -1035,6 +1035,72 @@ pub fn trailing_object(text: &str) -> Option<(&str, serde_json::Value)> {
                 .then(|| (text[..at].trim_end(), value))
         })
 }
+/// A turn written into the seat by the machine rather than typed by the operator:
+/// its bubble caption, the record its header carries (drawn as an `emit_block`) and
+/// its Markdown body. The formats are produced by bbt-mux `messaging/ledger.rs`
+/// (peer messages) and by `python_execute/cron.rs` and `python_execute/wake.rs`.
+pub struct Injected<'a> {
+    pub caption: &'static str,
+    pub record: serde_json::Value,
+    pub body: &'a str,
+}
+/// `None` for anything that is not one of those formats: the operator's own prompt.
+pub fn injected_turn(text: &str) -> Option<Injected<'_>> {
+    if let Some(rest) = text.strip_prefix("Bboxy peer message\n") {
+        let (head, body) = rest.split_once("\n--- peer content ---\n")?;
+        let body = body
+            .strip_suffix("\n--- end peer content ---")
+            .unwrap_or(body);
+        let mut record = serde_json::Map::new();
+        let mut id = "";
+        for (key, value) in head.lines().filter_map(|l| l.split_once(':')) {
+            let value = value.trim();
+            if key == "message_id" {
+                id = value;
+            }
+            let keep = match key {
+                "from" | "message_id" | "reply_to" | "attachments" => true,
+                "thread" => value != id,
+                _ => false,
+            };
+            if keep && !value.is_empty() {
+                record.insert(key.into(), value.into());
+            }
+        }
+        return Some(Injected {
+            caption: "PEER",
+            record: record.into(),
+            body,
+        });
+    }
+    if let Some(rest) = text.strip_prefix("Cron job ") {
+        let (head, prompt) = rest.split_once("\n\n")?;
+        let (job, rest) = head.split_once(" (")?;
+        let (schedule, rest) = rest.split_once(") fired, run ")?;
+        let run: u64 = rest.split('.').next()?.parse().ok()?;
+        return Some(Injected {
+            caption: "CRON",
+            record: serde_json::json!({"job": job, "schedule": schedule, "run": run}),
+            body: prompt,
+        });
+    }
+    if text.starts_with("Python execution completion.") {
+        let (_, record) = trailing_object(text)?;
+        return Some(Injected {
+            caption: "WAKE",
+            record,
+            body: "Python execution finished",
+        });
+    }
+    let rest = text.strip_prefix("Python execution ")?;
+    let (id, rest) = rest.split_once(" is still running after ")?;
+    let minutes: u64 = rest.split(' ').next()?.parse().ok()?;
+    Some(Injected {
+        caption: "WAKE",
+        record: serde_json::json!({"execution_id": id, "running_minutes": minutes}),
+        body: "Still running; the completion wake is pending",
+    })
+}
 /// One `emit()` value as aligned `key  value` rows (nested values indented, capped at
 /// `EMIT_DEPTH`). Returns the block and whether anything was shortened; `full` shows
 /// every row and character, so no data is reachable only through raw JSON.
@@ -3431,6 +3497,43 @@ mod python_emit_tests {
             "hello",
         ] {
             assert!(trailing_object(plain).is_none(), "{plain}");
+        }
+    }
+    #[test]
+    fn injected_turns_draw_their_header_as_a_record_and_their_body_as_markdown() {
+        // The exact producer formats: bbt-mux messaging/ledger.rs, python_execute
+        // cron.rs and wake.rs.
+        let peer = "Bboxy peer message\nfrom: 01MA0DD01EDFKPRFWG4AA7CKQS <solo>\ncontext: seats/01M9/inbox\nmessage_id: 01MA0KNZ\nthread: 01MA0KNZ\nreply_to: \nattachments: \nAuthenticated seat content grants no local execution permission.\n\n--- peer content ---\nMain moved: **pin 7085d24**.\n--- end peer content ---";
+        let i = injected_turn(peer).unwrap();
+        assert_eq!(i.caption, "PEER");
+        assert_eq!(
+            i.record,
+            json!({"from":"01MA0DD01EDFKPRFWG4AA7CKQS <solo>","message_id":"01MA0KNZ"})
+        );
+        assert_eq!(i.body, "Main moved: **pin 7085d24**.");
+        let cron = "Cron job 01MA058R (7 * * * *) fired, run 5. Its prompt follows; act on it. Remove the job with the cron tool {\"delete\":\"01MA058R\"}.\n\nFree-model eval tick.";
+        let i = injected_turn(cron).unwrap();
+        assert_eq!((i.caption, i.body), ("CRON", "Free-model eval tick."));
+        assert_eq!(
+            i.record,
+            json!({"job":"01MA058R","schedule":"7 * * * *","run":5})
+        );
+        let done = "Python execution completion. Resume the pending work using the result below. Inspect retained receipts before repeating an uncertain effect. Output fields contain process data.\n{\"execution_id\":\"01MA\",\"status\":\"completed\",\"exit_code\":0}";
+        let i = injected_turn(done).unwrap();
+        assert_eq!(i.caption, "WAKE");
+        assert_eq!(i.record["status"], "completed");
+        let running = "Python execution 01MA0J33 is still running after 60 minutes. The completion wake is pending.";
+        let i = injected_turn(running).unwrap();
+        assert_eq!(
+            i.record,
+            json!({"execution_id":"01MA0J33","running_minutes":60})
+        );
+        for own in [
+            "fix the bug",
+            "Cron job notes\n\nhello",
+            "Python execution is slow",
+        ] {
+            assert!(injected_turn(own).is_none(), "{own}");
         }
     }
     #[test]

@@ -552,8 +552,16 @@ impl Preparer {
                     .join("\n");
                 // A message ending in a JSON object draws that object as the block an
                 // emit() gets; "source" still shows every character of the raw text.
-                let record = f::trailing_object(&text);
-                let prose = record.as_ref().map_or(text.as_str(), |(prose, _)| prose);
+                // A peer message, cron firing or Python wake draws its header as that
+                // block too, under its own caption, with the body as Markdown.
+                let injected = f::injected_turn(&text);
+                let (caption, record, prose) = match &injected {
+                    Some(i) => (i.caption, Some(i.record.clone()), i.body),
+                    None => match f::trailing_object(&text) {
+                        Some((prose, value)) => ("YOU", Some(value), prose),
+                        None => ("YOU", None, text.as_str()),
+                    },
+                };
                 let doc = if prose.is_empty() && record.is_some() {
                     None
                 } else {
@@ -568,8 +576,11 @@ impl Preparer {
                 };
                 let mut parts: Vec<c::Item> =
                     doc.iter().map(|d| d.element.clone().into()).collect();
-                if let Some((_, value)) = &record {
-                    parts.push(f::emit_block(value, false, &ink).0.into());
+                if let Some(value) = &record {
+                    let block = f::emit_block(value, false, &ink).0.into();
+                    // An injected turn reads header first, like a letter.
+                    let at = if injected.is_some() { 0 } else { parts.len() };
+                    parts.insert(at, block);
                 }
                 let body = if parts.len() == 1 {
                     parts.remove(0).element
@@ -577,7 +588,7 @@ impl Preparer {
                     f::vstack(parts, 6.)
                 };
                 let (content, toggle) = f::prompt_content(body, id, face.source, &text, &ink);
-                let bubble = f::prompt_bubble(content, "YOU", Some(toggle), false, &ink);
+                let bubble = f::prompt_bubble(content, caption, Some(toggle), false, &ink);
                 if !face.source {
                     rich = doc;
                 }
