@@ -26,6 +26,10 @@ pub trait Screen {
     fn pointer(&mut self, x: u16, y: u16, buttons: u8);
     /// An X11 keysym, pressed or released.
     fn key(&mut self, keysym: u32, down: bool);
+    /// True once the person at the machine has taken the screen back.
+    fn stopped(&self) -> bool {
+        false
+    }
 }
 
 /// A screen with no OS behind it, for tests: a press of the left button paints a
@@ -212,6 +216,10 @@ pub fn serve(
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
+        // The person's Stop outranks the client: the link closes, nothing is queued.
+        if screen.stopped() {
+            return Ok(());
+        }
         // An incremental request is answered when the screen differs from what
         // the client last received, and not before.
         if waiting {
@@ -224,7 +232,7 @@ pub fn serve(
     }
 }
 
-/// `bboxy450-harness screen [--fake WIDTHxHEIGHT]`.
+/// `bboxy450-harness screen [--fake WIDTHxHEIGHT | --app NAME]`.
 pub fn main(mut arguments: impl Iterator<Item = String>) -> i32 {
     let screen: Result<Box<dyn Screen>, String> = match arguments.next().as_deref() {
         Some("--fake") => match arguments
@@ -241,10 +249,17 @@ pub fn main(mut arguments: impl Iterator<Item = String>) -> i32 {
                 return 2;
             }
         },
-        None => local(),
+        None => local(None),
+        Some("--app") => match arguments.next() {
+            Some(app) if !app.is_empty() => local(Some(&app)),
+            _ => {
+                eprintln!("bboxy450-harness screen --app NAME");
+                return 2;
+            }
+        },
         Some(_) => {
             eprintln!(
-                "bboxy450-harness screen [--fake WIDTHxHEIGHT]: this screen as RFB on stdin and stdout"
+                "bboxy450-harness screen [--fake WIDTHxHEIGHT | --app NAME]: this screen, or one app's front window, as RFB on stdin and stdout"
             );
             return 2;
         }
@@ -260,13 +275,13 @@ pub fn main(mut arguments: impl Iterator<Item = String>) -> i32 {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn local() -> Result<Box<dyn Screen>, String> {
+fn local(_app: Option<&str>) -> Result<Box<dyn Screen>, String> {
     Err("desktop_local_unsupported: this machine's own screen is served on macOS only; use desktop.up(host) for an X display".into())
 }
 
 #[cfg(target_os = "macos")]
-fn local() -> Result<Box<dyn Screen>, String> {
-    mac::Mac::open().map(|screen| Box::new(screen) as Box<dyn Screen>)
+fn local(app: Option<&str>) -> Result<Box<dyn Screen>, String> {
+    mac::Mac::open(app).map(|screen| Box::new(screen) as Box<dyn Screen>)
 }
 
 #[cfg(target_os = "macos")]
@@ -274,9 +289,32 @@ mod mac {
     //! The main display through public CoreGraphics calls, declared here so the
     //! harness links no extra crate. The framebuffer is in points, the unit input
     //! events use, so a pixel of a shot is the coordinate of a click.
+    //!
+    //! With an app named, the screen is that app's front window, captured by
+    //! window id whether covered or not, and input is posted to the app's process:
+    //! the person's pointer and focus stay theirs. Inspired by OpenAI's Codex
+    //! Computer Use helper, which names the same route (`postToPid`, capture by
+    //! window id) in its symbols; no code or text copied.
+    //!
+    //! The person's own Esc stops the server: a listen-only event tap sees every
+    //! key press, and the events posted here carry a mark that tells them apart.
     use super::Screen;
     use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
+
+    /// Set by the event tap when the person presses Esc.
+    static STOPPED: AtomicBool = AtomicBool::new(false);
+    /// kCGEventSourceUserData on every event this server posts.
+    const MARK: i64 = 0x6262_6f78;
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Rect {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -317,12 +355,154 @@ mod mac {
         fn CGEventSetIntegerValueField(event: Ref, field: u32, value: i64);
         fn CGEventSetFlags(event: Ref, flags: u64);
         fn CGEventPost(tap: u32, event: Ref);
+        fn CGEventPostToPid(pid: i32, event: Ref);
+        fn CGEventGetIntegerValueField(event: Ref, field: u32) -> i64;
+        fn CGEventTapCreate(
+            tap: u32,
+            place: u32,
+            options: u32,
+            mask: u64,
+            callback: extern "C" fn(Ref, u32, Ref, *mut c_void) -> Ref,
+            info: *mut c_void,
+        ) -> Ref;
+        fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> Ref;
+        fn CGWindowListCreateImage(bounds: Rect, list: u32, window: u32, image: u32) -> Ref;
+        fn CGRectMakeWithDictionaryRepresentation(dictionary: Ref, rect: *mut Rect) -> bool;
+        #[allow(non_upper_case_globals)]
+        static kCGWindowOwnerName: Ref;
+        #[allow(non_upper_case_globals)]
+        static kCGWindowOwnerPID: Ref;
+        #[allow(non_upper_case_globals)]
+        static kCGWindowNumber: Ref;
+        #[allow(non_upper_case_globals)]
+        static kCGWindowBounds: Ref;
+        #[allow(non_upper_case_globals)]
+        static kCGWindowLayer: Ref;
     }
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         fn CFDataGetBytePtr(data: Ref) -> *const u8;
         fn CFDataGetLength(data: Ref) -> isize;
         fn CFRelease(object: Ref);
+        fn CFArrayGetCount(array: Ref) -> isize;
+        fn CFArrayGetValueAtIndex(array: Ref, index: isize) -> Ref;
+        fn CFDictionaryGetValue(dictionary: Ref, key: Ref) -> Ref;
+        fn CFNumberGetValue(number: Ref, kind: isize, value: *mut c_void) -> bool;
+        fn CFStringGetCString(string: Ref, buffer: *mut u8, size: isize, encoding: u32) -> bool;
+        fn CFMachPortCreateRunLoopSource(allocator: Ref, port: Ref, order: isize) -> Ref;
+        fn CFRunLoopGetCurrent() -> Ref;
+        fn CFRunLoopAddSource(run_loop: Ref, source: Ref, mode: Ref);
+        fn CFRunLoopRun();
+        #[allow(non_upper_case_globals)]
+        static kCFRunLoopCommonModes: Ref;
+    }
+
+    /// One window of the on-screen list.
+    struct Window {
+        id: u32,
+        pid: i32,
+        owner: String,
+        bounds: Rect,
+    }
+
+    /// Windows of ordinary apps, front to back; `only` asks for one window by id.
+    fn windows(only: Option<u32>) -> Vec<Window> {
+        let mut found = Vec::new();
+        // SAFETY: the list and everything read from it live until the release
+        // below; every value is checked for null before it is read.
+        unsafe {
+            // On-screen only, without desktop elements; or the one window named.
+            let list = match only {
+                Some(id) => CGWindowListCopyWindowInfo(8, id),
+                None => CGWindowListCopyWindowInfo(1 | 16, 0),
+            };
+            if list.is_null() {
+                return found;
+            }
+            let number = |entry: Ref, key: Ref| -> Option<i64> {
+                let value = CFDictionaryGetValue(entry, key);
+                let mut out = 0i64;
+                // 4 is kCFNumberSInt64Type.
+                (!value.is_null() && CFNumberGetValue(value, 4, (&raw mut out).cast()))
+                    .then_some(out)
+            };
+            for index in 0..CFArrayGetCount(list) {
+                let entry = CFArrayGetValueAtIndex(list, index);
+                let (Some(id), Some(pid), Some(0)) = (
+                    number(entry, kCGWindowNumber),
+                    number(entry, kCGWindowOwnerPID),
+                    number(entry, kCGWindowLayer),
+                ) else {
+                    continue;
+                };
+                let mut bounds = Rect::default();
+                let rect = CFDictionaryGetValue(entry, kCGWindowBounds);
+                if rect.is_null() || !CGRectMakeWithDictionaryRepresentation(rect, &mut bounds) {
+                    continue;
+                }
+                let mut name = [0u8; 256];
+                let owner = CFDictionaryGetValue(entry, kCGWindowOwnerName);
+                // 0x0800_0100 is UTF-8.
+                let owner = if !owner.is_null()
+                    && CFStringGetCString(owner, name.as_mut_ptr(), 256, 0x0800_0100)
+                {
+                    let end = name.iter().position(|byte| *byte == 0).unwrap_or(0);
+                    String::from_utf8_lossy(&name[..end]).into_owned()
+                } else {
+                    String::new()
+                };
+                found.push(Window {
+                    id: id as u32,
+                    pid: pid as i32,
+                    owner,
+                    bounds,
+                });
+            }
+            CFRelease(list);
+        }
+        found
+    }
+
+    extern "C" fn tapped(_proxy: Ref, _kind: u32, event: Ref, _info: *mut c_void) -> Ref {
+        // SAFETY: `event` is the live event the tap was called with. Field 9 is
+        // the key code (53 is Esc), field 42 the posting source's user data.
+        unsafe {
+            if !event.is_null()
+                && CGEventGetIntegerValueField(event, 9) == 53
+                && CGEventGetIntegerValueField(event, 42) != MARK
+            {
+                STOPPED.store(true, Ordering::SeqCst);
+            }
+        }
+        event
+    }
+
+    /// Watch for the person's Esc for the life of the process, and say so once.
+    fn watch_for_stop() {
+        std::thread::spawn(|| {
+            // SAFETY: a listen-only session tap for key-down events (mask bit 10);
+            // the port, source and run loop belong to this thread until exit.
+            unsafe {
+                let port = CGEventTapCreate(1, 0, 1, 1 << 10, tapped, std::ptr::null_mut());
+                if port.is_null() {
+                    return;
+                }
+                let source = CFMachPortCreateRunLoopSource(std::ptr::null(), port, 0);
+                CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
+                CFRunLoopRun();
+            }
+        });
+        std::thread::spawn(|| {
+            let _ = std::process::Command::new("/usr/bin/osascript")
+                .args([
+                    "-e",
+                    "display notification \"Press Esc to stop it.\" with title \"A bboxy seat is using this Mac's screen\"",
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        });
     }
 
     const SHIFT: u64 = 0x2_0000;
@@ -337,10 +517,12 @@ mod mac {
         buttons: u8,
         flags: u64,
         last_press: Option<(Instant, u16, u16, i64)>,
+        /// The one app this screen is: its window, its process, the window's corner.
+        target: Option<(u32, i32, Point)>,
     }
 
     impl Mac {
-        pub fn open() -> Result<Self, String> {
+        pub fn open(app: Option<&str>) -> Result<Self, String> {
             // SAFETY: plain C calls with no pointers; the request calls only make
             // macOS show its own consent dialog for the responsible application.
             unsafe {
@@ -353,13 +535,43 @@ mod mac {
                     return Err("desktop_local_permission: macOS has not allowed this app to control the computer. Allow it in System Settings, Privacy & Security, Accessibility, then call desktop.local() again".into());
                 }
                 let display = CGMainDisplayID();
-                let (width, height) = (CGDisplayPixelsWide(display), CGDisplayPixelsHigh(display));
-                if width == 0 || height == 0 || width > 0xffff || height > 0xffff {
-                    return Err(format!(
-                        "desktop_local_unavailable: the main display reports {width}x{height}"
+                let (mut width, mut height) =
+                    (CGDisplayPixelsWide(display), CGDisplayPixelsHigh(display));
+                let mut target = None;
+                if let Some(app) = app {
+                    let all = windows(None);
+                    let Some(window) = all.iter().find(|window| {
+                        window.owner.eq_ignore_ascii_case(app)
+                            && window.bounds.width >= 1.0
+                            && window.bounds.height >= 1.0
+                    }) else {
+                        let mut open: Vec<&str> =
+                            all.iter().map(|window| window.owner.as_str()).collect();
+                        open.sort_unstable();
+                        open.dedup();
+                        return Err(format!(
+                            "desktop_local_no_window: no app named {app:?} has a window on screen. Apps with one: {}",
+                            open.join(", ")
+                        ));
+                    };
+                    (width, height) = (window.bounds.width as usize, window.bounds.height as usize);
+                    target = Some((
+                        window.id,
+                        window.pid,
+                        Point {
+                            x: window.bounds.x,
+                            y: window.bounds.y,
+                        },
                     ));
                 }
+                if width == 0 || height == 0 || width > 0xffff || height > 0xffff {
+                    return Err(format!(
+                        "desktop_local_unavailable: the screen reports {width}x{height}"
+                    ));
+                }
+                watch_for_stop();
                 Ok(Self {
+                    target,
                     display,
                     width: width as u16,
                     height: height as u16,
@@ -377,7 +589,11 @@ mod mac {
             // SAFETY: `event` is a live CGEvent this function owns and releases.
             unsafe {
                 CGEventSetFlags(event, self.flags);
-                CGEventPost(0, event);
+                CGEventSetIntegerValueField(event, 42, MARK);
+                match self.target {
+                    Some((_, pid, _)) => CGEventPostToPid(pid, event),
+                    None => CGEventPost(0, event),
+                }
                 CFRelease(event);
             }
         }
@@ -425,11 +641,34 @@ mod mac {
             // SAFETY: the image and its data are created here, read within their
             // reported bounds, and released before returning.
             unsafe {
-                let image = CGDisplayCreateImage(self.display);
+                let image = match self.target {
+                    Some((id, pid, _)) => {
+                        // The window may have moved: clicks follow its corner.
+                        let Some(now) = windows(Some(id)).into_iter().next() else {
+                            return Err("desktop_lost: the app's window is gone".into());
+                        };
+                        self.target = Some((
+                            id,
+                            pid,
+                            Point {
+                                x: now.bounds.x,
+                                y: now.bounds.y,
+                            },
+                        ));
+                        let null = Rect {
+                            x: f64::INFINITY,
+                            y: f64::INFINITY,
+                            width: 0.0,
+                            height: 0.0,
+                        };
+                        // This window only (8), without its shadow (1), in points (16).
+                        CGWindowListCreateImage(null, 8, id, 1 | 16)
+                    }
+                    None => CGDisplayCreateImage(self.display),
+                };
                 if image.is_null() {
                     return Err(
-                        "desktop_local_unavailable: macOS returned no image of the main display"
-                            .into(),
+                        "desktop_local_unavailable: macOS returned no image of the screen".into(),
                     );
                 }
                 let (wide, high, stride) = (
@@ -484,9 +723,12 @@ mod mac {
         }
 
         fn pointer(&mut self, x: u16, y: u16, buttons: u8) {
+            let corner = self
+                .target
+                .map_or(Point { x: 0.0, y: 0.0 }, |target| target.2);
             let at = Point {
-                x: x as f64,
-                y: y as f64,
+                x: corner.x + x as f64,
+                y: corner.y + y as f64,
             };
             let before = std::mem::replace(&mut self.buttons, buttons);
             // (mask bit, CGMouseButton, down, up, dragged) event types.
@@ -554,6 +796,10 @@ mod mac {
             }
         }
 
+        fn stopped(&self) -> bool {
+            STOPPED.load(Ordering::SeqCst)
+        }
+
         fn key(&mut self, keysym: u32, down: bool) {
             let modifier = match keysym {
                 0xffe1 | 0xffe2 => SHIFT,
@@ -596,5 +842,68 @@ mod mac {
             }
             self.post(event);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    /// A screen whose person presses Stop after the first frame.
+    struct Stopping(Fake, bool);
+    impl Screen for Stopping {
+        fn size(&self) -> (u16, u16) {
+            self.0.size()
+        }
+        fn frame(&mut self) -> Result<Vec<u8>, String> {
+            self.1 = true;
+            self.0.frame()
+        }
+        fn pointer(&mut self, x: u16, y: u16, buttons: u8) {
+            self.0.pointer(x, y, buttons)
+        }
+        fn key(&mut self, keysym: u32, down: bool) {
+            self.0.key(keysym, down)
+        }
+        fn stopped(&self) -> bool {
+            self.1
+        }
+    }
+
+    // Stop ends the link while the client is still connected and still asking:
+    // one frame is served, then the server returns with the client's pipe open.
+    // The control is the same client on a screen nobody stops, which is served
+    // until the client itself leaves.
+    #[test]
+    fn desktop_local_stop_closes_the_link() {
+        let run = |screen: Box<dyn Screen + Send>, leave: bool| {
+            let (reader, mut writer) = std::io::pipe().unwrap();
+            let mut hello = b"RFB 003.008\n".to_vec();
+            hello.extend_from_slice(&[1, 1]); // security None, shared
+            hello.extend_from_slice(&[3, 0, 0, 0, 0, 0, 0, 2, 0, 2]); // full update, 2x2
+            hello.extend_from_slice(&[3, 0, 0, 0, 0, 0, 0, 2, 0, 2]);
+            writer.write_all(&hello).unwrap();
+            let served = std::thread::spawn(move || {
+                let mut out = Vec::new();
+                let screen: Box<dyn Screen> = screen;
+                serve(Ok(screen), reader, &mut out, "t").map(|()| out.len())
+            });
+            if leave {
+                std::thread::sleep(Duration::from_millis(300));
+                drop(writer);
+                return served.join().unwrap().unwrap();
+            }
+            let sent = served.join().unwrap().unwrap();
+            drop(writer); // still open until the server had already returned
+            sent
+        };
+        let frame = 4 + 12 + 2 * 2 * 4;
+        let head = 12 + 2 + 4 + 4 + 16 + 4 + 1;
+        assert_eq!(
+            run(Box::new(Stopping(Fake::new(2, 2), false)), false),
+            head + frame
+        );
+        assert_eq!(run(Box::new(Fake::new(2, 2)), true), head + 2 * frame);
     }
 }

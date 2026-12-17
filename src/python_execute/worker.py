@@ -2070,18 +2070,21 @@ rm -rf "$dir"; echo stopped
             raise ValueError(f"{size!r} is not a size like 1280x800")
         return script.replace("NAME", name).replace("SIZE", size)
 
-    def local(self, _fake=None):
-        """This Mac's own screen: what the operator sees, and the pointer and keys
-        they use. The harness serves it to this call alone, over a pipe, and stops
-        when the screen is closed. macOS asks the operator once to allow screen
-        recording and control for the app; until then this raises with the setting
-        to change. One pixel of a shot is one point of a click."""
+    def local(self, app=None, _fake=None):
+        """This Mac's own screen. Prefer `desktop.local(app="Safari")`: the screen is
+        then that app's front window, covered or not, and clicks and keys go to that
+        app alone, so the operator keeps their pointer and can go on working. With no
+        app it is the whole main display and the operator's own pointer and keyboard.
+        The harness serves it to this call alone, over a pipe. macOS asks the operator
+        once to allow screen recording and control for the app; until then this raises
+        with the setting to change. The operator's Esc stops it: the next call raises
+        `desktop_lost`. One pixel of a shot is one point of a click."""
         import subprocess
         program = _launch.get("harness")
         if not program or not os.path.isfile(program):
             raise RuntimeError("desktop_local_unavailable: this run does not know its harness binary")
         errors = tempfile.TemporaryFile()
-        process = subprocess.Popen([program, "screen", *(["--fake", _fake] if _fake else [])],
+        process = subprocess.Popen([program, "screen", *(["--fake", _fake] if _fake else ["--app", str(app)] if app else [])],
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, bufsize=0)
 
         def close():
@@ -2098,7 +2101,7 @@ rm -rf "$dir"; echo stopped
             errors.close()
 
         try:
-            return _Screen(process.stdout.fileno(), process.stdin.fileno(), close, "this Mac")
+            return _Screen(process.stdout.fileno(), process.stdin.fileno(), close, str(app) if app else "this Mac")
         except RuntimeError as error:
             # The server's own reason, without the client's framing around it.
             raise RuntimeError(str(error).split("refused the connection: ", 1)[-1]) from None
