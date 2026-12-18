@@ -177,7 +177,8 @@ impl Service {
             .and_then(|v| v["structuredContent"].get("reminder").cloned())
             .filter(Value::is_object)
             .map_or_else(
-                || json!({"focus":null,"attention":null,"unavailable":"the seat's attention_get did not answer"}),
+                || json!({"focus":null,"attention":null,"unavailable":"the seat's attention_get did not answer",
+                    "brief":"<seat-attention>Your focus and tasks could not be read: attention_get did not answer. Run attention.get() before you close or start anything.</seat-attention>"}),
                 |r| self.0.redactor.value(r),
             )
     }
@@ -207,11 +208,10 @@ impl Service {
     }
 
     /// Every wake resumes work, so every wake carries the seat's `reminder`:
-    /// its focus and attention, read from the seat when the actor admits the
+    /// its focus and what is due, read from the seat when the actor admits the
     /// wake (`Completion::admit`), never from a worker that a cancel or crash may
-    /// have killed first (operator, 2026-12-17). It rides in the message's
-    /// trailing JSON record, which faces fold like a tool call; a wake without a
-    /// record gains one.
+    /// have killed first (operator, 2026-12-17). It goes first, as words
+    /// (`stamp`), not inside the process data (operator, 2026-12-18).
     pub(super) async fn publish_wake(&self, turn: TurnId, context: &Value, text: String) -> bool {
         let Some(completion) = &self.0.completion else {
             return false;
@@ -245,8 +245,15 @@ impl Service {
     }
 }
 
-/// Put `reminder` into the message's trailing JSON record, or append one.
+/// Put the seat's attention in front of the wake, in words: `reminder.brief`,
+/// which the seat's `attention_get` writes (term `mcp/attention.rs`), so a seat
+/// that remembers nothing reads its focus and what is due before the process
+/// data. A seat that sends no brief (an older term) gets the reminder as the
+/// trailing JSON record, as before.
 pub(super) fn stamp(text: &str, reminder: Value) -> String {
+    if let Some(brief) = reminder["brief"].as_str() {
+        return format!("{brief}\n\n{text}");
+    }
     if let Some((head, tail)) = text.rsplit_once('\n')
         && let Ok(Value::Object(mut record)) = serde_json::from_str::<Value>(tail)
     {

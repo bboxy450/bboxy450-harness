@@ -99,9 +99,11 @@ for line in sys.stdin:
             if name == "attention_set":
                 held.write_text(json.dumps(args.get("focus")))
             focus = json.loads(held.read_text()) if held.exists() else None
+            shown = "none" if focus is None else '"' + focus + '"'
             structured = {"focus": focus, "tasks": [{"path": "tasks/fix-wakes.den", "title": "Fix wakes"}],
                           "muted": False, "reminder": {"focus": focus, "attention": {
-                              "tasks": ["Fix wakes"], "rules": 0, "muted": False}}}
+                              "tasks": ["Fix wakes"], "rules": 0, "muted": False}, "due": [],
+                              "brief": "<seat-attention>Focus: " + shown + ". 1 live task, nothing due.</seat-attention>"}}
             # A test writes N here: the next N reads find the task index settling.
             settling = root / "attention-settling"
             if name == "attention_get" and settling.exists() and int(settling.read_text() or 0) > 0:
@@ -110,6 +112,8 @@ for line in sys.stdin:
                 structured["tasks_error"] = "settling"
                 structured["reminder"]["attention"]["tasks"] = None
                 structured["reminder"]["attention"]["tasks_error"] = "settling"
+                structured["reminder"]["brief"] = ("<seat-attention>Focus: " + shown + ". Your tasks could not be read "
+                                                   "(settling): run attention.get() before you close or start anything.</seat-attention>")
             result = {"content": [{"type": "text", "text": json.dumps(structured)}],
                       "structuredContent": structured, "isError": False}
             print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)

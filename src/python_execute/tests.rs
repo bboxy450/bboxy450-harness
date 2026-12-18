@@ -2634,12 +2634,13 @@ async fn every_completion_wake_carries_the_seats_reminder() {
         let [crate::protocol::InputBlock::Text { text }] = done.blocks.as_slice() else {
             panic!("one completion message")
         };
-        let record: Value = serde_json::from_str(text.split_once('\n').unwrap().1).unwrap();
+        let (brief, wake) = text.split_once("</seat-attention>\n\n").unwrap();
+        let record: Value = serde_json::from_str(wake.rsplit_once('\n').unwrap().1).unwrap();
         assert_eq!(record["status"], status, "{text}");
-        assert_eq!(record["reminder"]["focus"], "ship the release", "{text}");
+        assert!(record.get("reminder").is_none(), "words first, not data: {text}");
         assert_eq!(
-            record["reminder"]["attention"]["tasks"],
-            json!(["Fix wakes"]),
+            brief,
+            "<seat-attention>Focus: \"ship the release\". 1 live task, nothing due.",
             "{text}"
         );
         done.settled.send(true).unwrap();
@@ -2674,11 +2675,8 @@ async fn a_queued_wake_carries_the_reminder_at_admission() {
     let [crate::protocol::InputBlock::Text { text }] = done.blocks.as_slice() else {
         panic!("one completion message")
     };
-    let record: Value = serde_json::from_str(text.split_once('\n').unwrap().1).unwrap();
-    assert_eq!(record["reminder"]["focus"], "B", "{text}");
-    assert_eq!(
-        record["reminder"]["attention"]["tasks"],
-        json!(["Fix wakes"]),
+    assert!(
+        text.starts_with("<seat-attention>Focus: \"B\". 1 live task, nothing due.</seat-attention>\n\n"),
         "{text}"
     );
     assert_eq!(
@@ -2696,27 +2694,26 @@ async fn a_queued_wake_carries_the_reminder_at_admission() {
     let [crate::protocol::InputBlock::Text { text }] = done.blocks.as_slice() else {
         panic!("one completion message")
     };
-    let record: Value = serde_json::from_str(text.split_once('\n').unwrap().1).unwrap();
-    assert_eq!(
-        record["reminder"]["attention"]["tasks"],
-        Value::Null,
-        "{text}"
-    );
-    assert_eq!(
-        record["reminder"]["attention"]["tasks_error"], "settling",
+    assert!(
+        text.starts_with("<seat-attention>Focus: \"B\". Your tasks could not be read (settling)"),
         "{text}"
     );
     done.settled.send(true).unwrap();
     rig.close().await;
 }
 
-// A wake without a record gains one carrying the reminder; a record gains the field.
+// The seat's brief goes first, in words, and the process data stays as it was.
+// A seat that sends no brief (an older term) still gets the reminder record.
 #[test]
-fn stamp_puts_the_reminder_in_every_wake() {
-    let r = json!({"focus":"f","attention":{"tasks":[],"rules":0,"muted":false}});
+fn stamp_puts_the_seats_brief_first() {
+    let brief = "<seat-attention>Focus: \"f\". 1 live task, nothing due.</seat-attention>";
+    let r = json!({"focus":"f","attention":{"tasks":["T"],"rules":0,"muted":false},"due":[],"brief":brief});
+    let wake = "Python execution completion.\n{\"status\":\"completed\"}";
+    assert_eq!(wake::stamp(wake, r), format!("{brief}\n\n{wake}"));
+    let legacy = json!({"focus":"f","attention":{"tasks":[],"rules":0,"muted":false}});
     let plain = wake::stamp(
         "Python execution X is still running after 30 minutes.",
-        r.clone(),
+        legacy.clone(),
     );
     let (head, tail) = plain.rsplit_once('\n').unwrap();
     assert_eq!(
@@ -2725,16 +2722,13 @@ fn stamp_puts_the_reminder_in_every_wake() {
     );
     assert_eq!(
         serde_json::from_str::<Value>(tail).unwrap(),
-        json!({"reminder": r})
+        json!({"reminder": legacy})
     );
-    let record = wake::stamp(
-        "Python execution completion.\n{\"status\":\"completed\"}",
-        r.clone(),
-    );
+    let record = wake::stamp(wake, legacy.clone());
     let (_, tail) = record.rsplit_once('\n').unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(tail).unwrap(),
-        json!({"status":"completed","reminder": r})
+        json!({"status":"completed","reminder": legacy})
     );
 }
 
@@ -3677,16 +3671,13 @@ async fn cron_prompts_arrive_as_wakes_without_stacking_and_persist() {
     let [crate::protocol::InputBlock::Text { text }] = delivered.blocks.as_slice() else {
         panic!("one cron prompt")
     };
-    // The prompt, then the seat's reminder line every wake carries.
-    let (prompt, reminder) = text.rsplit_once('\n').unwrap();
+    // The seat's brief every wake carries, then the prompt.
+    let (brief, prompt) = text.split_once("</seat-attention>\n\n").unwrap();
     assert!(
         prompt.contains(&id) && prompt.ends_with("check the build"),
         "{text}"
     );
-    assert!(
-        serde_json::from_str::<Value>(reminder).unwrap()["reminder"].is_object(),
-        "{text}"
-    );
+    assert!(brief.starts_with("<seat-attention>Focus:"), "{text}");
     delivered.settled.send(true).unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         while !firing.lock().unwrap().is_empty() {

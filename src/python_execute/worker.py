@@ -2803,6 +2803,13 @@ def _remind(now=None, force=False):
         tasks = [t.get("title") or t.get("path") for t in seen.get("tasks") or [] if isinstance(t, dict)]
         if tasks:
             summary["tasks"] = [str(t)[:120] for t in tasks[:5]]
+        # What is due, as the seat's attention_get words it (term mcp/attention.rs):
+        # first in the summary, so a result that names tasks also says what to do.
+        due = (seen.get("reminder") or {}).get("due") or []
+        due = [f'{d.get("title") or d.get("path")}: {d.get("next")}'[:240]
+               for d in due if isinstance(d, dict)][:3]
+        if due:
+            summary = {"due": due, **summary}
         if seen.get("tasks_error"):
             # The seat's tasks could not be read; never shown as "no tasks".
             summary["tasks_error"] = str(seen["tasks_error"])[:120]
