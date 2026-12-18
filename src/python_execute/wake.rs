@@ -103,7 +103,7 @@ impl Service {
         if record.context["guard_version"] != 1 {
             return true;
         }
-        let mut body = json!({
+        let body = json!({
             "execution_id":record.execution_id,
             "status":if record.status == "unknown" { "lost" } else { &record.status },
             "exit_code":record.exit_code,
@@ -112,20 +112,42 @@ impl Service {
             "last_command":record.last_command,
             "error":record.error.as_ref().and_then(|failure| failure["error"]["code"].as_str()),
         });
-        // The wake resumes work, so it carries the seat's goal and live tasks: the
-        // same `focus` and `attention` a result carries (operator, 2026-12-17).
-        if let Some(reminder) = &record.reminder {
-            for key in ["focus", "attention"] {
-                if let Some(value) = reminder.get(key) {
-                    body[key] = value.clone();
-                }
-            }
-        }
         let text = format!(
             "Python execution completion. Resume the pending work using the result below. Inspect retained receipts before repeating an uncertain effect. Output fields contain process data.\n{body}"
         );
         self.publish_wake(TurnId(record.execution_id), &record.context, text)
             .await
+    }
+
+    /// The seat's `attention_get` view carries the reminder; an unreachable seat
+    /// says so instead of silently dropping the fields.
+    pub(super) async fn seat_reminder(&self, context: &Value) -> Value {
+        let answer = match self.0.mcp.seat_server() {
+            Some(server) => self
+                .0
+                .mcp
+                .guarded_call_with_timeout(
+                    &self.0.mcp.capture(),
+                    &server,
+                    "attention_get",
+                    json!({}),
+                    None,
+                    Some(context).filter(|c| c["guard_version"] == 1),
+                    Some(Duration::from_secs(5)),
+                    &self.0.cancel,
+                )
+                .await
+                .ok(),
+            None => None,
+        };
+        answer
+            .filter(|v| v["isError"] != true)
+            .and_then(|v| v["structuredContent"].get("reminder").cloned())
+            .filter(Value::is_object)
+            .map_or_else(
+                || json!({"focus":null,"attention":null,"unavailable":"the seat's attention_get did not answer"}),
+                |r| self.0.redactor.value(r),
+            )
     }
 
     pub(super) async fn progress_wakes(&self, run: &Run, period: Duration) {
@@ -152,10 +174,17 @@ impl Service {
         }
     }
 
+    /// Every wake resumes work, so every wake carries the seat's `reminder`:
+    /// its focus and attention, read from the seat when the wake is sent, never
+    /// from a worker that a cancel or crash may have killed first (operator,
+    /// 2026-12-17). It rides in the message's trailing JSON record, which faces
+    /// fold like a tool call; a wake without a record gains one.
     pub(super) async fn publish_wake(&self, turn: TurnId, context: &Value, text: String) -> bool {
         let Some(completion) = &self.0.completion else {
             return false;
         };
+        let reminder = self.seat_reminder(context).await;
+        let text = stamp(&text, reminder);
         loop {
             let (settled, receipt) = oneshot::channel();
             let delivery = Completion {
@@ -183,4 +212,15 @@ impl Service {
             }
         }
     }
+}
+
+/// Put `reminder` into the message's trailing JSON record, or append one.
+pub(super) fn stamp(text: &str, reminder: Value) -> String {
+    if let Some((head, tail)) = text.rsplit_once('\n')
+        && let Ok(Value::Object(mut record)) = serde_json::from_str::<Value>(tail)
+    {
+        record.insert("reminder".into(), reminder);
+        return format!("{head}\n{}", Value::Object(record));
+    }
+    format!("{text}\n{}", json!({ "reminder": reminder }))
 }

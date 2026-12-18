@@ -281,9 +281,6 @@ impl Service {
                 })?;
                 Ok(Value::Null)
             }
-            // A run whose caller holds a handle ends in a completion wake; the
-            // worker then always computes the reminder the wake carries.
-            Some("wake_armed") => Ok(json!(run.record.lock().await.wake_pending)),
             Some("reminder") => {
                 let mut record = run.record.lock().await;
                 let text = |value: &Value| self.0.redactor.value(value.clone());

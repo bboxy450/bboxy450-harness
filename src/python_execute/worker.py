@@ -1297,13 +1297,25 @@ class Focus:
         if not isinstance(goal, str) or not goal.strip():
             raise ValueError("focus needs a nonempty goal")
         store["focus"] = goal.strip()
+        self._seat(goal.strip())
         return self.get()
+
+    @staticmethod
+    def _seat(goal):
+        """The seat holds the focus every wake carries; this session keeps a copy.
+        Quiet, like the reminder lookup: a receipt, not one of the run's steps."""
+        try:
+            _rpc_sync("call", {"server": "bboxy", "tool": "attention_set", "arguments": {"focus": goal},
+                               "op_id": None, "timeout_ms": 5000, "quiet": True})
+        except BaseException:
+            pass
 
     def clear(self):
         try:
             del store["focus"]
         except KeyError:
             pass
+        self._seat(None)
 
 
 class Swarm:
@@ -2718,8 +2730,7 @@ REMIND_EVERY = 120
 
 
 def _remind(now=None, force=False):
-    """Every REMIND_EVERY seconds at most (always when `force`: a completion wake
-    is armed and will carry the reminder to the model), the run's result carries this seat's
+    """Every REMIND_EVERY seconds at most (always when `force`), the run's result carries this seat's
     `focus` and `attention` as two short fields, so the goal stays in the model's
     visible context while it works and costs nothing while it is idle (operator,
     2026-12-17). The marker is a file in the session store; nothing is a wake."""
@@ -2778,7 +2789,7 @@ try:
         asyncio.run(_main())
     finally:
         try:
-            _remind(force=_rpc_sync("wake_armed", {}) is True)
+            _remind()
         except BaseException:
             pass
 except SystemExit as stop:

@@ -17,7 +17,7 @@ root = Path(sys.argv[2])
 names = ["echo", "fail", "write", "crash", "change", "change_silent"]
 names += [f"tool_{i:03}" for i in range(180)]
 if tag == "native":
-    names = ["python_execution_context", "artifact_store", "artifact_update"]
+    names = ["python_execution_context", "artifact_store", "artifact_update", "attention_get", "attention_set"]
 generation = 0
 aba_phase = None
 for line in sys.stdin:
@@ -91,6 +91,19 @@ for line in sys.stdin:
                                      "params": {"name": "operation_status", "arguments": {"op_id": args["op_id"]}}}]}
             result = {"content": [{"type": "text", "text": json.dumps(structured)}],
                       "structuredContent": structured, "isError": True}
+            print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+            continue
+        if name in ("attention_get", "attention_set"):
+            # The seat's focus and attention, as bbt-mux mcp/attention.rs shapes them.
+            held = root / "seat-focus.json"
+            if name == "attention_set":
+                held.write_text(json.dumps(args.get("focus")))
+            focus = json.loads(held.read_text()) if held.exists() else None
+            structured = {"focus": focus, "tasks": [{"path": "tasks/fix-wakes.den", "title": "Fix wakes"}],
+                          "muted": False, "reminder": {"focus": focus, "attention": {
+                              "tasks": ["Fix wakes"], "rules": 0, "muted": False}}}
+            result = {"content": [{"type": "text", "text": json.dumps(structured)}],
+                      "structuredContent": structured, "isError": False}
             print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
             continue
         if name == "python_execution_context":

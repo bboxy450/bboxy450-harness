@@ -170,6 +170,18 @@ fn failure(code: &str, message: &str, unknown: bool) -> Value {
     json!({"code":code,"message":message,"unknown":unknown})
 }
 impl Manager {
+    /// The seat's own bboxy server: `bboxy` when configured, else the launcher's.
+    pub(crate) fn seat_server(&self) -> Option<String> {
+        self.slots
+            .iter()
+            .find(|slot| slot.name == "bboxy")
+            .or_else(|| {
+                self.slots
+                    .iter()
+                    .find(|slot| matches!(slot.origin, super::Origin::Launcher))
+            })
+            .map(|slot| slot.name.clone())
+    }
     pub(crate) fn capture(&self) -> Capture {
         self.slots
             .iter()

@@ -2590,10 +2590,11 @@ async fn running_python_wakes_report_progress_without_consuming_completion() {
     rig.close().await;
 }
 
-// A completion wake resumes work, so it carries the focus even when a result
-// showed it a moment ago: the two-minute throttle never hides it from a wake.
+// Every wake resumes work, so every wake carries the seat's reminder (focus and
+// attention), read from the seat when the wake is sent: a run that finished,
+// failed or was cancelled before its worker could say anything carries it too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn completion_wake_carries_focus_despite_the_throttle() {
+async fn every_completion_wake_carries_the_seats_reminder() {
     let (wake, mut inbox) = mpsc::channel(1);
     let rig = Rig::start_with_completion(
         tempfile::tempdir().unwrap(),
@@ -2602,27 +2603,75 @@ async fn completion_wake_carries_focus_despite_the_throttle() {
         Some(wake),
     )
     .await;
-    let shown = rig.run("focus.set('ship the release')").await;
-    assert_eq!(shown["reminder"]["focus"], "ship the release", "{shown}");
-    let handle = rig
-        .call(
-            "python_execute",
-            json!({"source":"import time; time.sleep(1)", "wait_ms":0}),
-        )
+    let set = rig
+        .run("tools.native.attention_set(focus='ship the release')")
         .await;
-    assert_eq!(handle["completion_wake"], "pending", "{handle}");
-    let done = tokio::time::timeout(Duration::from_secs(10), inbox.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    let [crate::protocol::InputBlock::Text { text }] = done.blocks.as_slice() else {
-        panic!("one completion message")
-    };
-    let record: Value = serde_json::from_str(text.split_once('\n').unwrap().1).unwrap();
-    assert_eq!(record["status"], "completed", "{text}");
-    assert_eq!(record["focus"], "ship the release", "{text}");
-    done.settled.send(true).unwrap();
+    assert_eq!(set["status"], "completed", "{set}");
+    for (source, cancel, status) in [
+        ("import time; time.sleep(1)", false, "completed"),
+        ("1/0", false, "failed"),
+        ("import time; time.sleep(60)", true, "cancelled"),
+    ] {
+        let handle = rig
+            .call("python_execute", json!({"source":source, "wait_ms":0}))
+            .await;
+        assert_eq!(handle["completion_wake"], "pending", "{handle}");
+        if cancel {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let stop = rig
+                .call(
+                    "python_execution_cancel",
+                    json!({"execution_id":handle["execution_id"]}),
+                )
+                .await;
+            assert!(stop["cancel_requested"] == true, "{stop}");
+        }
+        let done = tokio::time::timeout(Duration::from_secs(20), inbox.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let [crate::protocol::InputBlock::Text { text }] = done.blocks.as_slice() else {
+            panic!("one completion message")
+        };
+        let record: Value = serde_json::from_str(text.split_once('\n').unwrap().1).unwrap();
+        assert_eq!(record["status"], status, "{text}");
+        assert_eq!(record["reminder"]["focus"], "ship the release", "{text}");
+        assert_eq!(
+            record["reminder"]["attention"]["tasks"],
+            json!(["Fix wakes"]),
+            "{text}"
+        );
+        done.settled.send(true).unwrap();
+    }
     rig.close().await;
+}
+
+// A wake without a record gains one carrying the reminder; a record gains the field.
+#[test]
+fn stamp_puts_the_reminder_in_every_wake() {
+    let r = json!({"focus":"f","attention":{"tasks":[],"rules":0,"muted":false}});
+    let plain = wake::stamp(
+        "Python execution X is still running after 30 minutes.",
+        r.clone(),
+    );
+    let (head, tail) = plain.rsplit_once('\n').unwrap();
+    assert_eq!(
+        head,
+        "Python execution X is still running after 30 minutes."
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(tail).unwrap(),
+        json!({"reminder": r})
+    );
+    let record = wake::stamp(
+        "Python execution completion.\n{\"status\":\"completed\"}",
+        r.clone(),
+    );
+    let (_, tail) = record.rsplit_once('\n').unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(tail).unwrap(),
+        json!({"status":"completed","reminder": r})
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3564,8 +3613,14 @@ async fn cron_prompts_arrive_as_wakes_without_stacking_and_persist() {
     let [crate::protocol::InputBlock::Text { text }] = delivered.blocks.as_slice() else {
         panic!("one cron prompt")
     };
+    // The prompt, then the seat's reminder line every wake carries.
+    let (prompt, reminder) = text.rsplit_once('\n').unwrap();
     assert!(
-        text.contains(&id) && text.ends_with("check the build"),
+        prompt.contains(&id) && prompt.ends_with("check the build"),
+        "{text}"
+    );
+    assert!(
+        serde_json::from_str::<Value>(reminder).unwrap()["reminder"].is_object(),
         "{text}"
     );
     delivered.settled.send(true).unwrap();

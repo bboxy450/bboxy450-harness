@@ -1054,6 +1054,22 @@ pub struct Injected<'a> {
 }
 /// `None` for anything that is not one of those formats: the operator's own prompt.
 pub fn injected_turn(text: &str) -> Option<Injected<'_>> {
+    // Every wake ends with one JSON line carrying the seat's `reminder` (focus and
+    // attention). It folds into the record; the message parses as it always did.
+    if let Some((head, tail)) = text.rsplit_once('\n')
+        && let Ok(serde_json::Value::Object(extra)) = serde_json::from_str(tail)
+        && extra.contains_key("reminder")
+        && !head.starts_with("Python execution completion.")
+    {
+        let mut injected = injected_kind(head)?;
+        if let serde_json::Value::Object(record) = &mut injected.record {
+            record.extend(extra);
+        }
+        return Some(injected);
+    }
+    injected_kind(text)
+}
+fn injected_kind(text: &str) -> Option<Injected<'_>> {
     if let Some(rest) = text.strip_prefix("Bboxy peer message\n") {
         // Several messages delivered in one turn arrive joined; the first one's header is
         // the record, each later one is a rule, its sender in bold and its body.
@@ -3619,6 +3635,39 @@ mod python_emit_tests {
             "Python execution is slow",
         ] {
             assert!(injected_turn(own).is_none(), "{own}");
+        }
+        // Every wake's trailing reminder line folds into its record; the caption and
+        // the body read exactly as they did without it, for every producer format.
+        let reminder =
+            json!({"focus":"ship it","attention":{"tasks":["Fix wakes"],"rules":0,"muted":false}});
+        let line = json!({ "reminder": reminder }).to_string();
+        for plain in [peer, two.as_str(), cron, running] {
+            let before = injected_turn(plain).unwrap();
+            let stamped = format!("{plain}\n{line}");
+            let after = injected_turn(&stamped).unwrap();
+            assert_eq!(
+                (after.caption, &*after.body),
+                (before.caption, &*before.body),
+                "{plain}"
+            );
+            let mut record = before.record.clone();
+            record["reminder"] = reminder.clone();
+            assert_eq!(after.record, record, "{plain}");
+        }
+        // A completion's reminder is a field of its own record.
+        let mut done_record: serde_json::Value =
+            serde_json::from_str(done.split_once('\n').unwrap().1).unwrap();
+        done_record["reminder"] = reminder.clone();
+        let done_stamped = format!("{}\n{done_record}", done.split_once('\n').unwrap().0);
+        let i = injected_turn(&done_stamped).unwrap();
+        assert_eq!((i.caption, &*i.body), ("WAKE", "Python run finished"));
+        assert_eq!(i.record["reminder"], reminder);
+        // Text we did not generate is untouched, a trailing reminder-shaped line included.
+        for own in [
+            format!("fix the bug\n{line}"),
+            format!("notes\n{{\"focus\":1}}"),
+        ] {
+            assert!(injected_turn(&own).is_none(), "{own}");
         }
     }
     #[test]
