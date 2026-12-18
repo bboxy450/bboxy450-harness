@@ -2803,6 +2803,9 @@ def _remind(now=None, force=False):
         tasks = [t.get("title") or t.get("path") for t in seen.get("tasks") or [] if isinstance(t, dict)]
         if tasks:
             summary["tasks"] = [str(t)[:120] for t in tasks[:5]]
+        if seen.get("tasks_error"):
+            # The seat's tasks could not be read; never shown as "no tasks".
+            summary["tasks_error"] = str(seen["tasks_error"])[:120]
         rules = len((seen.get("policy") or {}).get("rules") or [])
         if rules:
             summary["rules"] = rules

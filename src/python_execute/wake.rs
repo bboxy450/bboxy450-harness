@@ -10,6 +10,8 @@ use crate::protocol::{Envelope, Event, InputBlock, TurnId};
 use tokio::sync::oneshot;
 
 const TAIL_BYTES: usize = 1024;
+/// Longest a wake's reminder waits for the seat's task index to settle.
+const SETTLE_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct CommandOutcome {
@@ -29,8 +31,11 @@ pub(crate) struct Completion {
 
 impl Completion {
     /// The actor takes a queued completion only at an idle boundary. Validate
-    /// here so a close or authority change while it was queued fences the wake.
-    pub async fn admit(self, events: &[Envelope]) -> Option<Self> {
+    /// here so a close or authority change while it was queued fences the wake,
+    /// and stamp the seat's reminder here, as the model is about to read it: a
+    /// wake queued behind a busy turn must not carry the focus and tasks it
+    /// was sent with (operator, 2026-12-17).
+    pub async fn admit(mut self, events: &[Envelope]) -> Option<Self> {
         if events.iter().rev().any(
             |event| matches!(event.event, Event::TurnStarted { turn, .. } if turn == self.turn),
         ) {
@@ -39,6 +44,15 @@ impl Completion {
         }
         let settled = match self.service.frontend_context().await {
             Ok(current) if current == self.expected && !self.settled.is_closed() => {
+                let reminder = self.service.seat_reminder(&self.expected).await;
+                if let Some(InputBlock::Text { text }) = self
+                    .blocks
+                    .iter_mut()
+                    .rev()
+                    .find(|b| matches!(b, InputBlock::Text { .. }))
+                {
+                    *text = stamp(text, reminder);
+                }
                 return Some(self);
             }
             Ok(_) => true,
@@ -120,8 +134,26 @@ impl Service {
     }
 
     /// The seat's `attention_get` view carries the reminder; an unreachable seat
-    /// says so instead of silently dropping the fields.
+    /// says so instead of silently dropping the fields. While the seat's task
+    /// index settles after a write (`tasks_error: "settling"`) it asks again for
+    /// up to two seconds, then passes the error on as read.
     pub(super) async fn seat_reminder(&self, context: &Value) -> Value {
+        let deadline = tokio::time::Instant::now() + SETTLE_WAIT;
+        loop {
+            let reminder = self.read_reminder(context).await;
+            if reminder["attention"]["tasks_error"] != "settling"
+                || tokio::time::Instant::now() >= deadline
+            {
+                return reminder;
+            }
+            tokio::select! {
+                _ = self.0.cancel.cancelled() => return reminder,
+                _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+            }
+        }
+    }
+
+    async fn read_reminder(&self, context: &Value) -> Value {
         let answer = match self.0.mcp.seat_server() {
             Some(server) => self
                 .0
@@ -175,16 +207,15 @@ impl Service {
     }
 
     /// Every wake resumes work, so every wake carries the seat's `reminder`:
-    /// its focus and attention, read from the seat when the wake is sent, never
-    /// from a worker that a cancel or crash may have killed first (operator,
-    /// 2026-12-17). It rides in the message's trailing JSON record, which faces
-    /// fold like a tool call; a wake without a record gains one.
+    /// its focus and attention, read from the seat when the actor admits the
+    /// wake (`Completion::admit`), never from a worker that a cancel or crash may
+    /// have killed first (operator, 2026-12-17). It rides in the message's
+    /// trailing JSON record, which faces fold like a tool call; a wake without a
+    /// record gains one.
     pub(super) async fn publish_wake(&self, turn: TurnId, context: &Value, text: String) -> bool {
         let Some(completion) = &self.0.completion else {
             return false;
         };
-        let reminder = self.seat_reminder(context).await;
-        let text = stamp(&text, reminder);
         loop {
             let (settled, receipt) = oneshot::channel();
             let delivery = Completion {

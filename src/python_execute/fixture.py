@@ -102,6 +102,14 @@ for line in sys.stdin:
             structured = {"focus": focus, "tasks": [{"path": "tasks/fix-wakes.den", "title": "Fix wakes"}],
                           "muted": False, "reminder": {"focus": focus, "attention": {
                               "tasks": ["Fix wakes"], "rules": 0, "muted": False}}}
+            # A test writes N here: the next N reads find the task index settling.
+            settling = root / "attention-settling"
+            if name == "attention_get" and settling.exists() and int(settling.read_text() or 0) > 0:
+                settling.write_text(str(int(settling.read_text()) - 1))
+                structured["tasks"] = None
+                structured["tasks_error"] = "settling"
+                structured["reminder"]["attention"]["tasks"] = None
+                structured["reminder"]["attention"]["tasks_error"] = "settling"
             result = {"content": [{"type": "text", "text": json.dumps(structured)}],
                       "structuredContent": structured, "isError": False}
             print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)

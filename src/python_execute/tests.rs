@@ -2630,6 +2630,7 @@ async fn every_completion_wake_carries_the_seats_reminder() {
             .await
             .unwrap()
             .unwrap();
+        let done = done.admit(&[]).await.expect("admitted");
         let [crate::protocol::InputBlock::Text { text }] = done.blocks.as_slice() else {
             panic!("one completion message")
         };
@@ -2643,6 +2644,69 @@ async fn every_completion_wake_carries_the_seats_reminder() {
         );
         done.settled.send(true).unwrap();
     }
+    rig.close().await;
+}
+
+// A wake waits in the actor's queue while a turn runs; its reminder is what the
+// seat holds when the actor admits it, not when the run finished. A task index
+// that is settling is asked again rather than reported as no tasks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_wake_carries_the_reminder_at_admission() {
+    let (wake, mut inbox) = mpsc::channel(1);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_owned();
+    let rig = Rig::start_with_completion(dir, SessionId::new(), true, Some(wake)).await;
+    let set = rig.run("tools.native.attention_set(focus='A')").await;
+    assert_eq!(set["status"], "completed", "{set}");
+    let handle = rig
+        .call("python_execute", json!({"source":"1", "wait_ms":0}))
+        .await;
+    assert_eq!(handle["completion_wake"], "pending", "{handle}");
+    let queued = tokio::time::timeout(Duration::from_secs(20), inbox.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    // The busy turn changes focus, and the index is mid-settle at admission.
+    let set = rig.run("tools.native.attention_set(focus='B')").await;
+    assert_eq!(set["status"], "completed", "{set}");
+    std::fs::write(root.join("attention-settling"), "2").unwrap();
+    let done = queued.admit(&[]).await.expect("admitted");
+    let [crate::protocol::InputBlock::Text { text }] = done.blocks.as_slice() else {
+        panic!("one completion message")
+    };
+    let record: Value = serde_json::from_str(text.split_once('\n').unwrap().1).unwrap();
+    assert_eq!(record["reminder"]["focus"], "B", "{text}");
+    assert_eq!(
+        record["reminder"]["attention"]["tasks"],
+        json!(["Fix wakes"]),
+        "{text}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("attention-settling")).unwrap(),
+        "0"
+    );
+    // An index that never settles is passed on as read, not as "no tasks".
+    std::fs::write(root.join("attention-settling"), "1000").unwrap();
+    let handle = rig
+        .call("python_execute", json!({"source":"2", "wait_ms":0}))
+        .await;
+    assert_eq!(handle["completion_wake"], "pending", "{handle}");
+    let queued = inbox.recv().await.unwrap();
+    let done = queued.admit(&[]).await.expect("admitted");
+    let [crate::protocol::InputBlock::Text { text }] = done.blocks.as_slice() else {
+        panic!("one completion message")
+    };
+    let record: Value = serde_json::from_str(text.split_once('\n').unwrap().1).unwrap();
+    assert_eq!(
+        record["reminder"]["attention"]["tasks"],
+        Value::Null,
+        "{text}"
+    );
+    assert_eq!(
+        record["reminder"]["attention"]["tasks_error"], "settling",
+        "{text}"
+    );
+    done.settled.send(true).unwrap();
     rig.close().await;
 }
 
