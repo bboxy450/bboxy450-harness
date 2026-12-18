@@ -1917,6 +1917,34 @@ async fn loop_card_folds_through_the_latest_repeat_and_leaves_the_live_tail() {
     assert!(card(9).is_some(), "a later run opens its own card");
 }
 
+/// An ACP tool's name is its raw command, and codex sends multi-line ones. The run row stays
+/// one quiet line: a command-line shell call is `shell` in the gist (its card shows the
+/// command), and any other multi-line name folds its breaks to spaces instead of stacking
+/// text over the row.
+#[tokio::test]
+async fn codex_command_names_keep_the_run_row_one_quiet_line() {
+    let turn = TurnId::new();
+    let cmd = "set -o pipefail\nioreg -p IOUSB -l -w0 | awk '/idVendor/'\nhidutil list";
+    let call =
+        |n: u64, kind: &str| face_row(turn, n, tool_item(cmd, kind, serde_json::json!({}), ""));
+    for (kind, gist) in [
+        ("execute", "2 tools called shell ×2"),
+        ("other", "2 tools called set -o pipefail ioreg -p IOUSB"),
+    ] {
+        let rows = vec![call(1, kind), call(3, kind)];
+        let a = rows[0].id;
+        let layout = face_layout(rows).await;
+        let text = caption(&layout, a).unwrap();
+        assert!(!text.contains('\n'), "{kind}: {text:?}");
+        assert!(text.trim().starts_with(gist), "{kind}: {text:?}");
+        let row =
+            bboxy450_harness::frontends::gui::view::find(&layout, &format!("group/{a}/caption"))
+                .unwrap()
+                .rect;
+        assert!(row.h <= 24., "{kind}: the run is one line: {row:?}");
+    }
+}
+
 /// harness.js mount(): consecutive tool cards with no other block between them share a
 /// "N tools called" row, which opens onto their rail. One call is no group; a reasoning or message
 /// block (a new round) and a turn boundary end the run; a usage item never mounts, so it

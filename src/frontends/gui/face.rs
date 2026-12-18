@@ -86,6 +86,8 @@ pub fn text(value: impl Into<String>, size: f32, weight: u16, color: Rgba, mono:
     t.wrap = true;
     t
 }
+/// One line, ellipsised. Hard breaks fold to spaces: an ACP tool's title is its raw command
+/// (codex sends `set -o pipefail\nioreg …`), and a `\n` would stack lines over the row.
 pub fn line(
     value: impl Into<String>,
     size: f32,
@@ -93,6 +95,12 @@ pub fn line(
     color: Rgba,
     mono: bool,
 ) -> c::Element {
+    let value: String = value.into();
+    let value = if value.contains(['\n', '\r']) {
+        value.split_whitespace().collect::<Vec<_>>().join(" ")
+    } else {
+        value
+    };
     let mut t = text(value, size, weight, color, mono);
     t.wrap = false;
     t.ellipsis = true;

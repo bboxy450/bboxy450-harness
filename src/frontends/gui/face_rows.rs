@@ -499,6 +499,13 @@ impl Preparer {
                 let mut names: Vec<(String, usize)> = vec![];
                 for r in &rows {
                     let name = match &r.body {
+                        // An ACP shell call's name is the command itself (codex): the
+                        // gist says `shell`, and the open card shows the command.
+                        Item::ToolCall {
+                            name,
+                            tool_kind: ToolKind::Execute,
+                            ..
+                        } if name.contains(char::is_whitespace) => "shell",
                         Item::ToolCall { name, .. } => name.rsplit("__").next().unwrap_or(name),
                         Item::Terminal { .. } => "terminal",
                         _ => "edit",
