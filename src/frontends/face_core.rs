@@ -808,11 +808,21 @@ pub fn describe<'a>(
         ToolKind::Move => "move",
         _ => "other",
     };
+    // Claude names its path `file_path`, opencode `filePath`, the native tools `path`.
+    let path = || {
+        ["path", "file_path", "filePath"]
+            .into_iter()
+            .map(s)
+            .find(|p| !p.is_empty())
+            .map(short)
+            .unwrap_or_default()
+    };
     let (verb, target, mono, kind) = match name {
-        "read" => ("Read".into(), short(s("path")), false, "read"),
-        "grep" => ("Search".into(), s("pattern"), true, "search"),
-        "glob" => ("Find".into(), s("pattern"), true, "search"),
-        "bash" => ("Run".into(), s("command"), true, "execute"),
+        "read" | "Read" => ("Read".into(), path(), false, "read"),
+        "grep" | "Grep" => ("Search".into(), s("pattern"), true, "search"),
+        "glob" | "Glob" => ("Find".into(), s("pattern"), true, "search"),
+        // `shell` is an ACP execute call's identity (tool_identity); its command is the input
+        "bash" | "Bash" | "shell" => ("Run".into(), s("command"), true, "execute"),
         "exec" => {
             let mut v = vec![s("program")];
             if let Some(a) = args.get("args").and_then(serde_json::Value::as_array) {
@@ -820,8 +830,8 @@ pub fn describe<'a>(
             }
             ("Run".into(), v.join(" "), true, "execute")
         }
-        "edit" | "apply_patch" => ("Edit".into(), short(s("path")), false, "edit"),
-        "write" => ("Write".into(), short(s("path")), false, "edit"),
+        "edit" | "apply_patch" | "Edit" | "MultiEdit" => ("Edit".into(), path(), false, "edit"),
+        "write" | "Write" => ("Write".into(), path(), false, "edit"),
         "Terminal" => ("Run".into(), s("command"), true, "execute"),
         // Claude's tool loader: name what it loaded, not the transport query
         "ToolSearch" => (

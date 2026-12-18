@@ -488,7 +488,7 @@ async fn a_face_approves_a_permission_and_unsupported_requests_get_32601() {
     let log = close(f).await;
     let items = completed(&log);
     assert!(items.iter().any(|(_, b)| matches!(b, Item::AgentMessage { markdown } if markdown.starts_with("fs answered -32601."))), "{items:?}");
-    assert!(items.iter().any(|(s, b)| matches!(s, ItemStatus::Completed) && matches!(b, Item::ToolCall { name, tool_kind: ToolKind::Execute, input_raw, output, .. } if name == "Run ls" && input_raw.contains("\"ls\"") && matches!(&output[..], [OutputBlock::Text { text }] if text == "note.txt"))));
+    assert!(items.iter().any(|(s, b)| matches!(s, ItemStatus::Completed) && matches!(b, Item::ToolCall { name, tool_kind: ToolKind::Execute, input_raw, output, .. } if name == "shell" && input_raw.contains("\"ls\"") && matches!(&output[..], [OutputBlock::Text { text }] if text == "note.txt"))));
     assert!(items.iter().any(|(_, b)| matches!(
         b,
         Item::Approval {
@@ -1316,7 +1316,7 @@ async fn cancel_grace_kills_an_unresponsive_agents_whole_process_group() {
         completed(&log)
             .iter()
             .any(|(status, body)| matches!(status, ItemStatus::Interrupted)
-                && matches!(body, Item::ToolCall { name, .. } if name == "Still working"))
+                && matches!(body, Item::ToolCall { name, title, .. } if name == "shell" && title.as_deref() == Some("Still working")))
     );
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     loop {
@@ -2242,4 +2242,96 @@ async fn a_failed_resume_rearms_before_the_agent_receives_continue() {
         "original work\nContinue\n"
     );
     close(f).await;
+}
+
+/// The IR's `name` is a tool's identity for every ACP harness; prose stays in
+/// `title`. Wire shapes copied from stored claude-agent-acp and codex-acp sessions.
+#[test]
+fn every_acp_harness_names_its_tools_with_one_token() {
+    use bboxy450_harness::backend::acp_agent::{reproject_update, tool_identity, tool_kind};
+    use serde_json::json;
+    let heredoc = "cat > ./ATTRIBUTION.md <<'END'\n# Title\n\nbody\nEND";
+    let cases = [
+        // claude-agent-acp: its own tool name rides in _meta
+        (
+            json!({"title":"Terminal","kind":"execute","_meta":{"claudeCode":{"toolName":"Bash"}}}),
+            "Bash",
+            Some("Terminal"),
+        ),
+        (
+            json!({"title":"Read File","kind":"read","_meta":{"claudeCode":{"toolName":"Read"}}}),
+            "Read",
+            Some("Read File"),
+        ),
+        (
+            json!({"title":"bboxy: orient","kind":"other","_meta":{"claudeCode":{"toolName":"mcp__bboxy__orient"}}}),
+            "mcp__bboxy__orient",
+            Some("bboxy: orient"),
+        ),
+        (
+            json!({"title":"mkdir -p /tmp/a && cd /tmp/a","kind":"execute","_meta":{"claudeCode":{"parentToolUseId":"t","toolName":"Bash"}}}),
+            "Bash",
+            Some("mkdir -p /tmp/a && cd /tmp/a"),
+        ),
+        // codex-acp: the command is the title, MCP calls are flagged
+        (
+            json!({"title":heredoc,"kind":"execute","_meta":{"terminal_info":{"cwd":"/","terminal_id":"t"}}}),
+            "shell",
+            Some(heredoc),
+        ),
+        (json!({"title":"pwd","kind":"execute"}), "pwd", None),
+        (
+            json!({"title":"bboxy: python_execute","kind":"execute","_meta":{"is_mcp_tool_call":true}}),
+            "mcp__bboxy__python_execute",
+            Some("bboxy: python_execute"),
+        ),
+        (
+            json!({"title":"mcp.bboxy.orient","kind":"execute","_meta":{"is_mcp_tool_call":true}}),
+            "mcp__bboxy__orient",
+            Some("mcp.bboxy.orient"),
+        ),
+        (
+            json!({"title":"View Image /tmp/a.png","kind":"read"}),
+            "read",
+            Some("View Image /tmp/a.png"),
+        ),
+        (
+            json!({"title":"Guardian Review","kind":"think"}),
+            "think",
+            Some("Guardian Review"),
+        ),
+        (
+            json!({"title":"Start subagent map_review","kind":"other"}),
+            "tool",
+            Some("Start subagent map_review"),
+        ),
+        // opencode and native-shaped titles are already identities
+        (
+            json!({"title":"bboxy_orient","kind":"other"}),
+            "bboxy_orient",
+            None,
+        ),
+        (json!({"title":"","kind":"edit"}), "edit", None),
+        (json!({"kind":"search"}), "search", None),
+    ];
+    for (u, name, title) in cases {
+        let kind = tool_kind(u["kind"].as_str().unwrap_or("other"));
+        let got = tool_identity(&u, &kind);
+        assert_eq!((got.0.as_str(), got.1.as_deref()), (name, title), "{u}");
+        assert!(is_tool_name(&got.0), "{u}");
+        let mut done = u.clone();
+        done["sessionUpdate"] = json!("tool_call_update");
+        done["toolCallId"] = json!("c");
+        done["status"] = json!("completed");
+        let Some(Item::ToolCall {
+            name: n, title: t, ..
+        }) = reproject_update("acp", &done)
+        else {
+            panic!("no tool call for {u}");
+        };
+        assert_eq!((n.as_str(), t.as_deref()), (name, title), "reprojected {u}");
+    }
+    // broken control: the old mapping (title as name) breaks the law
+    assert!(!is_tool_name(heredoc));
+    assert!(!is_tool_name("Read File"));
 }

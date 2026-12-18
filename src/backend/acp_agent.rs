@@ -208,6 +208,7 @@ struct Tool {
     item: ItemId,
     call_id: String,
     name: String,
+    title: Option<String>,
     kind: ToolKind,
     input: String,
     output: Vec<OutputBlock>,
@@ -1283,7 +1284,11 @@ impl AcpAgentActor {
         }
         let r = self.running.as_ref().expect("running turn");
         let silent = r.last_wire_at.elapsed().as_secs() / 60;
-        let open: Vec<&str> = r.tools.values().map(|t| t.name.as_str()).collect();
+        let open: Vec<&str> = r
+            .tools
+            .values()
+            .map(|t| t.title.as_deref().unwrap_or(&t.name))
+            .collect();
         let text = if open.is_empty() {
             format!(
                 "The agent sent nothing for {silent} min; interrupting the turn so the seat can continue."
@@ -3107,12 +3112,7 @@ impl AcpAgentActor {
         let fresh = !r.tools.contains_key(&id);
         if fresh {
             let kind = tool_kind(u.get("kind").and_then(Value::as_str).unwrap_or("other"));
-            let name = u
-                .get("title")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("tool")
-                .to_owned();
+            let (name, title) = tool_identity(u, &kind);
             r.tools.insert(
                 id.clone(),
                 Tool {
@@ -3123,6 +3123,7 @@ impl AcpAgentActor {
                         id.clone()
                     },
                     name,
+                    title,
                     kind,
                     input: String::new(),
                     output: vec![],
@@ -3132,6 +3133,14 @@ impl AcpAgentActor {
             );
         }
         let t = r.tools.get_mut(&id).expect("tool");
+        // A later title (Codex's command, Claude's file path) is display text.
+        if let Some(title) = u
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty() && *s != t.name)
+        {
+            t.title = Some(title.to_owned());
+        }
         if let Some(raw) = u.get("rawOutput") {
             t.raw_output = Some(raw.clone());
         }
@@ -3169,7 +3178,7 @@ impl AcpAgentActor {
         let item = t.item;
         if fresh {
             let head = Item::ToolCall {
-                title: None,
+                title: t.title.clone(),
                 server: None,
                 raw_output: None,
                 call_id: t.call_id.clone(),
@@ -3259,27 +3268,27 @@ pub fn reproject_update(provider: &str, u: &Value) -> Option<Item> {
                 Some("completed" | "failed")
             ) =>
         {
-            Some(Item::ToolCall {
-                call_id: u.get("toolCallId")?.as_str()?.into(),
-                name: u
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool")
-                    .into(),
-                tool_kind: tool_kind(u.get("kind").and_then(Value::as_str).unwrap_or("other")),
-                title: u.get("title").and_then(Value::as_str).map(str::to_owned),
-                server: None,
-                raw_output: u.get("rawOutput").cloned(),
-                input_raw: u.get("rawInput").map(Value::to_string).unwrap_or_default(),
-                output: u
-                    .get("content")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(output_block)
-                    .collect(),
-                locations: vec![],
-                spill: None,
+            Some({
+                let kind = tool_kind(u.get("kind").and_then(Value::as_str).unwrap_or("other"));
+                let (name, title) = tool_identity(u, &kind);
+                Item::ToolCall {
+                    call_id: u.get("toolCallId")?.as_str()?.into(),
+                    name,
+                    tool_kind: kind,
+                    title,
+                    server: None,
+                    raw_output: u.get("rawOutput").cloned(),
+                    input_raw: u.get("rawInput").map(Value::to_string).unwrap_or_default(),
+                    output: u
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(output_block)
+                        .collect(),
+                    locations: vec![],
+                    spill: None,
+                }
             })
         }
         _ => None,
@@ -3490,6 +3499,40 @@ pub fn tool_kind(k: &str) -> ToolKind {
         _ => ToolKind::Other,
     }
 }
+/// ACP gives a call a human title; the IR's `name` is its identity
+/// ([`crate::protocol::is_tool_name`]). Identity, in order: the agent's own tool
+/// name (claude-agent-acp `_meta.claudeCode.toolName`), the MCP address of a
+/// Codex MCP call (`bboxy: orient` → `mcp__bboxy__orient`), a title that is
+/// already one token, else the kind's word. Any other title stays as `title`.
+pub fn tool_identity(u: &Value, kind: &ToolKind) -> (String, Option<String>) {
+    let title = u
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let meta = u.get("_meta");
+    let own = meta
+        .and_then(|m| m.pointer("/claudeCode/toolName"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let mcp = || {
+        let flagged = meta
+            .and_then(|m| m.get("is_mcp_tool_call"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        let t = title.filter(|_| flagged)?;
+        let (server, tool) = t
+            .split_once(": ")
+            .or_else(|| t.strip_prefix("mcp.")?.split_once('.'))?;
+        Some(format!("mcp__{server}__{tool}"))
+    };
+    let name = [own, mcp(), title.map(str::to_owned)]
+        .into_iter()
+        .flatten()
+        .find(|n| crate::protocol::is_tool_name(n))
+        .unwrap_or_else(|| kind.word().to_owned());
+    let title = title.filter(|t| *t != name).map(str::to_owned);
+    (name, title)
+}
 /// claude-agent-acp closes a streamed tool_use that Claude dropped before it
 /// ran as `failed` for a v1 client (its renderer's `unfinished`, `ran: false`).
 /// Nothing failed: it is a stopped call, not an error card.
@@ -3513,7 +3556,7 @@ fn tool_body(t: Tool, empty: &str) -> Item {
         t.output
     };
     Item::ToolCall {
-        title: None,
+        title: t.title,
         server: None,
         raw_output: t.raw_output,
         call_id: t.call_id,

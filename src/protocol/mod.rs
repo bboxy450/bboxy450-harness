@@ -882,6 +882,30 @@ pub enum ToolKind {
     #[serde(untagged)]
     Unknown(Value),
 }
+impl ToolKind {
+    /// The identity a call gets when its backend names it only in prose.
+    pub fn word(&self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Edit => "edit",
+            Self::Delete => "delete",
+            Self::Move => "move",
+            Self::Search => "search",
+            Self::Execute => "shell",
+            Self::Think => "think",
+            Self::Fetch => "fetch",
+            Self::Other | Self::Unknown(_) => "tool",
+        }
+    }
+}
+/// `ToolCall.name` is the tool's identity, not display text: one short token
+/// (`Bash`, `read`, `mcp__bboxy__orient`). Prose and commands go in `title`.
+/// Producers hold this; legacy logs written before it may not.
+pub fn is_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().count() <= 128
+        && !name.chars().any(|c| c.is_whitespace() || c.is_control())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Version {

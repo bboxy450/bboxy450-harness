@@ -1371,7 +1371,13 @@ impl Preparer {
         };
         let id = row.id;
         let python = folds.python(model, row);
-        let d = f::describe(name, tool_kind.clone(), input_raw, output, cwd);
+        let mut d = f::describe(name, tool_kind.clone(), input_raw, output, cwd);
+        // A call named only by its kind (`think`, `tool`) reads by its title.
+        if d.target.is_empty()
+            && let Some(t) = title.as_deref().filter(|t| !t.trim().is_empty())
+        {
+            d.target = t.to_owned();
+        }
         let approval = folds.kid(model, &id, ItemKind::Approval);
         let term = folds.kid(model, &id, ItemKind::Terminal);
         let change = folds.kid(model, &id, ItemKind::FileChange);
@@ -1625,6 +1631,7 @@ impl Preparer {
                     && Some(*t) != original_command.as_deref()
                     && *t != name
                     && *t != d.verb
+                    && *t != d.target
             }),
             server.as_deref().filter(|_| python.is_none()),
         ]
