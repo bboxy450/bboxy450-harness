@@ -97,12 +97,20 @@ impl Service {
             .stdin()
             .ok_or_else(|| fault("process_io", "missing child stdin"))?;
         let cancel = run.cancel.clone();
+        // A remote worker watches its stdin: it stays open until the run ends,
+        // and closing it (a cancelled, killed ssh) ends the remote process group.
+        let hold = python && run.record.lock().await.host.is_some();
+        let pipe_cancel = CancellationToken::new();
+        let held = pipe_cancel.clone();
         let input_task = bbt_rt::handle().spawn(async move {
             if let Some(mut input) = input {
                 if python {
                     input.push(b'\n');
                 }
                 tokio::select! {biased;_=cancel.cancelled()=>{},_=stdin.write_all(&input)=>{}}
+            }
+            if hold {
+                held.cancelled().await;
             }
             let _ = stdin.shutdown().await;
         });
@@ -112,7 +120,6 @@ impl Service {
         let stderr = child
             .stderr()
             .ok_or_else(|| fault("process_io", "missing child stderr"))?;
-        let pipe_cancel = CancellationToken::new();
         let pipe = |reader: Box<dyn AsyncRead + Unpin + Send>, stream: &'static str| {
             let s = self.clone();
             let r = run.clone();

@@ -530,7 +530,7 @@ async fn exits_tracebacks_tool_errors_and_argument_errors_say_what_happened() {
         .await;
     assert_eq!(
         unknown["error"]["message"],
-        "unknown argument \"wait\"; python_execute takes source, inputs, timeout_ms, wait_ms, op_id"
+        "unknown argument \"wait\"; python_execute takes source, inputs, timeout_ms, wait_ms, op_id, host"
     );
     rig.close().await;
 }
@@ -3644,5 +3644,205 @@ async fn cron_prompts_arrive_as_wakes_without_stacking_and_persist() {
     let removed = rig.call("cron", json!({"delete":id})).await;
     assert_eq!(removed["jobs"], json!([]), "{removed}");
     assert!(Service::load_cron(&root).await.is_empty());
+    rig.close().await;
+}
+
+/// A private sshd on localhost for `python_execute` `host`: its own host key,
+/// client key, authorized_keys and HOME; no operator account state is read or
+/// written. Its ssh config names it `bboxy450-remote`.
+struct Sshd {
+    dir: tempfile::TempDir,
+    pid: u32,
+}
+impl Sshd {
+    fn start() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        std::fs::create_dir(p.join("home")).unwrap();
+        for key in ["host", "id"] {
+            let made = std::process::Command::new("ssh-keygen")
+                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+                .arg(p.join(key))
+                .status()
+                .unwrap();
+            assert!(made.success());
+        }
+        std::fs::copy(p.join("id.pub"), p.join("authorized_keys")).unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let d = p.display();
+        std::fs::write(
+            p.join("sshd_config"),
+            format!(
+                "Port {port}\nListenAddress 127.0.0.1\nHostKey {d}/host\nAuthorizedKeysFile {d}/authorized_keys\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\nPidFile {d}/sshd.pid\nAllowStreamLocalForwarding yes\nSetEnv HOME={d}/home\n"
+            ),
+        )
+        .unwrap();
+        let user = std::env::var("USER").unwrap();
+        std::fs::write(
+            p.join("ssh_config"),
+            format!(
+                "Host bboxy450-remote\n  HostName 127.0.0.1\n  Port {port}\n  User {user}\n  IdentityFile {d}/id\n  IdentitiesOnly yes\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n  LogLevel ERROR\n"
+            ),
+        )
+        .unwrap();
+        let started = std::process::Command::new("/usr/sbin/sshd")
+            .arg("-f")
+            .arg(p.join("sshd_config"))
+            .arg("-E")
+            .arg(p.join("sshd.log"))
+            .status()
+            .unwrap();
+        assert!(started.success(), "private sshd did not start");
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(std::time::Instant::now() < until, "sshd never listened");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let pid = std::fs::read_to_string(p.join("sshd.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: nextest runs each test in its own process; nothing else reads it.
+        unsafe { std::env::set_var("BBOXY450_SSH_CONFIG", p.join("ssh_config")) };
+        Self { dir, pid }
+    }
+    fn home(&self) -> std::path::PathBuf {
+        self.dir.path().join("home")
+    }
+}
+impl Drop for Sshd {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("ssh")
+            .arg("-F")
+            .arg(self.dir.path().join("ssh_config"))
+            .args([
+                "-o",
+                "ControlPath=/tmp/bboxy450-ssh-%C",
+                "-O",
+                "exit",
+                "bboxy450-remote",
+            ])
+            .output();
+        let _ = std::process::Command::new("kill")
+            .arg(self.pid.to_string())
+            .status();
+    }
+}
+
+// `python_execute` with `host` runs the same program on that machine over ssh:
+// its environment and commands are the remote's, its nested tool calls come back
+// to this runtime, a second run rides the persistent master, and a cancel leaves
+// nothing running there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_runs_the_same_program_on_that_machine_over_ssh() {
+    let sshd = Sshd::start();
+    let rig = Rig::start().await;
+    let home = sshd.home();
+    let remote = |source: &str| json!({"source": source, "host": "bboxy450-remote"});
+    let first = rig
+        .call(
+            "python_execute",
+            remote("import os\nstore['seen'] = 1\n{'home': os.path.expanduser('~'), 'ssh': os.environ.get('SSH_CONNECTION'), 'sh': sh('echo $SSH_CONNECTION').out.strip(), 'echo': tools.a.echo(payload={'x': 1})['arguments']['payload']}"),
+        )
+        .await;
+    assert_eq!(first["status"], "completed", "{first}");
+    assert_eq!(first["host"], "bboxy450-remote", "{first}");
+    let result = &first["result"];
+    assert_eq!(result["home"], home.to_string_lossy().as_ref(), "{first}");
+    assert!(
+        result["ssh"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("127.0.0.1 ")),
+        "{first}"
+    );
+    assert_eq!(
+        result["sh"], result["ssh"],
+        "sh runs on the remote: {first}"
+    );
+    assert_eq!(
+        result["echo"],
+        json!({"x": 1}),
+        "nested MCP over the forwarded socket: {first}"
+    );
+    assert!(
+        home.join(".bboxy450/python/state").exists(),
+        "store lives on the remote"
+    );
+    // The master persists: a second run reuses it.
+    let config = sshd.dir.path().join("ssh_config");
+    let check = std::process::Command::new("ssh")
+        .arg("-F")
+        .arg(&config)
+        .args([
+            "-o",
+            "ControlPath=/tmp/bboxy450-ssh-%C",
+            "-O",
+            "check",
+            "bboxy450-remote",
+        ])
+        .output()
+        .unwrap();
+    assert!(check.status.success(), "persistent master: {check:?}");
+    let failed = rig.call("python_execute", remote("1/0")).await;
+    assert_eq!(failed["status"], "failed", "{failed}");
+    assert!(
+        failed["output"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("ZeroDivisionError"),
+        "{failed}"
+    );
+    // Cancel: the remote worker and its children die with the local ssh.
+    let marker = sshd.dir.path().join("pid");
+    let handle = rig
+        .call(
+            "python_execute",
+            json!({"source": format!("import os, time, subprocess\nchild = subprocess.Popen(['sleep', '60'])\nopen({:?}, 'w').write(f'{{os.getpid()}} {{child.pid}}')\ntime.sleep(60)", marker.display().to_string()), "host": "bboxy450-remote", "wait_ms": 0}),
+        )
+        .await;
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    while !marker.exists() {
+        assert!(
+            std::time::Instant::now() < until,
+            "remote run never started: {handle}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let pids: Vec<i32> = std::fs::read_to_string(&marker)
+        .unwrap()
+        .split_whitespace()
+        .map(|p| p.parse().unwrap())
+        .collect();
+    let stop = rig
+        .call(
+            "python_execution_cancel",
+            json!({"execution_id": handle["execution_id"]}),
+        )
+        .await;
+    assert!(stop["cancel_requested"] == true, "{stop}");
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    for pid in pids {
+        // SAFETY: signal 0 only probes whether the exact remote PID still exists.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(
+                std::time::Instant::now() < until,
+                "remote pid {pid} outlived the cancel"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    // A host is a destination, never an ssh option.
+    let refused = rig
+        .call(
+            "python_execute",
+            json!({"source": "1", "host": "-oProxyCommand=x"}),
+        )
+        .await;
+    assert_eq!(refused["error"]["code"], "invalid_arguments", "{refused}");
     rig.close().await;
 }

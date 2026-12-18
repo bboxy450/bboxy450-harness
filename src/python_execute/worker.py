@@ -33,6 +33,25 @@ _execution = _launch["execution_id"]
 _secret = _launch["callback_token"]
 _max_frame = 8 * 1024 * 1024
 _UNSET = object()
+# A remote run (python_execute host=...) arrived over ssh. It owns its process
+# group; when the local ssh goes away its stdin closes and the group goes too.
+_remote = _launch.get("remote")
+if _remote:
+    import signal
+    import threading
+    try:
+        os.setpgid(0, 0)
+    except OSError:
+        pass  # already a session leader, so already its own group
+
+    def _orphan_guard():
+        try:
+            sys.stdin.read()
+        finally:
+            os.killpg(0, signal.SIGKILL)
+
+    threading.Thread(target=_orphan_guard, daemon=True).start()
+    __import__("atexit").register(lambda: os.path.exists(_address) and os.unlink(_address))
 
 
 class ToolError(RuntimeError):
@@ -107,7 +126,32 @@ def _ready(value):
     return Text(value if isinstance(value, str) else json.dumps(value))
 
 
+def _here(method, arguments):
+    """A remote run's commands run where it runs, in its process group, with
+    the result shape the local runtime returns."""
+    if method == "available":
+        return {"name": arguments["name"], "path": shutil.which(arguments["name"])}
+    import subprocess
+    raw = arguments.get("input_base64")
+    timeout = arguments.get("timeout_ms")
+    try:
+        done = subprocess.run(arguments["argv"], cwd=arguments.get("cwd"), capture_output=True,
+                              input=base64.b64decode(raw) if raw else b"",
+                              timeout=timeout / 1000 if timeout else None)
+        code, out, err = done.returncode, done.stdout, done.stderr
+    except subprocess.TimeoutExpired as late:
+        code, out, err = -9, late.stdout or b"", late.stderr or b""
+    except OSError as error:
+        code, out, err = 127, b"", str(error).encode()
+    return {"process_id": None, "cwd": arguments.get("cwd"), "host": _remote,
+            "exit_code": code if code >= 0 else None, "signal": -code if code < 0 else None,
+            "stdout": out.decode(errors="replace"), "stderr": err.decode(errors="replace"),
+            "stdout_base64": base64.b64encode(out).decode(), "stderr_base64": base64.b64encode(err).decode()}
+
+
 def _rpc_sync(method, arguments):
+    if _remote and method in ("command", "available"):
+        return _here(method, arguments)
     request = {"jsonrpc": "2.0", "id": 1, "method": "python/callback", "params": {
         "execution_id": _execution, "token": _secret,
         "method": method, "arguments": arguments,
@@ -2687,7 +2731,7 @@ tools = mcp
 bboxy = Server("bboxy")
 commands = Commands()
 fs = Files()
-store = Store(_launch["state"])
+store = Store(os.path.expanduser(_launch["state"]))
 den = Den()
 sql = Sql(os.path.dirname(os.path.dirname(os.path.dirname(_launch["state"]))), _launch["context"],
           os.path.basename(os.path.dirname(os.path.dirname(_launch["state"]))))

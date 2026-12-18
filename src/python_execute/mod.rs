@@ -11,6 +11,7 @@
 //! uses owned full CPython and existing rmcp clients; no upstream code is copied.
 mod cron;
 mod process;
+mod remote;
 mod server;
 mod wake;
 pub(crate) use wake::Completion;
@@ -195,6 +196,9 @@ struct Record {
     /// `focus` and `attention`, at most every two minutes (worker `_remind`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reminder: Option<Value>,
+    /// The machine the run executes on (`python_execute` `host`); none is here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host: Option<String>,
 }
 struct Run {
     source: Arc<str>,
@@ -450,6 +454,7 @@ impl Service {
                         children: vec![],
                         stored: vec![],
                         reminder: None,
+                        host: None,
                         edits: vec![],
                         duration_ms: None,
                         wake_pending: false,
@@ -571,13 +576,23 @@ impl Service {
                 "timeout_ms must be 10..86400000 (24 hours)",
             ));
         }
+        let host = match args.get("host") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(host)) if remote::valid(host) => Some(host.clone()),
+            Some(_) => {
+                return Err(fault(
+                    "invalid_arguments",
+                    "host is an ssh destination: name, user@name or an ssh config alias",
+                ));
+            }
+        };
         let execution = if args.get("op_id").is_some() {
             id(&args, "op_id")?
         } else {
             Ulid::new()
         };
         let request_digest = digest(
-            &json!({"source":source.as_ref(),"inputs":args.get("inputs").cloned().unwrap_or_else(||json!({})),"timeout_ms":timeout,"context":context}),
+            &json!({"source":source.as_ref(),"inputs":args.get("inputs").cloned().unwrap_or_else(||json!({})),"timeout_ms":timeout,"context":context,"host":host}),
         );
         if let Ok(old) = self.get_record(execution).await {
             if old.request_digest != request_digest {
@@ -616,6 +631,7 @@ impl Service {
                 children: vec![],
                 stored: vec![],
                 reminder: None,
+                host: host.clone(),
                 edits: vec![],
                 duration_ms: None,
                 wake_pending: false,
@@ -751,7 +767,7 @@ impl Service {
         }
         let running = wake::running(&record.status);
         if detail {
-            return json!({"execution_id":record.execution_id,"status":record.status,"cwd":record.cwd,
+            return json!({"execution_id":record.execution_id,"status":record.status,"cwd":record.cwd,"host":record.host,
             "context":record.context,"pid":record.pid,"exit_code":record.exit_code,"signal":record.signal,
             "output":record.output.get(offset..end).unwrap_or_default(),"next_cursor":(end<record.output.len() || running).then(||end.to_string()),
             "omitted_bytes":record.omitted_bytes,"emitted":record.emitted,"displayed":record.displayed,"stored":record.stored,"reminder":record.reminder,"edits":record.edits,"duration_ms":record.duration_ms,"children":record.children.iter().map(|c|json!({"id":c.id,"sequence":c.sequence,"kind":c.kind,"label":c.label,"server":c.server,"tool":c.tool,"arguments_digest":c.arguments_digest,"server_generation":c.server_generation,"schema_digest":c.schema_digest,"status":c.status,"result_cursor":format!("child:{}:0",c.sequence)})).collect::<Vec<_>>(),
@@ -759,6 +775,9 @@ impl Service {
             "failure":record.error,"hints":record.error.as_ref().and_then(|failure|failure.get("hints")).cloned().unwrap_or_else(||json!([])),"retry_script":false});
         }
         let mut lean = json!({"execution_id":record.execution_id,"status":record.status});
+        if let Some(host) = &record.host {
+            lean["host"] = json!(host);
+        }
         if !record.displayed.is_empty() {
             lean["displayed"] = json!(record.displayed);
         }
@@ -873,7 +892,7 @@ impl Service {
     ) -> Value {
         let started = tokio::time::Instant::now();
         let allowed: &[&str] = match name {
-            "python_execute" => &["source", "inputs", "timeout_ms", "wait_ms", "op_id"],
+            "python_execute" => &["source", "inputs", "timeout_ms", "wait_ms", "op_id", "host"],
             "python_execution_get" => &["execution_id", "cursor", "wait_ms", "detail"],
             "python_execution_cancel" => &["execution_id", "op_id"],
             "python_execute_orient" => &[],
@@ -1266,28 +1285,51 @@ impl Service {
                 "cannot persist context before starting Python",
             )
         })?;
-        let (program, chart_export_unavailable) = Self::interpreter(&context).await;
-        let program = program.ok_or_else(|| {
-            fault(
-                "python_unavailable",
-                "Python 3 is not available in the harness PATH",
-            )
-        })?;
-        let launch = json!({"socket":self.0.endpoint.socket(),"execution_id":run.record.lock().await.execution_id,"callback_token":run.token,"source":run.source.as_ref(),"inputs":inputs,"context":context,"chart_export_unavailable":chart_export_unavailable,"state":self.0.root.join("state"),"harness":harness_binary()});
-        let mut command = tokio::process::Command::new(program);
-        command.args(["-I", "-u", "-c", include_str!("worker.py")]);
-        let output = self
-            .capture(
-                run,
-                command,
-                cwd,
-                Some(
+        let (execution, host) = {
+            let record = run.record.lock().await;
+            (record.execution_id, record.host.clone())
+        };
+        let (command, launch) = match &host {
+            // The same worker on another machine; its callbacks come back over ssh.
+            Some(host) => {
+                remote::connect(host).await.map_err(|e| {
+                    fault(
+                        "host_unavailable",
+                        &self
+                            .0
+                            .redactor
+                            .scrub(&format!("cannot reach {host} over ssh: {e}")),
+                    )
+                })?;
+                let local = self.0.endpoint.socket();
+                let launch = json!({"socket":remote::socket(execution),"execution_id":execution,"callback_token":run.token,"source":run.source.as_ref(),"inputs":inputs,"context":context,"chart_export_unavailable":"charts export only on the local machine","state":"~/.bboxy450/python/state","harness":null,"remote":host});
+                let launch = serde_json::to_vec(&launch)
+                    .map_err(|_| fault("invalid_arguments", "Python inputs are not JSON"))?;
+                (
+                    remote::worker(host, execution, &local.to_string_lossy()),
+                    remote::payload(include_str!("worker.py"), &launch),
+                )
+            }
+            None => {
+                let (program, chart_export_unavailable) = Self::interpreter(&context).await;
+                let program = program.ok_or_else(|| {
+                    fault(
+                        "python_unavailable",
+                        "Python 3 is not available in the harness PATH",
+                    )
+                })?;
+                let launch = json!({"socket":self.0.endpoint.socket(),"execution_id":execution,"callback_token":run.token,"source":run.source.as_ref(),"inputs":inputs,"context":context,"chart_export_unavailable":chart_export_unavailable,"state":self.0.root.join("state"),"harness":harness_binary()});
+                let mut command = tokio::process::Command::new(program);
+                command.args(["-I", "-u", "-c", include_str!("worker.py")]);
+                (
+                    command,
                     serde_json::to_vec(&launch)
                         .map_err(|_| fault("invalid_arguments", "Python inputs are not JSON"))?,
-                ),
-                timeout,
-                true,
-            )
+                )
+            }
+        };
+        let output = self
+            .capture(run, command, cwd, Some(launch), timeout, true)
             .await?;
         // Keep the actual process outcome in this private record even while logic
         // reconnects. get and completion each fence publication against native context.
