@@ -2965,6 +2965,22 @@ fn render_input(
             vec![fixed(named("composer/send/visual", send))],
         );
     }
+    // The phone's attach button sits left of the microphone; the phone host paints it.
+    if cfg!(target_os = "ios") {
+        tools.push(c::Item {
+            element: named(
+                "composer/clip",
+                frame(
+                    Frame {
+                        padding: [13., 0., 13., 0.],
+                        ..Default::default()
+                    },
+                    vec![],
+                ),
+            ),
+            extent: c::Extent::Fixed(44.),
+        });
+    }
     // Hosts paint the live meter here without rebuilding the text layout.
     if cfg!(any(target_os = "ios", target_os = "macos")) {
         tools.push(c::Item {

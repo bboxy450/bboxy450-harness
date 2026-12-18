@@ -17,6 +17,12 @@ pub const MAX_FILE_BYTES: usize = 64 * 1024;
 pub enum Intake {
     Png(Vec<u8>),
     Files(Vec<PathBuf>),
+    /// A file already saved on this machine by another device (a phone upload):
+    /// linked by path, exactly as a file of any format is linked on the desktop.
+    Remote {
+        path: PathBuf,
+        bytes: u64,
+    },
     /// A fixed native converter supplied by the host, executed on the intake worker.
     EncodedImage {
         bytes: Vec<u8>,
@@ -226,7 +232,7 @@ fn private(path: &Path) -> bool {
 }
 /// A file of any format that is not inlined: the message carries its path and
 /// the agent reads it with its own tools.
-fn linked(path: &Path, bytes: u64) -> Attachment {
+pub fn linked(path: &Path, bytes: u64) -> Attachment {
     let label = path.file_name().map_or_else(
         || path.display().to_string(),
         |n| n.to_string_lossy().into(),

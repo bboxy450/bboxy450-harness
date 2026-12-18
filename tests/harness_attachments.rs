@@ -464,6 +464,40 @@ async fn concurrent_pastes_and_later_messages_do_not_wait_for_a_busy_turn() {
 }
 
 #[tokio::test]
+async fn a_phone_upload_is_linked_by_path_like_a_desktop_file() {
+    let mut f = Fixture::new(true, false).await;
+    let path = f.temp.path().join("phone").join("report.pdf");
+    f.view.intake(
+        Intake::Remote {
+            path: path.clone(),
+            bytes: 2048,
+        },
+        &f.bridge,
+    );
+    f.wait(|f| f.view.attachment_count() == 1).await;
+    f.send();
+    f.wait(|f| f.calls().iter().any(|c| c["method"] == "session/prompt"))
+        .await;
+    let calls = f.calls();
+    let prompt = calls
+        .iter()
+        .find(|c| c["method"] == "session/prompt")
+        .unwrap();
+    let blocks = prompt["params"]["prompt"].as_array().unwrap();
+    let expected = format!(
+        "Attached file: {}\n(2048 bytes, not inlined: open it from that path.)",
+        path.display()
+    );
+    assert!(
+        blocks
+            .iter()
+            .any(|b| b["text"].as_str() == Some(expected.as_str())),
+        "{blocks:?}"
+    );
+    f.close().await;
+}
+
+#[tokio::test]
 async fn attached_content_does_not_become_a_profile_or_launcher_command() {
     let mut f = Fixture::new(true, false).await;
     let session = f.gateway.session();
