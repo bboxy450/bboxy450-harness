@@ -1124,8 +1124,8 @@ pub fn injected_turn(text: &str) -> Option<Injected<'_>> {
     })
 }
 /// A completion wake in one plain line: how the run ended and, when it is not a clean
-/// exit, its exit code or error. Ids, tails and nulls stay in the record, which the
-/// bubble keeps behind its source toggle (operator, 2026-12-17: "too much technical noise").
+/// exit, its exit code or error. Ids, tails, focus and attention stay in the record,
+/// folded under the bubble's chevron (operator, 2026-12-17: "too much technical noise").
 pub fn wake_line(record: &serde_json::Value) -> String {
     let status = record["status"].as_str().unwrap_or("finished");
     let exit = record["exit_code"]
@@ -1149,8 +1149,8 @@ pub fn wake_line(record: &serde_json::Value) -> String {
     }
     line
 }
-/// Whether an injected turn's record draws in the bubble. A wake's record is
-/// bookkeeping for the agent; the operator sees its one line.
+/// Whether an injected turn's record draws open in the bubble. A wake's record is
+/// bookkeeping for the agent: the operator sees its one line and taps to open it.
 pub fn shows_record(caption: &str) -> bool {
     caption != "WAKE"
 }

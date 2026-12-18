@@ -2717,15 +2717,16 @@ async def _main():
 REMIND_EVERY = 120
 
 
-def _remind(now=None):
-    """Every REMIND_EVERY seconds at most, the run's result carries this seat's
+def _remind(now=None, force=False):
+    """Every REMIND_EVERY seconds at most (always when `force`: a completion wake
+    is armed and will carry the reminder to the model), the run's result carries this seat's
     `focus` and `attention` as two short fields, so the goal stays in the model's
     visible context while it works and costs nothing while it is idle (operator,
     2026-12-17). The marker is a file in the session store; nothing is a wake."""
     now = time.time() if now is None else now
     marker = os.path.join(store._directory, ".reminded")
     try:
-        if now - os.stat(marker).st_mtime < REMIND_EVERY:
+        if not force and now - os.stat(marker).st_mtime < REMIND_EVERY:
             return None
     except FileNotFoundError:
         pass
@@ -2777,7 +2778,7 @@ try:
         asyncio.run(_main())
     finally:
         try:
-            _remind()
+            _remind(force=_rpc_sync("wake_armed", {}) is True)
         except BaseException:
             pass
 except SystemExit as stop:

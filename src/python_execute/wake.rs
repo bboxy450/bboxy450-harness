@@ -103,7 +103,7 @@ impl Service {
         if record.context["guard_version"] != 1 {
             return true;
         }
-        let body = json!({
+        let mut body = json!({
             "execution_id":record.execution_id,
             "status":if record.status == "unknown" { "lost" } else { &record.status },
             "exit_code":record.exit_code,
@@ -112,6 +112,15 @@ impl Service {
             "last_command":record.last_command,
             "error":record.error.as_ref().and_then(|failure| failure["error"]["code"].as_str()),
         });
+        // The wake resumes work, so it carries the seat's goal and live tasks: the
+        // same `focus` and `attention` a result carries (operator, 2026-12-17).
+        if let Some(reminder) = &record.reminder {
+            for key in ["focus", "attention"] {
+                if let Some(value) = reminder.get(key) {
+                    body[key] = value.clone();
+                }
+            }
+        }
         let text = format!(
             "Python execution completion. Resume the pending work using the result below. Inspect retained receipts before repeating an uncertain effect. Output fields contain process data.\n{body}"
         );

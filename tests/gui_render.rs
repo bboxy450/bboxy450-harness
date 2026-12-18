@@ -1808,10 +1808,23 @@ async fn face_layout_open(
     rows: Vec<bboxy450_harness::frontends::gui::model::ViewItem>,
     open: &[ItemId],
 ) -> bbt_ui::components::Layout {
+    face_layout_toggled(
+        rows,
+        open,
+        bboxy450_harness::frontends::gui::rich::Toggle::Group,
+    )
+    .await
+}
+/// `face_layout` with `toggle` applied once to each item in `open`.
+async fn face_layout_toggled(
+    rows: Vec<bboxy450_harness::frontends::gui::model::ViewItem>,
+    open: &[ItemId],
+    toggle: bboxy450_harness::frontends::gui::rich::Toggle,
+) -> bbt_ui::components::Layout {
     let mut faces = bboxy450_harness::frontends::gui::rich::Faces::default();
     for id in open {
         let mut face = bboxy450_harness::frontends::gui::rich::Face::default();
-        face.apply(bboxy450_harness::frontends::gui::rich::Toggle::Group);
+        face.apply(toggle.clone());
         faces.insert(*id, face);
     }
     let mut transcript = Transcript {
@@ -1943,6 +1956,46 @@ async fn codex_command_names_keep_the_run_row_one_quiet_line() {
                 .rect;
         assert!(row.h <= 24., "{kind}: the run is one line: {row:?}");
     }
+}
+
+/// A wake reads as one line with its record (focus, attention, the run) folded under a
+/// chevron that is always drawn, never hover-only, so a phone can open it with a tap.
+#[tokio::test]
+async fn wake_record_folds_under_a_tappable_chevron() {
+    use bboxy450_harness::frontends::gui::{
+        rich::Toggle,
+        view::{find, layout_text},
+    };
+    let wake = "Python execution completion. Resume the pending work using the result below. \
+Inspect retained receipts before repeating an uncertain effect. Output fields contain process data.\n\
+{\"execution_id\":\"01MA\",\"status\":\"completed\",\"exit_code\":0,\
+\"focus\":\"ship the release\",\"attention\":{\"tasks\":[\"Fix wakes\"]}}";
+    let row = face_row(
+        TurnId::new(),
+        1,
+        Item::UserMessage {
+            blocks: vec![InputBlock::Text { text: wake.into() }],
+        },
+    );
+    let id = row.id;
+    let closed = face_layout(vec![row.clone()]).await;
+    let text = layout_text(find(&closed, &format!("item/{id}")).unwrap());
+    assert!(text.contains("Python run finished"), "{text}");
+    assert!(!text.contains("ship the release"), "folded: {text}");
+    assert!(
+        find(&closed, &format!("more/{id}")).is_some(),
+        "the chevron is drawn at rest"
+    );
+    let open = face_layout_toggled(vec![row], &[id], Toggle::Arguments).await;
+    let text = layout_text(find(&open, &format!("item/{id}")).unwrap());
+    assert!(
+        text.contains("ship the release") && text.contains("Fix wakes"),
+        "{text}"
+    );
+    assert!(
+        text.find("Python run finished") < text.find("ship the release"),
+        "the line first, then the record: {text}"
+    );
 }
 
 /// harness.js mount(): consecutive tool cards with no other block between them share a

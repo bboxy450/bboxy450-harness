@@ -2590,6 +2590,41 @@ async fn running_python_wakes_report_progress_without_consuming_completion() {
     rig.close().await;
 }
 
+// A completion wake resumes work, so it carries the focus even when a result
+// showed it a moment ago: the two-minute throttle never hides it from a wake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn completion_wake_carries_focus_despite_the_throttle() {
+    let (wake, mut inbox) = mpsc::channel(1);
+    let rig = Rig::start_with_completion(
+        tempfile::tempdir().unwrap(),
+        SessionId::new(),
+        true,
+        Some(wake),
+    )
+    .await;
+    let shown = rig.run("focus.set('ship the release')").await;
+    assert_eq!(shown["reminder"]["focus"], "ship the release", "{shown}");
+    let handle = rig
+        .call(
+            "python_execute",
+            json!({"source":"import time; time.sleep(1)", "wait_ms":0}),
+        )
+        .await;
+    assert_eq!(handle["completion_wake"], "pending", "{handle}");
+    let done = tokio::time::timeout(Duration::from_secs(10), inbox.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let [crate::protocol::InputBlock::Text { text }] = done.blocks.as_slice() else {
+        panic!("one completion message")
+    };
+    let record: Value = serde_json::from_str(text.split_once('\n').unwrap().1).unwrap();
+    assert_eq!(record["status"], "completed", "{text}");
+    assert_eq!(record["focus"], "ship the release", "{text}");
+    done.settled.send(true).unwrap();
+    rig.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn python_run_completion_wakes_recovered_loss_once() {
     let (wake, mut inbox) = mpsc::channel(1);
