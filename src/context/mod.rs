@@ -34,6 +34,20 @@ pub fn clipped_through(log: &[Envelope]) -> Seq {
         .max()
         .unwrap_or(Seq(0))
 }
+/// Where the replayed history was last rewritten: the latest trim or summary item.
+pub fn rewritten_at(log: &[Envelope]) -> Seq {
+    log.iter()
+        .filter_map(|e| match e.event {
+            Event::ItemCompleted {
+                status: ItemStatus::Completed,
+                body: Item::ContextTrim { .. } | Item::Compaction { .. },
+                ..
+            } => e.seq,
+            _ => None,
+        })
+        .max()
+        .unwrap_or(Seq(0))
+}
 pub fn clip_output(text: &str) -> String {
     if text.len() <= 2048 {
         return text.into();
@@ -48,6 +62,7 @@ pub fn clip_output(text: &str) -> String {
 pub fn reduced(log: &[Envelope]) -> Vec<Envelope> {
     let replaced = latest(log).map(|(_, s)| s).unwrap_or(Seq(0));
     let clipped = clipped_through(log);
+    let rewritten = rewritten_at(log);
     let starts: std::collections::BTreeMap<_, _> = log
         .iter()
         .filter_map(|e| match e.event {
@@ -64,6 +79,19 @@ pub fn reduced(log: &[Envelope]) -> Vec<Envelope> {
             };
             if let Some(item) = item
                 && starts.get(&item).is_some_and(|s| *s <= replaced)
+            {
+                return None;
+            }
+            // A provider signs its reasoning against the conversation before it
+            // (Anthropic refuses a thinking block replayed after other history, HTTP 400).
+            // A trim or summary rewrites that history, in the middle of a turn too, so
+            // reasoning recorded before the latest one is never replayed.
+            if let Event::ItemCompleted {
+                item,
+                body: Item::Reasoning { .. },
+                ..
+            } = &e.event
+                && starts.get(item).is_some_and(|s| *s <= rewritten)
             {
                 return None;
             }

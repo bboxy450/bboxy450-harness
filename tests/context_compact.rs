@@ -215,3 +215,73 @@ async fn compact_replays_summary_once_and_rejects_an_unchanged_window() {
                 ))
     );
 }
+
+use serde_json::json;
+fn line(seq: u64, event: serde_json::Value) -> Envelope {
+    serde_json::from_value(
+        json!({"at":seq,"cause":null,"epoch":1,"event":event,"seq":seq,
+        "session":"00000000000000000000000001","ts_ms":seq,"v":{"major":1,"minor":0}}),
+    )
+    .unwrap()
+}
+/// One round of a running turn: signed reasoning, then the call it made.
+fn round(seq: u64, n: u64) -> Vec<Envelope> {
+    let turn = format!("{:026}", 9);
+    let thought = format!("{:026}", 100 + n);
+    let call = format!("{:026}", 200 + n);
+    let id = format!("call-{n}");
+    vec![
+        line(
+            seq,
+            json!({"type":"item_started","turn":turn,"item":thought,"kind":"reasoning","parent":null,"head":null}),
+        ),
+        line(
+            seq + 1,
+            json!({"type":"item_started","turn":turn,"item":call,"kind":"tool_call","parent":null,"head":null}),
+        ),
+        line(
+            seq + 2,
+            json!({"type":"item_completed","item":thought,"status":{"status":"completed"},"body":{"kind":"reasoning","summary":"","raw":null,
+            "provider_opaque":{"provider":"anthropic","form":"native","data":{"anthropic_content":[{"type":"thinking","thinking":"","signature":"signed"}]}}}}),
+        ),
+        line(
+            seq + 3,
+            json!({"type":"item_completed","item":call,"status":{"status":"completed"},"body":{"kind":"tool_call","call_id":id,"name":"read",
+            "tool_kind":"other","input_raw":"{}","output":[{"type":"text","text":"ok"}],"locations":[],"spill":null}}),
+        ),
+    ]
+}
+fn signed_rounds(log: &[Envelope]) -> Vec<bool> {
+    bboxy450_harness::engine::history::to_wire(&bboxy450_harness::context::reduced(log))
+        .iter()
+        .filter(|m| m["role"] == "assistant")
+        .map(|m| m.get("reasoning_details").is_some())
+        .collect()
+}
+/// Session 01MA4YCTNEJR82HSJ1ZK70XBR9, 2026-12-18: a summary written in the middle of a turn
+/// replayed that turn's signed thinking after different history, and Anthropic refused every
+/// later request with HTTP 400 "The block is bound to a different conversation".
+#[test]
+fn stale_reasoning_is_not_replayed_after_a_mid_turn_rewrite() {
+    let item = format!("{:026}", 300);
+    for body in [
+        json!({"kind":"context_trim","clipped_through":0}),
+        json!({"kind":"compaction","replaced_through":0,
+            "summary":{"sha256":"0".repeat(64),"len":0,"mime":"text/markdown"}}),
+    ] {
+        let mut log = round(1, 1);
+        // Control: without a rewrite both rounds replay their signed reasoning.
+        let mut control = log.clone();
+        control.extend(round(7, 2));
+        assert_eq!(signed_rounds(&control), [true, true]);
+        log.push(line(5, json!({"type":"item_started","turn":null,"item":item,"kind":body["kind"],"parent":null,"head":null})));
+        log.push(line(6, json!({"type":"item_completed","item":item,"status":{"status":"completed"},"body":body})));
+        log.extend(round(7, 2));
+        // The call and its result survive; only the reasoning signed before the rewrite goes.
+        assert_eq!(signed_rounds(&log), [false, true]);
+        bboxy450_harness::engine::history::check_wire(&bboxy450_harness::engine::history::to_wire(
+            &bboxy450_harness::context::reduced(&log),
+        ))
+        .unwrap();
+    }
+}

@@ -264,14 +264,21 @@ impl Folds {
         // receipt block end it.
         let in_loop: std::collections::HashSet<ItemId> =
             f.loops.values().flatten().copied().collect();
+        // A thought between two calls of one turn is a round boundary, not a new step: it
+        // neither ends the run nor shows while the run is one row. The thought before the
+        // run's first call and the one before the answer stay in the transcript.
         let mut run: Vec<ItemId> = vec![];
         let mut run_turn = None;
-        let mut runs: Vec<Vec<ItemId>> = vec![];
-        let flush = |run: &mut Vec<ItemId>, runs: &mut Vec<Vec<ItemId>>| {
+        let mut thoughts: Vec<ItemId> = vec![];
+        let mut between: Vec<ItemId> = vec![];
+        let mut runs: Vec<(Vec<ItemId>, Vec<ItemId>)> = vec![];
+        let flush = |run: &mut Vec<ItemId>,
+                     between: &mut Vec<ItemId>,
+                     runs: &mut Vec<(Vec<ItemId>, Vec<ItemId>)>| {
             if !run.is_empty() {
-                runs.push(std::mem::take(run));
+                runs.push((std::mem::take(run), std::mem::take(between)));
             }
-            run.clear();
+            between.clear();
         };
         for id in &model.order {
             if f.parent.contains_key(id) {
@@ -286,25 +293,35 @@ impl Folds {
                     r.kind,
                     ItemKind::ToolCall | ItemKind::Terminal | ItemKind::FileChange
                 );
+            if r.kind == ItemKind::Reasoning
+                && !in_loop.contains(id)
+                && !run.is_empty()
+                && run_turn == r.turn
+            {
+                thoughts.push(*id);
+                continue;
+            }
             if !(tool && (run.is_empty() || run_turn == r.turn)) {
-                flush(&mut run, &mut runs);
+                flush(&mut run, &mut between, &mut runs);
+                thoughts.clear();
             }
             if tool {
+                between.append(&mut thoughts);
                 run.push(*id);
                 run_turn = r.turn;
             }
         }
-        flush(&mut run, &mut runs);
+        flush(&mut run, &mut between, &mut runs);
         // A run is one row until its caption is toggled open; closed, every call after the
         // first folds into the first, which draws the row instead of its own card.
-        for run in runs {
+        for (run, between) in runs {
             if faces.get(&run[0]).is_some_and(|face| face.group_open) {
                 let n = run.len();
                 for (i, id) in run.iter().enumerate() {
                     f.group.insert(*id, (i, n));
                 }
             } else {
-                for m in &run[1..] {
+                for m in run[1..].iter().chain(&between) {
                     f.parent.insert(*m, run[0]);
                 }
                 f.calls.insert(run[0], run);

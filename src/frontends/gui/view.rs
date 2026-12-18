@@ -4663,6 +4663,82 @@ mod onboarding_markdown_tests {
         );
     }
     #[test]
+    fn tool_group_folds_thoughts_between_calls() {
+        let mut model = Transcript::default();
+        let first = include_str!("../../../tests/fixtures/protocol/all-items.jsonl")
+            .lines()
+            .next()
+            .unwrap();
+        model.apply(&serde_json::from_str::<Envelope>(first).unwrap());
+        let turn = format!("{:026}", 9);
+        let mut seq = 1;
+        let mut push = |model: &mut Transcript, event: serde_json::Value| {
+            seq += 1;
+            let line = serde_json::json!({"at":seq,"cause":null,"epoch":1,"event":event,"seq":seq,"session":"00000000000000000000000001","ts_ms":seq,"v":{"major":1,"minor":0}});
+            model.apply(&serde_json::from_value::<Envelope>(line).unwrap());
+        };
+        push(
+            &mut model,
+            serde_json::json!({"type":"turn_started","turn":turn,"model":"m","origin":{"kind":"user"}}),
+        );
+        let id = |n: usize| format!("{:026}", n);
+        let thought = |model: &mut Transcript,
+                       push: &mut dyn FnMut(&mut Transcript, serde_json::Value),
+                       n: usize| {
+            push(
+                model,
+                serde_json::json!({"type":"item_started","turn":turn,"item":id(n),"kind":"reasoning","parent":null,"head":null}),
+            );
+            push(
+                model,
+                serde_json::json!({"type":"item_completed","item":id(n),"status":{"status":"completed"},"body":{"kind":"reasoning","summary":"","raw":null,"provider_opaque":null}}),
+            );
+        };
+        let call = |model: &mut Transcript,
+                    push: &mut dyn FnMut(&mut Transcript, serde_json::Value),
+                    n: usize| {
+            push(
+                model,
+                serde_json::json!({"type":"item_started","turn":turn,"item":id(n),"kind":"tool_call","parent":null,"head":null}),
+            );
+            push(
+                model,
+                serde_json::json!({"type":"item_completed","item":id(n),"status":{"status":"completed"},"body":{"kind":"tool_call","call_id":id(n),"name":"read","tool_kind":"other","input_raw":"{}","output":[],"locations":[],"spill":null}}),
+            );
+        };
+        // thought, call, thought, call, thought, call, thought, answer
+        for n in [100, 102, 104] {
+            thought(&mut model, &mut push, n);
+            call(&mut model, &mut push, n + 1);
+        }
+        thought(&mut model, &mut push, 106);
+        push(
+            &mut model,
+            serde_json::json!({"type":"item_started","turn":turn,"item":id(107),"kind":"agent_message","parent":null,"head":null}),
+        );
+        push(
+            &mut model,
+            serde_json::json!({"type":"item_completed","item":id(107),"status":{"status":"completed"},"body":{"kind":"agent_message","markdown":"done"}}),
+        );
+        let item = |n: usize| serde_json::from_value::<ItemId>(serde_json::json!(id(n))).unwrap();
+        let folds = super::Folds::of(&model, &Default::default());
+        // one row for the three calls; the two thoughts between them fold into it
+        assert_eq!(folds.calls[&item(101)], [item(101), item(103), item(105)]);
+        for n in [102, 103, 104, 105] {
+            assert_eq!(folds.parent.get(&item(n)), Some(&item(101)), "{n}");
+        }
+        // the thought before the first call and the one before the answer stay
+        for n in [100, 106, 107] {
+            assert!(!folds.parent.contains_key(&item(n)), "{n}");
+        }
+        // open, the run shows its calls on one rail and the thoughts between them in place
+        let mut faces = super::super::rich::Faces::default();
+        faces.entry(item(101)).or_default().group_open = true;
+        let folds = super::Folds::of(&model, &faces);
+        assert_eq!(folds.group[&item(105)], (2, 3));
+        assert!(!folds.parent.contains_key(&item(102)));
+    }
+    #[test]
     fn mcp_startup_notices_fold_into_one_strip_row() {
         let mut model = Transcript::default();
         let first = include_str!("../../../tests/fixtures/protocol/all-items.jsonl")

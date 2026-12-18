@@ -345,7 +345,7 @@ async fn trial(
         }) => match message.as_str() {
             "opaque reasoning contradicts tool history" => Some("snapshot_mismatch"),
             "unpaired tool history" => Some("unpaired"),
-            "provider request refused (HTTP 400)" => Some("http_400"),
+            m if m.starts_with("provider request refused (HTTP 400)") => Some("http_400"),
             _ => Some("other"),
         },
         _ => None,

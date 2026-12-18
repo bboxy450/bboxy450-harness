@@ -114,8 +114,18 @@ impl Http {
                         let status = response.status().as_u16();
                         retry_after = response.headers().get("retry-after")
                             .and_then(|v| v.to_str().ok()).and_then(parse_retry_after);
-                        // The body and reqwest errors can reflect credentials. Never format either.
-                        ProviderError::new(http_class(status, this.format), format!("provider request refused (HTTP {status})"))
+                        // The body and reqwest errors can reflect credentials. Never format either:
+                        // only the provider's own error type and message, and never for an
+                        // authentication failure or when the key appears in them.
+                        let class = http_class(status, this.format);
+                        let detail = if class == ErrorClass::BadRequest && (400..500).contains(&status) {
+                            refusal_detail(&response.bytes().await.unwrap_or_default())
+                                .filter(|d| !d.contains(this.key.expose()))
+                        } else { None };
+                        ProviderError::new(class, match detail {
+                            Some(detail) => format!("provider request refused (HTTP {status}): {detail}"),
+                            None => format!("provider request refused (HTTP {status})"),
+                        })
                     },
                     Err(_) => ProviderError::new(ErrorClass::Transient, "provider connection failed"),
                 };
@@ -143,6 +153,18 @@ impl Http {
 }
 fn cancelled() -> ModelEvent {
     ModelEvent::Failed(ProviderError::new(ErrorClass::Cancelled, "cancelled"))
+}
+/// The provider's stated reason for refusing a request: `error.type: error.message` of the
+/// JSON error body both wire formats use, bounded to 400 characters.
+fn refusal_detail(body: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let error = &value["error"];
+    let message = error["message"].as_str().filter(|m| !m.is_empty())?;
+    let text = match error["type"].as_str() {
+        Some(kind) => format!("{kind}: {message}"),
+        None => message.to_owned(),
+    };
+    Some(text.chars().take(400).collect())
 }
 fn retryable(class: &ErrorClass) -> bool {
     matches!(class, ErrorClass::Transient | ErrorClass::RateLimited)
@@ -178,5 +200,32 @@ impl Parser {
             Self::OpenAi(parser) => parser.end(),
             Self::Anthropic(parser) => parser.end(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn provider_error_detail_is_the_stated_reason_and_nothing_else() {
+        let body = br#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid `signature` in `thinking` block."},"request_id":"req_1"}"#;
+        assert_eq!(
+            refusal_detail(body).unwrap(),
+            "invalid_request_error: messages.1.content.0: Invalid `signature` in `thinking` block."
+        );
+        assert_eq!(
+            refusal_detail(br#"{"error":{"message":"too long"}}"#).unwrap(),
+            "too long"
+        );
+        assert_eq!(
+            refusal_detail(b"<html>proxy page with a token</html>"),
+            None
+        );
+        assert_eq!(refusal_detail(br#"{"error":"flat"}"#), None);
+        let long = format!(r#"{{"error":{{"message":"{}"}}}}"#, "x".repeat(900));
+        assert_eq!(
+            refusal_detail(long.as_bytes()).unwrap().chars().count(),
+            400
+        );
     }
 }
