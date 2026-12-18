@@ -363,9 +363,9 @@ impl TurnRunner {
             )
             .await;
         self.completed(item, ItemStatus::Completed).await;
-        self.ctx
-            .messages
-            .push(json!({"role":"user","content":history::input(&blocks)}));
+        let mut message = json!({"role":"user","content":history::user_content(&blocks)});
+        crate::context::hydrate(std::slice::from_mut(&mut message), &self.ctx.blobs).await;
+        self.ctx.messages.push(message);
     }
     async fn flush_call_usage(&mut self) {
         let Some(usage) = self.usage.take() else {

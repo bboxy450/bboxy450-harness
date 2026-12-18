@@ -35,6 +35,31 @@ pub fn input(blocks: &[InputBlock]) -> Value {
             .join("\n")
     )
 }
+/// A user message on the wire. Text alone stays a string. Each image becomes an
+/// OpenAI-style `image_url` part that names its blob; `context::hydrate` puts the
+/// bytes in before a request leaves, so the log and this function stay synchronous.
+pub fn user_content(blocks: &[InputBlock]) -> Value {
+    if !blocks.iter().any(|b| matches!(b, InputBlock::Image { .. })) {
+        return input(blocks);
+    }
+    let text = input(
+        &blocks
+            .iter()
+            .filter(|b| !matches!(b, InputBlock::Image { .. }))
+            .cloned()
+            .collect::<Vec<_>>(),
+    );
+    let mut parts = vec![];
+    if text.as_str().is_some_and(|t| !t.is_empty()) {
+        parts.push(json!({"type":"text","text":text}));
+    }
+    for block in blocks {
+        if let InputBlock::Image { blob } = block {
+            parts.push(json!({"type":"image_url","image_url":{"url":format!("image blob {}", blob.sha256)},"blob":blob}));
+        }
+    }
+    json!(parts)
+}
 /// The log's completed tool bodies are the single source for provider history.
 /// Start order is retained even if parallel completions arrived in reverse order.
 pub fn to_wire(log: &[Envelope]) -> Vec<WireMessage> {
@@ -85,7 +110,7 @@ pub fn tagged(log: &[Envelope]) -> Vec<(Seq, WireMessage)> {
                 match body {
                     Item::UserMessage { blocks } => {
                         flush(&mut out, &mut assistant, &mut origin, &mut results);
-                        out.push((seq, json!({"role":"user","content":input(blocks)})));
+                        out.push((seq, json!({"role":"user","content":user_content(blocks)})));
                     }
                     Item::AgentMessage { markdown } => {
                         if assistant.get("tool_calls").is_some() {

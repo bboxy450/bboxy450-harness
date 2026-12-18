@@ -1188,3 +1188,48 @@ async fn partial_usage_names_missing_input_and_overflow_is_not_a_fabricated_tota
         }
     }
 }
+
+#[tokio::test]
+async fn an_attached_image_goes_to_anthropic_as_a_base64_image_block() {
+    use bboxy450_harness::{engine::history, protocol::InputBlock, store::Blobs};
+    let dir = tempfile::tempdir().unwrap();
+    let blobs = Blobs {
+        dir: dir.path().to_owned(),
+        redactor: Set::default(),
+    };
+    let png = b"\x89PNG\r\n\x1a\nfixture".to_vec();
+    let blob = blobs.put(png.clone(), "image/png").await.unwrap();
+    let mut gone = blob.clone();
+    gone.sha256 = "0".repeat(64);
+    let blocks = [
+        InputBlock::Text { text: "what is this".into() },
+        InputBlock::Image { blob: blob.clone() },
+        InputBlock::Image { blob: gone.clone() },
+    ];
+    let mut messages = vec![json!({"role":"user","content":history::user_content(&blocks)})];
+    bboxy450_harness::context::hydrate(&mut messages, &blobs).await;
+    let server = sse_server::Server::start(vec![sse_server::ok(fixture("text"))]).await;
+    let mut req = request();
+    req.messages = messages;
+    let events = client(&server)
+        .stream(req, CancellationToken::new())
+        .collect::<Vec<_>>()
+        .await;
+    assert!(!events.iter().any(|e| matches!(e, ModelEvent::Failed(_))), "{events:?}");
+    use base64::Engine;
+    let (_, body) = captured(&server, 0);
+    assert_eq!(
+        body["messages"][0]["content"],
+        json!([
+            {"type":"text","text":"what is this"},
+            {"type":"image","source":{"type":"base64","media_type":"image/png",
+                "data":base64::engine::general_purpose::STANDARD.encode(&png)}},
+            {"type":"text","text":format!("image blob {} ({} bytes, not sent)", gone.sha256, gone.len)},
+        ])
+    );
+    // Text alone is still the plain string every provider already accepts.
+    assert_eq!(
+        history::user_content(&[InputBlock::Text { text: "hi".into() }]),
+        json!("hi")
+    );
+}

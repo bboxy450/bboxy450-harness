@@ -138,5 +138,42 @@ pub async fn replay(log: &[Envelope], blobs: &Blobs) -> std::io::Result<(Vec<Wir
         .collect::<Vec<_>>();
     let prefix = 1 + messages.len() + history::to_wire(&stable).len();
     messages.extend(history::to_wire(&tail));
+    hydrate(&mut messages, blobs).await;
     Ok((messages, prefix))
+}
+/// The largest image sent to a provider: Anthropic refuses one past 5 MB of base64.
+pub const MAX_WIRE_IMAGE_BYTES: u64 = 5 * 1024 * 1024 / 4 * 3;
+/// Put each image part `history::user_content` named into the wire as a data URL.
+/// An image that cannot be read or is too large goes as its name in text, so a
+/// request never fails on an attachment.
+pub async fn hydrate(messages: &mut [WireMessage], blobs: &Blobs) {
+    use base64::Engine;
+    for message in messages {
+        let Some(parts) = message["content"].as_array_mut() else {
+            continue;
+        };
+        for part in parts {
+            let Some(blob) = part
+                .get("blob")
+                .and_then(|b| serde_json::from_value::<BlobRef>(b.clone()).ok())
+            else {
+                continue;
+            };
+            let bytes = match blob.len <= MAX_WIRE_IMAGE_BYTES {
+                true => blobs.get(&blob).await.ok(),
+                false => None,
+            };
+            *part = match bytes {
+                Some(bytes) => serde_json::json!({"type":"image_url","image_url":{"url":format!(
+                    "data:{};base64,{}",
+                    blob.mime,
+                    base64::engine::general_purpose::STANDARD.encode(bytes)
+                )}}),
+                None => serde_json::json!({"type":"text","text":format!(
+                    "image blob {} ({} bytes, not sent)",
+                    blob.sha256, blob.len
+                )}),
+            };
+        }
+    }
 }

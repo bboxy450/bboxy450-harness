@@ -76,7 +76,7 @@ impl Anthropic {
                 continue;
             }
             let (role, blocks) = match role {
-                "user" => ("user", text_blocks(&message["content"])?),
+                "user" => ("user", user_blocks(&message["content"])?),
                 "assistant" => ("assistant", assistant_blocks(&message)?),
                 "tool" => {
                     let id = message["tool_call_id"]
@@ -145,7 +145,7 @@ impl Provider for Anthropic {
     }
     fn caps(&self) -> Caps {
         Caps {
-            images: false,
+            images: true,
             reasoning: true,
             tool_choice: true,
             context_tokens: 200_000,
@@ -193,6 +193,27 @@ fn text_blocks(content: &Value) -> Result<Vec<Value>, ProviderError> {
         }
         _ => Err(bad("unsupported message content")),
     }
+}
+/// User content: text, and images as the data URLs `context::hydrate` wrote.
+fn user_blocks(content: &Value) -> Result<Vec<Value>, ProviderError> {
+    let Value::Array(parts) = content else {
+        return text_blocks(content);
+    };
+    parts
+        .iter()
+        .map(|part| match part["type"].as_str() {
+            Some("text") if part["text"].is_string() => Ok(part.clone()),
+            Some("image_url") => {
+                let url = part["image_url"]["url"].as_str().unwrap_or_default();
+                let (mime, data) = url
+                    .strip_prefix("data:")
+                    .and_then(|u| u.split_once(";base64,"))
+                    .ok_or_else(|| bad("image without data"))?;
+                Ok(json!({"type":"image","source":{"type":"base64","media_type":mime,"data":data}}))
+            }
+            _ => Err(bad("unsupported message content")),
+        })
+        .collect()
 }
 fn assistant_blocks(message: &Value) -> Result<Vec<Value>, ProviderError> {
     let mut blocks = text_blocks(&message["content"])?;
