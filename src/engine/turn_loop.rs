@@ -400,13 +400,7 @@ impl TurnRunner {
         self.finished.lock().unwrap().clear();
         self.text = None;
         self.reasoning = None;
-        let tools = self
-            .ctx
-            .tools
-            .definitions()
-            .iter()
-            .map(|d| d.wire.clone())
-            .collect::<Vec<_>>();
+        let tools = self.ctx.tools.wire();
         let (reply, rx) = oneshot::channel();
         if !send(
             &self.ctx.output,

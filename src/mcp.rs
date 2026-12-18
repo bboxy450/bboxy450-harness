@@ -421,12 +421,6 @@ impl Manager {
                     warnings.push(format!("mcp {}: tool name collision {name}", slot.name));
                     continue;
                 }
-                if bindings.len() >= 128 {
-                    if !warnings.iter().any(|s| s.contains("tool limit 128")) {
-                        warnings.push(format!("mcp {}: tool limit 128", slot.name));
-                    }
-                    break;
-                }
                 let annotations = serde_json::to_value(&tool.annotations).unwrap_or(Value::Null);
                 let read = annotations["readOnlyHint"].as_bool() == Some(true);
                 let trusted = read && slot.config.trust_hints;

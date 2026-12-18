@@ -24,6 +24,12 @@ use std::{
 };
 use tokio::sync::{Mutex, RwLock, Semaphore};
 use tokio_util::sync::CancellationToken;
+/// The built-in that finds MCP tools not loaded into a request.
+pub const TOOL_SEARCH: &str = "tool_search";
+/// The most tools one request carries (the OpenAI-compatible limit).
+pub const WIRE_TOOLS: usize = 128;
+/// MCP tools every request carries, matched by name suffix.
+const CORE_MCP: &[&str] = &["__python_execute", "__python_execute_orient", "__python_execution_get", "__orient"];
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Concurrency {
     ReadOnly,
@@ -40,6 +46,8 @@ pub struct Definition {
 #[derive(Clone)]
 pub struct Registry {
     defs: Arc<Vec<Definition>>,
+    /// MCP tools `tool_search` has found; they join the request from the next round.
+    found: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
     trial: Option<TrialCapability>,
     mcp: Arc<BTreeMap<String, crate::mcp::Binding>>,
     readers: Arc<Semaphore>,
@@ -162,6 +170,7 @@ impl Registry {
         }
         Self {
             defs: Arc::new(defs),
+            found: Arc::default(),
             trial: None,
             mcp: Arc::default(),
             readers: Arc::new(Semaphore::new(4)),
@@ -188,6 +197,18 @@ impl Registry {
         }
         let mut registry = self.clone();
         let mut all = self.defs.as_ref().clone();
+        if !defs.is_empty() {
+            all.push(Definition {
+                wire: ToolDef {
+                    name: TOOL_SEARCH.into(),
+                    description: "Find MCP tools by what they do. Only a few MCP tools are loaded; every other one is found here by words from its name, description or arguments, and joins your tools on your next step. Every MCP tool is also a function inside python_execute.".into(),
+                    parameters: json!({"type":"object","additionalProperties":false,"properties":{"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":20}},"required":["query"]}),
+                },
+                effect: EffectClass::ReadOnly,
+                concurrency: Concurrency::ReadOnly,
+                kind: ToolKind::Search,
+            });
+        }
         all.extend(defs);
         registry.defs = Arc::new(all);
         registry.mcp = Arc::new(bindings);
@@ -195,6 +216,62 @@ impl Registry {
     }
     pub fn definitions(&self) -> &[Definition] {
         &self.defs
+    }
+    /// The tools a request carries: built-ins, the core MCP tools, `tool_search`
+    /// and what it has found, at most [`WIRE_TOOLS`]. Every definition stays
+    /// callable by name; the rest are one search away, never silently cut.
+    pub fn wire(&self) -> Vec<ToolDef> {
+        let found = self.found.lock().unwrap();
+        let loaded = |name: &str| {
+            !name.starts_with("mcp__")
+                || CORE_MCP.iter().any(|core| name.ends_with(core))
+                || found.contains(name)
+        };
+        let mut wire: Vec<ToolDef> = self
+            .defs
+            .iter()
+            .filter(|d| loaded(&d.wire.name))
+            .map(|d| d.wire.clone())
+            .collect();
+        wire.truncate(WIRE_TOOLS);
+        wire
+    }
+    /// MCP tools ranked by how many query words their name, description and
+    /// argument names contain; a name hit counts three. Marks them found.
+    pub fn search(&self, query: &str, limit: usize) -> Vec<ToolDef> {
+        let words: Vec<String> = query
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let mut ranked: Vec<(usize, &Definition)> = self
+            .defs
+            .iter()
+            .filter(|d| d.wire.name.starts_with("mcp__"))
+            .filter_map(|d| {
+                let name = d.wire.name.to_lowercase();
+                let rest = format!(
+                    "{} {}",
+                    d.wire.description.to_lowercase(),
+                    d.wire.parameters["properties"]
+                        .as_object()
+                        .map(|p| p.keys().cloned().collect::<Vec<_>>().join(" "))
+                        .unwrap_or_default()
+                        .to_lowercase()
+                );
+                let score: usize = words
+                    .iter()
+                    .map(|w| 3 * usize::from(name.contains(w.as_str())) + usize::from(rest.contains(w.as_str())))
+                    .sum();
+                (score > 0).then_some((score, d))
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.wire.name.cmp(&b.1.wire.name)));
+        let hits: Vec<ToolDef> = ranked.into_iter().take(limit).map(|(_, d)| d.wire.clone()).collect();
+        let mut found = self.found.lock().unwrap();
+        found.extend(hits.iter().map(|d| d.name.clone()));
+        hits
     }
     pub fn get(&self, name: &str) -> Option<&Definition> {
         self.defs.iter().find(|d| d.wire.name == name)
@@ -322,6 +399,23 @@ impl Registry {
                     };
                     path_guards.push(lock.lock_owned().await);
                 }
+            }
+            if name == TOOL_SEARCH {
+                let limit = args["limit"].as_u64().unwrap_or(5).clamp(1, 20) as usize;
+                let hits = self.search(args["query"].as_str().unwrap_or(""), limit);
+                let text = if hits.is_empty() {
+                    "no MCP tool matches; try other words".to_owned()
+                } else {
+                    serde_json::to_string(&json!({"loaded_next_step":hits})).unwrap_or_default()
+                };
+                return ToolOutput {
+                    output: vec![OutputBlock::Text { text }],
+                    changes: vec![],
+                    spill: None,
+                    terminal: None,
+                    pgid: None,
+                    failed: false,
+                };
             }
             if let Some(binding) = self.mcp.get(name) {
                 return binding.call(args, &ctx).await;
@@ -1036,6 +1130,88 @@ fn trial_read(file: &std::fs::File) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "trial file is not UTF-8".into())
 }
 
+#[cfg(test)]
+mod tool_limit_tests {
+    use super::*;
+    fn mcp(name: &str, description: &str, args: &[&str]) -> Definition {
+        let properties: serde_json::Map<String, Value> =
+            args.iter().map(|a| (a.to_string(), json!({"type":"string"}))).collect();
+        Definition {
+            wire: ToolDef {
+                name: format!("mcp__bboxy__{name}"),
+                description: description.into(),
+                parameters: json!({"type":"object","properties":properties}),
+            },
+            effect: EffectClass::Exec,
+            concurrency: Concurrency::Exclusive,
+            kind: ToolKind::Other,
+        }
+    }
+    /// 200 MCP tools, more than any request may carry; the named ones sort last.
+    fn crowded() -> Registry {
+        let mut defs: Vec<Definition> = (0..200)
+            .map(|i| mcp(&format!("a{i:03}_filler"), "filler", &["x"]))
+            .collect();
+        defs.push(mcp("python_execute", "Run Python", &["source"]));
+        defs.push(mcp("orient", "Read your identity", &[]));
+        defs.push(mcp("task_report", "Report your assigned task", &["task_path", "summary"]));
+        defs.push(mcp("workspace_release", "Release a worktree", &["path"]));
+        defs.push(mcp("wallet_list", "List wallets", &[]));
+        Registry::new().with_mcp(defs, BTreeMap::new())
+    }
+    #[test]
+    fn tool_limit_request_carries_core_and_search_never_more_than_the_cap() {
+        let registry = crowded();
+        let wire = registry.wire();
+        let names: Vec<&str> = wire.iter().map(|t| t.name.as_str()).collect();
+        assert!(wire.len() <= WIRE_TOOLS, "{}", wire.len());
+        for name in ["bash", "read", TOOL_SEARCH, "mcp__bboxy__python_execute", "mcp__bboxy__orient"] {
+            assert!(names.contains(&name), "{name} missing from {names:?}");
+        }
+        assert!(!names.contains(&"mcp__bboxy__a000_filler"));
+        assert!(!names.contains(&"mcp__bboxy__wallet_list"));
+        // Not loaded is not missing: every definition stays callable by name.
+        assert!(registry.get("mcp__bboxy__wallet_list").is_some());
+        assert_eq!(registry.definitions().len(), 8 + 1 + 205);
+    }
+    #[tokio::test]
+    async fn tool_limit_search_finds_tools_past_the_cap_and_loads_them_next_step() {
+        let registry = crowded();
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = Context {
+            cwd: temp.path().to_path_buf(),
+            blobs: Blobs { dir: temp.path().join("blobs"), redactor: Set::default() },
+            redactor: Set::default(),
+            generation: 1,
+            current_generation: Arc::new(AtomicU64::new(1)),
+            cancel: CancellationToken::new(),
+        };
+        for (query, expected) in [
+            ("report task", "mcp__bboxy__task_report"),
+            ("release worktree", "mcp__bboxy__workspace_release"),
+            ("wallet list", "mcp__bboxy__wallet_list"),
+        ] {
+            let out = registry
+                .run(TOOL_SEARCH, json!({"query":query,"limit":1}), ctx.clone(), None)
+                .await;
+            assert!(!out.failed);
+            let OutputBlock::Text { text } = &out.output[0] else { panic!() };
+            let hits: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(hits["loaded_next_step"][0]["name"], expected, "{query}: {text}");
+            assert!(hits["loaded_next_step"][0]["parameters"].is_object());
+            assert!(registry.wire().iter().any(|t| t.name == expected), "{expected} not loaded");
+        }
+        // Argument names count too.
+        assert_eq!(registry.search("summary", 1)[0].name, "mcp__bboxy__task_report");
+        assert!(registry.search("zzzz-nothing", 5).is_empty());
+    }
+    #[test]
+    fn tool_limit_no_search_tool_without_mcp_tools() {
+        let registry = Registry::new().with_mcp(vec![], BTreeMap::new());
+        assert!(registry.get(TOOL_SEARCH).is_none());
+        assert_eq!(registry.wire().len(), 8);
+    }
+}
 #[cfg(test)]
 mod trial_tests {
     use super::*;
