@@ -83,6 +83,10 @@ name = "bboxy450_harness"
 name = "bboxy450-harness"
 path = "src/main.rs"
 
+[[test]]
+name = "eval_full"
+required-features = ["test-fixtures"]
+
 [[bin]]
 name = "mcp-fixture"
 path = "tests/bin/mcp_fixture.rs"

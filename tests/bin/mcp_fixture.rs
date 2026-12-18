@@ -136,7 +136,10 @@ async fn run() {
                     }
                     continue;
                 }
-                let names: Vec<String> = if mode == "names" {
+                let names: Vec<String> = if mode == "many" {
+                    // More tools than one request carries (tools::WIRE_TOOLS).
+                    (1..=140).map(|n| format!("tool_{n:03}")).collect()
+                } else if mode == "names" {
                     vec!["a.b".into(), "a?b".into(), "z".repeat(90)]
                 } else if mode == "list_changed" && listed > 1 {
                     vec!["later".into()]

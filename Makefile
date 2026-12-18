@@ -36,6 +36,7 @@ help:
 	  'make check-license-packages     Check actual Cargo package contents without compiling' \
 	  'make test-formal                Native Yarn/formal checks and broken controls' \
 	  'make test-formal-parity         Native/Java TLC graph and verdict parity' \
+	  'make eval-full                  Full-seat eval lane: python_execute, 140 MCP tools, compaction, both wires' \
 	  'make land                       Signed rebase, focused gates, source-bound evidence and main push' \
 	  'make test-land                  Private controls for formal landing failures' \
 	  'make test-native-eval           Confined trials, GUI replay and Python MCP without ACP' \
@@ -343,6 +344,14 @@ test-loop:
 	@set -eu; if [ -f ../../scripts/cache-env.sh ]; then . ../../scripts/cache-env.sh; fi; cargo nextest run --offline --locked --jobs 2 -p bboxy450-harness --features acp-agent --lib --target-dir '$(TARGET_DIR)' -E 'test(python_execute::tests::loop_)'
 test-python-execute-boundaries: test-python-execute
 	@set -eu; if [ -f ../../scripts/cache-env.sh ]; then . ../../scripts/cache-env.sh; fi; cargo nextest run --offline --locked --jobs 2 -p bboxy450-harness --features acp-agent,test-fixtures --test mcp_client --test acp_launch_context --target-dir '$(TARGET_DIR)'
+
+.PHONY: eval-full
+# The full-seat eval lane, scripted (no network). A seat's BBOXY_* identity must not reach
+# it: python_execute would demand that seat's native context. Live models:
+# EVAL_LANE=full EVAL_PROVIDER=anthropic EVAL_MODELS=... python3 -I scripts/eval-native.py DIR
+eval-full:
+	env -u BBOXY_CAPABILITY_FILE -u BBOXY_GENERATION -u BBOXY_SOCK -u BBOXY_RUN_DIR -u BBOXY_ROLE -u BBOXY_SEAT_ID -u BBOXY_PROCESS_GENERATION \
+	  cargo nextest run -j2 --features embedded,test-fixtures --test eval_full --no-capture
 
 .PHONY: land test-land
 land:

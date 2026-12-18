@@ -34,7 +34,9 @@ def outcome(row):
     """
     if row.get("ending") in UNAVAILABLE:
         return "unavailable"
-    if not row.get("laws") or not row.get("gui") or row.get("ending") == "BadRequest":
+    # The full lane has no GUI replay comparison; its faults are laws and refused requests.
+    gui = row.get("gui") or row.get("lane") == "full"
+    if not row.get("laws") or not gui or row.get("ending") == "BadRequest":
         return "fault"
     if row.get("pass") and row.get("exit", 0) == 0:
         return "passed"
@@ -99,12 +101,19 @@ def free(model):
             and all(float(v) == 0 for v in price.values() if v is not None))
 
 
+FULL = os.environ.get("EVAL_LANE") == "full"
+
+
 def build(target):
+    """The confined lane is the lib test; EVAL_LANE=full is tests/eval_full.rs, the stack a
+    seat runs: python_execute, a 140-tool MCP catalogue behind tool_search, compaction."""
+    lane = (["--features", "embedded,test-fixtures", "--test", "eval_full"] if FULL
+            else ["--no-default-features", "--lib"])
     output = subprocess.check_output([
-        "cargo", "test", "--offline", "--locked", "--jobs", "2", "--no-default-features",
-        "--target-dir", target, "--lib", "--no-run", "--message-format=json"])
+        "cargo", "test", "--offline", "--locked", "--jobs", "2", *lane,
+        "--target-dir", target, "--no-run", "--message-format=json"])
     binaries = [item["executable"] for item in map(json.loads, output.splitlines())
-                if item.get("executable")]
+                if item.get("executable") and (not FULL or item["target"]["name"] == "eval_full")]
     binary, = binaries
     return binary
 
@@ -122,9 +131,13 @@ def run(binary, target, provider, model, credential, key, n, research, game=None
             "url": "https://api.typesafe.ai/v1/systemone", "model": "jev-1.14.0",
             "api_key_env": "TYPESAFE_API_KEY"})
         env["TYPESAFE_API_KEY"] = jev
-    result = subprocess.run([binary, "frontends::eval::live", "--exact",
-                             "--ignored", "--nocapture"], env=env,
-                            capture_output=True, text=True, timeout=755 if game else 165)
+    if FULL:
+        # python_execute needs this user's interpreter and runtime; never a seat's identity.
+        env.update(HOME=os.environ["HOME"], PATH=os.environ["PATH"])
+    result = subprocess.run([binary, "eval_full_live" if FULL else "frontends::eval::live",
+                             "--exact", "--ignored", "--nocapture"], env=env,
+                            capture_output=True, text=True,
+                            timeout=900 if FULL else 755 if game else 165)
     rows = [json.loads(line[5:]) for line in result.stdout.splitlines()
             if line.startswith("EVAL ")]
     if len(rows) != 1:
