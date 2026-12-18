@@ -199,6 +199,36 @@ impl Registry {
     pub fn get(&self, name: &str) -> Option<&Definition> {
         self.defs.iter().find(|d| d.wire.name == name)
     }
+    /// The seat's reminder (focus and attention) from its own `attention_get`
+    /// binding, the same record a wake carries. `None` when this seat has no
+    /// seat server; an unanswered read says so instead of passing silently.
+    pub async fn seat_reminder(&self, ctx: &Context) -> Option<Value> {
+        let binding = self.mcp.get("mcp__bboxy__attention_get").or_else(|| {
+            self.mcp
+                .iter()
+                .find(|(name, _)| name.ends_with("__attention_get"))
+                .map(|(_, b)| b)
+        })?;
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            binding.call(json!({}), ctx),
+        )
+        .await
+        .ok()
+        .filter(|out| !out.failed);
+        let reminder = read.and_then(|out| {
+            out.output.iter().find_map(|block| match block {
+                OutputBlock::Text { text } => serde_json::from_str::<Value>(text)
+                    .ok()
+                    .and_then(|v| v.get("reminder").cloned())
+                    .filter(Value::is_object),
+                _ => None,
+            })
+        });
+        Some(reminder.unwrap_or_else(|| {
+            json!({"focus":null,"attention":null,"unavailable":"the seat's attention_get did not answer"})
+        }))
+    }
     pub async fn run(
         &self,
         name: &str,

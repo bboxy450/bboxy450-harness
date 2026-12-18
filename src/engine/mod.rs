@@ -1692,6 +1692,17 @@ mod hardening_tests {
             .filter(|e| matches!(e.event, Event::TurnEnded { .. }))
             .count()
     }
+    #[test]
+    fn the_nudge_carries_the_seats_reminder() {
+        let reminder = serde_json::json!({"focus": "Fix wakes", "attention": {"tasks": ["T"]}});
+        let text = turn_loop::nudge_text(Some(reminder.clone()));
+        let (head, tail) = text.rsplit_once('\n').unwrap();
+        assert!(head.starts_with("[Turn check]"), "{text}");
+        let record: serde_json::Value = serde_json::from_str(tail).unwrap();
+        assert_eq!(record["reminder"], reminder);
+        // No seat server: the plain nudge, never an invented reminder.
+        assert!(!turn_loop::nudge_text(None).contains("reminder"));
+    }
     #[tokio::test]
     async fn an_unfinished_turn_is_nudged_once_then_ends() {
         let (events, sent, asked) = checked_turn(Some(jev("continue", 0.97, 0.02))).await;

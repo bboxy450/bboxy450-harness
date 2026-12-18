@@ -68,6 +68,13 @@ pub(crate) struct Context {
 /// The one message a turn check sends when the model stopped early. Labelled, so
 /// the transcript never passes it off as the operator's.
 const NUDGE: &str = "[Turn check] You ended the turn before finishing what was asked. Continue with your tools until it is done, then reply with a short summary. If you are blocked or need a decision from the operator, say so instead.";
+/// The nudge, with the seat's reminder as its trailing record when the seat has one.
+pub(super) fn nudge_text(reminder: Option<Value>) -> String {
+    match reminder {
+        Some(reminder) => format!("{NUDGE}\n{}", json!({ "reminder": reminder })),
+        None => NUDGE.into(),
+    }
+}
 // The bounded lane keeps model events inline to avoid an allocation per streamed token.
 #[allow(clippy::large_enum_variant)]
 enum Message {
@@ -860,8 +867,15 @@ impl TurnRunner {
                     )
                     .await;
                 self.completed(item, ItemStatus::Completed).await;
-                self.user(vec![InputBlock::Text { text: NUDGE.into() }], None)
-                    .await;
+                // Like every wake, the nudge carries the seat's focus and attention.
+                let reminder = self.ctx.tools.seat_reminder(&self.tool_context()).await;
+                self.user(
+                    vec![InputBlock::Text {
+                        text: nudge_text(reminder),
+                    }],
+                    None,
+                )
+                .await;
                 self.group.reap().await;
                 self.next_round().await?;
                 Ok(true)
@@ -882,6 +896,16 @@ impl TurnRunner {
                 self.completed(item, ItemStatus::Completed).await;
                 Ok(false)
             }
+        }
+    }
+    fn tool_context(&self) -> crate::tools::Context {
+        crate::tools::Context {
+            cwd: self.ctx.cwd.clone(),
+            blobs: self.ctx.blobs.clone(),
+            redactor: self.ctx.redactor.clone(),
+            generation: self.ctx.generation,
+            current_generation: self.ctx.current.clone(),
+            cancel: self.group.cancel.child_token(),
         }
     }
     async fn save_assistant(&mut self, tools: bool) {
@@ -957,14 +981,7 @@ impl TurnRunner {
             None
         };
         let registry = self.ctx.tools.clone();
-        let context = crate::tools::Context {
-            cwd: self.ctx.cwd.clone(),
-            blobs: self.ctx.blobs.clone(),
-            redactor: self.ctx.redactor.clone(),
-            generation: self.ctx.generation,
-            current_generation: self.ctx.current.clone(),
-            cancel: self.group.cancel.child_token(),
-        };
+        let context = self.tool_context();
         let cancel = context.cancel.clone();
         let actor = self.ctx.output.clone();
         let tx = self.tx.clone();
