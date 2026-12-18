@@ -1149,11 +1149,6 @@ pub fn wake_line(record: &serde_json::Value) -> String {
     }
     line
 }
-/// Whether an injected turn's record draws open in the bubble. A wake's record is
-/// bookkeeping for the agent: the operator sees its one line and taps to open it.
-pub fn shows_record(caption: &str) -> bool {
-    caption != "WAKE"
-}
 /// One `emit()` value as aligned `key  value` rows (nested values indented, capped at
 /// `EMIT_DEPTH`). Returns the block and whether anything was shortened; `full` shows
 /// every row and character, so no data is reachable only through raw JSON.
@@ -3596,7 +3591,6 @@ mod python_emit_tests {
             i.body, "Python run finished",
             "a clean wake is one plain line"
         );
-        assert!(!shows_record(i.caption) && shows_record("PEER") && shows_record("CRON"));
         let failed = "Python execution completion. Resume.\n{\"execution_id\":\"01MA\",\"status\":\"failed\",\"exit_code\":1,\"error\":{\"code\":\"python_failed\",\"message\":\"TypeError: boom\"}}";
         assert_eq!(
             injected_turn(failed).unwrap().body,

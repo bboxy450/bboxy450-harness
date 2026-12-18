@@ -567,14 +567,15 @@ impl Preparer {
                 // A peer message, cron firing or Python wake draws its header as that
                 // block too, under its own caption, with the body as Markdown.
                 let injected = f::injected_turn(&text);
-                // A wake is one line, and its record (focus, attention, the run) sits
-                // folded under a chevron the operator can tap: hover-only controls never
-                // reach a phone.
-                let folded = injected.as_ref().is_some_and(|i| !f::shows_record(i.caption));
+                // An injected turn reads caption, its technical fields (a wake's focus,
+                // attention and run; a peer's sender and ids; a cron job) folded under a
+                // chevron the operator can tap, then the message. Hover-only controls
+                // never reach a phone.
+                let folded = injected.is_some();
                 let (caption, record, prose) = match &injected {
                     Some(i) => (
                         i.caption,
-                        (!folded || face.arguments_closed).then(|| i.record.clone()),
+                        face.arguments_closed.then(|| i.record.clone()),
                         &*i.body,
                     ),
                     None => match f::trailing_object(&text) {
@@ -603,12 +604,8 @@ impl Preparer {
                     parts.insert(at, block);
                 }
                 if folded {
-                    // Open, the record reads after the line, not before it.
-                    if record.is_some() && parts.len() > 1 {
-                        let block = parts.remove(0);
-                        parts.push(block);
-                    }
-                    parts.push(
+                    parts.insert(
+                        0,
                         named(
                             format!("more/{id}"),
                             f::disclosure(face.arguments_closed, &ink),

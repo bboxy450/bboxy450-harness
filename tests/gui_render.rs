@@ -1958,8 +1958,9 @@ async fn codex_command_names_keep_the_run_row_one_quiet_line() {
     }
 }
 
-/// A wake reads as one line with its record (focus, attention, the run) folded under a
-/// chevron that is always drawn, never hover-only, so a phone can open it with a tap.
+/// An injected turn reads caption, then its technical fields (a wake's focus, attention and
+/// run) folded under a chevron that is always drawn, never hover-only, so a phone can open
+/// it with a tap, then the message.
 #[tokio::test]
 async fn wake_record_folds_under_a_tappable_chevron() {
     use bboxy450_harness::frontends::gui::{
@@ -1993,8 +1994,8 @@ Inspect retained receipts before repeating an uncertain effect. Output fields co
         "{text}"
     );
     assert!(
-        text.find("Python run finished") < text.find("ship the release"),
-        "the line first, then the record: {text}"
+        text.find("ship the release") < text.find("Python run finished"),
+        "the fields, then the message: {text}"
     );
 }
 
