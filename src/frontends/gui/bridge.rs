@@ -303,6 +303,7 @@ impl Source {
     async fn subscribe(
         &self,
         after: Option<(Epoch, Seq)>,
+        tail: Option<u32>,
         approver: bool,
         outcomes: tokio::sync::mpsc::UnboundedSender<(
             SessionId,
@@ -317,18 +318,22 @@ impl Source {
                     session: g.session(),
                     after,
                     ephemeral: true,
-                    tail: None,
+                    tail,
+                    before: None,
                 })
                 .map(|sub| (ViewGateway::InProc(g.clone()), sub))
                 .map_err(|e| refusal_text(&e).to_string()),
             Self::Unix { socket, .. } => {
-                let (client, sub) = UnixClient::discover(socket, after, true, approver)
-                    .await
-                    .map_err(|e| match e {
-                        ClientError::Disconnected => "connection unavailable; reconnecting".into(),
-                        ClientError::Protocol(reason) => format!("{reason}; reconnecting"),
-                        other => client_error_text(&other),
-                    })?;
+                let (client, sub) =
+                    UnixClient::discover_tail(socket, after, true, approver, tail.unwrap_or(0))
+                        .await
+                        .map_err(|e| match e {
+                            ClientError::Disconnected => {
+                                "connection unavailable; reconnecting".into()
+                            }
+                            ClientError::Protocol(reason) => format!("{reason}; reconnecting"),
+                            other => client_error_text(&other),
+                        })?;
                 let session = sub.hello().meta.session;
                 Ok((
                     ViewGateway::Unix(RemoteGateway::new(
@@ -342,7 +347,44 @@ impl Source {
             }
         }
     }
+    /// One page of older history: the item events of the last `items` items
+    /// before `before`, folded into its own transcript, and where it starts.
+    async fn page(
+        &self,
+        session: SessionId,
+        before: Seq,
+        items: u32,
+    ) -> Result<(Epoch, Transcript, Option<Seq>), String> {
+        let request = Subscribe {
+            session,
+            after: None,
+            ephemeral: false,
+            tail: Some(items),
+            before: Some(before),
+        };
+        let mut sub = match self {
+            Self::InProc(g) => g
+                .subscribe(request)
+                .map_err(|e| refusal_text(&e).to_string())?,
+            Self::Unix { socket } => {
+                UnixClient::connect(socket, request)
+                    .await
+                    .map_err(|e| client_error_text(&e))?
+                    .1
+            }
+        };
+        let (epoch, start) = (sub.hello().epoch, sub.hello().start);
+        let mut page = Transcript::default();
+        page.hello(session, epoch);
+        while let Some(event) = sub.recv().await {
+            page.apply(&event);
+        }
+        Ok((epoch, page, start))
+    }
 }
+/// How many of the newest items a view opens with; older ones come as pages
+/// of the same size when it scrolls up to them.
+pub(crate) const WINDOW_ITEMS: u32 = 300;
 #[cfg(feature = "embedded")]
 #[derive(Default)]
 struct VisibleRows {
@@ -375,6 +417,10 @@ struct Mailbox {
     image_preparation: arc_swap::ArcSwapOption<super::rich::ImagePreparation>,
     #[cfg(feature = "embedded")]
     visible_rows: arc_swap::ArcSwap<VisibleRows>,
+    /// The view reached the oldest item it holds: fetch the page before this
+    /// seq (the transcript's `history_start`). 0 = nothing asked.
+    earlier: AtomicU64,
+    earlier_wanted: tokio::sync::Notify,
 }
 impl Mailbox {
     fn pending(&self, op: OpId, insert: bool) {
@@ -489,6 +535,8 @@ impl Bridge {
                 image_preparation: arc_swap::ArcSwapOption::empty(),
                 #[cfg(feature = "embedded")]
                 visible_rows: Default::default(),
+                earlier: AtomicU64::new(0),
+                earlier_wanted: tokio::sync::Notify::new(),
             }),
             messages,
             dirty,
@@ -568,6 +616,13 @@ impl Bridge {
     }
 
     /// Resizing schedules preparation; the previous solved rows remain visible.
+    /// The view shows the oldest item it holds and older history exists: ask
+    /// once for the page before `start`. Repeats while it loads are no-ops.
+    pub fn load_earlier(&self, start: Seq) {
+        if self.mailbox.earlier.swap(start.0, Ordering::AcqRel) != start.0 {
+            self.mailbox.earlier_wanted.notify_one();
+        }
+    }
     pub fn set_width(&self, width: f32) {
         if width.is_finite() {
             let bits = width.max(240.).to_bits();
@@ -1357,7 +1412,8 @@ async fn consume_from(
         mailbox.actor_intake.store(None);
         let (gateway, mut sub) = match tokio::select! {
             _ = detach.cancelled(), if !detached => { detached = true; continue; }
-            result = source.subscribe(after, !detached, outcomes.clone()) => result,
+            // A view with nothing yet opens on the newest items; older ones are pages.
+            result = source.subscribe(after, (model.cursor == Seq(0) && after.is_none()).then_some(WINDOW_ITEMS), !detached, outcomes.clone()) => result,
         } {
             Ok(connected) => connected,
             Err(error) => {
@@ -1404,7 +1460,16 @@ async fn consume_from(
             continue;
         }
         sub.set_approver(!detached);
+        let fresh = model.cursor == Seq(0) && after.is_none();
         model.hello(gateway.session(), sub.hello().epoch);
+        if fresh {
+            model.history_start = sub.hello().start;
+        }
+        // History up to the head at subscribe is folded before it is shown: one
+        // frame per batch of a long replay prepared the whole transcript again
+        // each time, minutes for a session several days old.
+        let catch_up = sub.hello().head;
+        let mut shown = Instant::now();
         let request = OpId::new();
         mailbox.actor_intake.store(Some(Arc::new(ActorIntake {
             session: gateway.session(),
@@ -1490,6 +1555,22 @@ async fn consume_from(
                     stall_probe = Some((model.cursor, wall_ms(), last_event.elapsed().as_secs()));
                     break;
                 }
+                _ = mailbox.earlier_wanted.notified(), if !detached => {
+                    let wanted = Seq(mailbox.earlier.load(Ordering::Acquire));
+                    if model.history_start == Some(wanted) {
+                        match source.page(gateway.session(), wanted, WINDOW_ITEMS).await {
+                            // A page from another epoch (a reset meanwhile) is dropped.
+                            Ok((epoch, page, start)) if epoch == model.epoch && model.history_start == Some(wanted) => {
+                                model.prepend(&page, start);
+                            }
+                            Ok(_) => {}
+                            Err(error) => dispatch_error = Some(format!("Earlier history unavailable: {error}")),
+                        }
+                        publish_frame(FrameState { transcript: Arc::new(model.clone()), gateway: Some(gateway.clone()), error: dispatch_error.clone(), ready: !model.closed, ..Default::default() }, &mailbox, &mut preparer).await;
+                    }
+                    mailbox.earlier.store(0, Ordering::Release);
+                    continue;
+                }
                 _ = mailbox.resized.notified(), if !detached => {
                     publish_frame(FrameState { transcript: Arc::new(model.clone()), gateway: Some(gateway.clone()), error: dispatch_error.clone(), ready: true, ..Default::default() }, &mailbox, &mut preparer).await;
                     continue;
@@ -1539,7 +1620,9 @@ async fn consume_from(
                     }
                 }
             }
-            if !detached {
+            let behind = model.cursor < catch_up && !closed && effect == Effect::None;
+            if !detached && (!behind || shown.elapsed() >= CATCH_UP_FRAME) {
+                shown = Instant::now();
                 publish_frame(
                     FrameState {
                         transcript: Arc::new(model.clone()),
@@ -1610,6 +1693,8 @@ fn wall_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
 }
+/// While a view folds the history it subscribed to, at most one frame per this.
+const CATCH_UP_FRAME: Duration = Duration::from_millis(250);
 /// How long a live turn's view may hear nothing before it resubscribes.
 const QUIET_RESUBSCRIBE: Duration = Duration::from_secs(30);
 fn client_error_text(error: &ClientError) -> String {

@@ -551,6 +551,7 @@ async fn old_actor_ack_without_intake_capability_retains_image_and_sends_no_user
         epoch: Epoch(1),
         head: Seq(1),
         meta: meta.clone(),
+        start: None,
     };
     let event = Envelope {
         raw: None,

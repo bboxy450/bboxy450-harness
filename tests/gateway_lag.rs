@@ -68,6 +68,7 @@ async fn firehose_dead_reader() {
             after: Some((epoch, after)),
             ephemeral: false,
             tail: None,
+            before: None,
         })
         .unwrap();
     let mut expected = after.0 + 1;

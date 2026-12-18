@@ -45,18 +45,48 @@ pub struct Subscribe {
     /// session, profile, turns and status are whole. Absent = whole log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tail: Option<u32>,
+    /// A page of older history, for a view that caught up with `tail`: with
+    /// `tail`, only the item events of the last `tail` items before this seq,
+    /// from a cut, and then the subscription ends. Absent = a live subscription.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<Seq>,
 }
 
-/// Where a catch-up replay starts: the log index of the `tail`-th last
-/// `ItemStarted`, or 0 when the log holds no more items than that.
-fn tail_start(log: &im::Vector<Envelope>, tail: u32) -> usize {
-    let mut seen = 0u32;
-    for (index, e) in log.iter().enumerate().rev() {
-        if matches!(e.event, Event::ItemStarted { .. }) {
-            seen += 1;
-            if seen >= tail.max(1) {
-                return index;
+/// The item an event is about, if it is an item event.
+fn item_of(e: &Envelope) -> Option<(ItemId, bool)> {
+    match &e.event {
+        Event::ItemStarted { item, .. } => Some((*item, true)),
+        Event::ItemDelta { item, .. }
+        | Event::ItemSnapshot { item, .. }
+        | Event::ItemCompleted { item, .. } => Some((*item, false)),
+        _ => None,
+    }
+}
+
+/// Where a catch-up replay or a page starts: the largest log index `i` at or
+/// before the `items`-th last `ItemStarted` below `end` such that every item
+/// event in `i..end` is about an item started in `i..end`. No item is cut in
+/// two, so a view that folds `i..end` never sees a completion without its
+/// start. 0 when no such cut holds `items` items, or when no item event lies
+/// before the cut: the whole prefix, so a view knows nothing older is left.
+pub(crate) fn cut_before(log: &im::Vector<Envelope>, end: usize, items: u32) -> usize {
+    let mut open = std::collections::HashSet::new();
+    let mut started = 0u32;
+    for index in (0..end.min(log.len())).rev() {
+        if let Some((item, start)) = log.get(index).and_then(item_of) {
+            if start {
+                open.remove(&item);
+                started += 1;
+            } else {
+                open.insert(item);
             }
+        }
+        if started >= items.max(1) && open.is_empty() {
+            // Stops at the nearest older item event; usually the one before.
+            let older = (0..index)
+                .rev()
+                .any(|i| log.get(i).and_then(item_of).is_some());
+            return if older { index } else { 0 };
         }
     }
     0
@@ -78,6 +108,11 @@ pub struct Hello {
     pub epoch: Epoch,
     pub head: Seq,
     pub meta: SessionMeta,
+    /// The first seq whose item events this subscription replays, when older
+    /// items were left out (`tail`) and can be fetched as pages (`before`).
+    /// Absent = the whole log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<Seq>,
 }
 pub trait Gateway: Send + Sync {
     fn send(&self, op: OpEnvelope) -> Result<Ack, Refused>;
@@ -256,6 +291,7 @@ impl Hub {
                 epoch,
                 head: Seq(0),
                 meta,
+                start: None,
             },
             log: im::Vector::new(),
             epochs: im::OrdMap::new(),
@@ -545,6 +581,48 @@ impl InProc {
     pub fn hello(&self) -> Hello {
         self.hub.state.load().hello.clone()
     }
+    /// A finished subscription holding one page of older history: the item
+    /// events of the last `items` items before `before`, from a cut
+    /// ([`cut_before`]). Not registered with the hub, so no live event joins it.
+    fn page(&self, before: Seq, items: u32) -> Subscription {
+        let state = self.hub.projection();
+        let mut hello = state.hello.clone();
+        // Seq k sits at log index k - 1.
+        let end = (before.0.saturating_sub(1) as usize).min(state.log.len());
+        let start = cut_before(&state.log, end, items);
+        hello.start = (start > 0)
+            .then(|| state.log.get(start).and_then(|e| e.seq))
+            .flatten();
+        let replay = state
+            .log
+            .iter()
+            .skip(start)
+            .take(end - start)
+            .filter(|e| item_of(e).is_some())
+            .cloned()
+            .collect();
+        let sub = Arc::new(Subscriber {
+            queue: ArrayQueue::new(1),
+            terminal: ArcSwapOption::empty(),
+            notify: Notify::new(),
+            waker: ArcSwapOption::empty(),
+            last: AtomicU64::new(0),
+            closed: AtomicBool::new(true),
+            ephemeral: false,
+            approver: AtomicBool::new(false),
+            drops: AtomicU64::new(0),
+        });
+        Subscription {
+            history: im::Vector::new(),
+            replay_pos: 0,
+            cutoff: hello.head,
+            hello,
+            replay,
+            snapshots: VecDeque::new(),
+            sub,
+            hub: Arc::downgrade(&self.hub),
+        }
+    }
     pub fn subscribe_version(&self, req: Subscribe, v: Version) -> Result<Subscription, Refused> {
         if !v.is_readable() {
             return Err(Refused::Version { server: PROTOCOL });
@@ -629,6 +707,9 @@ impl Gateway for InProc {
     fn subscribe(&self, req: Subscribe) -> Result<Subscription, Refused> {
         if req.session != self.hub.state.load().hello.meta.session {
             return Err(Refused::UnknownSession);
+        }
+        if let Some(before) = req.before {
+            return Ok(self.page(before, req.tail.unwrap_or(1)));
         }
         let sub = Arc::new(Subscriber {
             queue: ArrayQueue::new(4096),
@@ -723,8 +804,12 @@ impl Gateway for InProc {
             state.log.clone()
         };
         let mut replay_pos = after.0.min(hello.head.0) as usize;
+        let mut hello = hello;
         if let (false, None, Some(tail)) = (reset, req.after, req.tail) {
-            replay_pos = tail_start(&history, tail);
+            replay_pos = cut_before(&history, history.len(), tail);
+            hello.start = (replay_pos > 0)
+                .then(|| history.get(replay_pos).and_then(|e| e.seq))
+                .flatten();
             replay.extend(
                 history
                     .iter()
@@ -793,11 +878,11 @@ mod tail_tests {
             .map(|(i, _)| i)
             .collect();
         assert!(starts.len() >= 3, "fixture has items");
-        assert_eq!(tail_start(&log, 1), *starts.last().unwrap());
-        assert_eq!(tail_start(&log, 2), starts[starts.len() - 2]);
+        assert_eq!(cut_before(&log, log.len(), 1), *starts.last().unwrap());
+        assert_eq!(cut_before(&log, log.len(), 2), starts[starts.len() - 2]);
         // More items asked than exist, or zero: the whole log.
-        assert_eq!(tail_start(&log, 10_000), 0);
-        assert_eq!(tail_start(&log, 0), *starts.last().unwrap());
+        assert_eq!(cut_before(&log, log.len(), 10_000), 0);
+        assert_eq!(cut_before(&log, log.len(), 0), *starts.last().unwrap());
         // Before the cut only item events drop; the session start survives.
         assert!(kept_before_tail(&log[0]));
         assert!(!kept_before_tail(&log[starts[0]]));
@@ -818,6 +903,7 @@ mod close_tests {
                 after: Some((hello.epoch, hello.head)),
                 ephemeral: false,
                 tail: None,
+                before: None,
             })
             .unwrap();
         // Force the precise held order: empty pop, durable publication, close
@@ -886,7 +972,359 @@ mod admission_tests {
             after: None,
             ephemeral: false,
             tail: None,
+            before: None,
         });
         assert_eq!(sub.unwrap().hello().meta.session, session);
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    //! A view that opens on the newest items (`tail`) and fetches older ones as
+    //! pages (`before`) ends with the transcript a whole-log replay builds.
+    use super::*;
+    use crate::frontends::gui::model::Transcript;
+    use proptest::prelude::*;
+
+    const SESSION: &str = "00000000000000000000000001";
+
+    fn id(n: u64) -> String {
+        format!("{:026}", n)
+    }
+    fn line(seq: u64, event: serde_json::Value) -> Envelope {
+        let wire = serde_json::json!({"at": seq, "cause": null, "epoch": 1, "event": event,
+            "seq": seq, "session": SESSION, "ts_ms": seq, "v": {"major": 1, "minor": 0}});
+        serde_json::from_value(wire).expect("fixture envelope")
+    }
+    /// A log from `ops`: turns of nested, interleaved items, some never
+    /// completed, with context changes between them.
+    fn log(ops: &[u8]) -> Vec<Envelope> {
+        let mut out = vec![];
+        let mut seq = 0;
+        let mut next = 100;
+        let mut push = |out: &mut Vec<Envelope>, event: serde_json::Value| {
+            seq += 1;
+            out.push(line(seq, event));
+        };
+        push(
+            &mut out,
+            serde_json::json!({"type": "session_started", "meta": {"created_ms": 0,
+            "cwd": "/fixture", "fork": null, "harness": "0.1.0", "profile": "scripted",
+            "protocol": {"major": 1, "minor": 0}, "session": SESSION}}),
+        );
+        let mut turn: Option<String> = None;
+        let mut open: Vec<String> = vec![];
+        for op in ops {
+            match op % 8 {
+                0 => {
+                    if let Some(t) = turn.take() {
+                        for item in open.drain(..) {
+                            push(&mut out, done(&item));
+                        }
+                        push(
+                            &mut out,
+                            serde_json::json!({"type": "turn_ended", "turn": t,
+                            "reason": {"reason": "end_turn"}, "usage": null}),
+                        );
+                    }
+                    next += 1;
+                    let t = id(next);
+                    push(
+                        &mut out,
+                        serde_json::json!({"type": "turn_started", "turn": t}),
+                    );
+                    turn = Some(t);
+                }
+                1 => push(
+                    &mut out,
+                    serde_json::json!({"type": "context_changed",
+                    "mode": format!("m{op}"), "permission_mode": null, "config": null}),
+                ),
+                2..=4 => {
+                    next += 1;
+                    let item = id(next);
+                    let parent = (op % 3 == 0).then(|| open.last().cloned()).flatten();
+                    push(
+                        &mut out,
+                        serde_json::json!({"type": "item_started", "item": item,
+                        "kind": "agent_message", "parent": parent, "turn": turn, "head": null}),
+                    );
+                    open.push(item);
+                }
+                5..=6 if !open.is_empty() => {
+                    let item = open.remove(usize::from(*op) % open.len());
+                    push(&mut out, done(&item));
+                }
+                // An item that is never completed: interrupted mid-stream.
+                7 if !open.is_empty() => {
+                    open.remove(0);
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+    fn done(item: &str) -> serde_json::Value {
+        serde_json::json!({"type": "item_completed", "item": item, "status": {"status": "completed"},
+            "body": {"kind": "agent_message", "markdown": format!("text of {item}")}})
+    }
+    fn gateway(events: &[Envelope]) -> InProc {
+        let Event::SessionStarted { meta } = &events[0].event else {
+            panic!("log starts with its session");
+        };
+        let hub = Arc::new(Hub::new(meta.clone(), Epoch(1), events, Set::default()));
+        let (work, _) = mpsc::channel(1);
+        let (control, _) = mpsc::channel(1);
+        InProc::new(hub, work, control, OpId::new())
+    }
+    fn drain(sub: &mut Subscription, into: &mut Transcript) {
+        while let TryRecv::Envelope(e) = sub.try_recv() {
+            into.apply(&e);
+        }
+    }
+    fn request(g: &InProc, tail: Option<u32>, before: Option<Seq>) -> Subscribe {
+        Subscribe {
+            session: g.session(),
+            after: None,
+            ephemeral: false,
+            tail,
+            before,
+        }
+    }
+    /// The window, then pages until none is left; the number of pages fetched.
+    fn paged(g: &InProc, items: u32) -> (Transcript, usize) {
+        let mut sub = g.subscribe(request(g, Some(items), None)).unwrap();
+        let mut view = Transcript::default();
+        view.hello(g.session(), sub.hello().epoch);
+        view.history_start = sub.hello().start;
+        drain(&mut sub, &mut view);
+        let mut pages = 0;
+        while let Some(start) = view.history_start {
+            let mut page_sub = g.subscribe(request(g, Some(items), Some(start))).unwrap();
+            let mut page = Transcript::default();
+            page.hello(g.session(), page_sub.hello().epoch);
+            drain(&mut page_sub, &mut page);
+            assert!(
+                matches!(page_sub.try_recv(), TryRecv::Closed),
+                "a page ends"
+            );
+            let next = page_sub.hello().start;
+            assert!(
+                next.is_none_or(|n| n < start),
+                "pages move back: {next:?} < {start:?}"
+            );
+            view.prepend(&page, next);
+            pages += 1;
+            assert!(pages < 10_000, "paging terminates");
+        }
+        (view, pages)
+    }
+
+    /// Transcript frames are large in debug builds; give each case room.
+    fn roomy(
+        f: impl FnOnce() -> Result<(), TestCaseError> + Send + 'static,
+    ) -> Result<(), TestCaseError> {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(f)
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+    fn whole_of(g: &InProc, events: &[Envelope]) -> Transcript {
+        let mut whole = Transcript::default();
+        whole.hello(g.session(), Epoch(1));
+        for e in events {
+            whole.apply(e);
+        }
+        whole
+    }
+    fn rebuilds(ops: Vec<u8>, items: u32) -> Result<(), TestCaseError> {
+        let events = log(&ops);
+        let g = gateway(&events);
+        let whole = whole_of(&g, &events);
+        let (view, _) = paged(&g, items);
+        prop_assert_eq!(&view.order, &whole.order);
+        prop_assert_eq!(&view.items, &whole.items);
+        prop_assert_eq!(view, whole);
+        Ok(())
+    }
+    fn window_is_whole(ops: Vec<u8>, items: u32) -> Result<(), TestCaseError> {
+        let events = log(&ops);
+        let g = gateway(&events);
+        let whole = whole_of(&g, &events);
+        let mut sub = g.subscribe(request(&g, Some(items), None)).unwrap();
+        let mut view = Transcript::default();
+        view.hello(g.session(), Epoch(1));
+        drain(&mut sub, &mut view);
+        // Session, context and turns are whole; every item held is as complete
+        // as in the whole log; the newest items are all there.
+        prop_assert_eq!(&view.context, &whole.context);
+        prop_assert_eq!(&view.turns, &whole.turns);
+        prop_assert_eq!(view.cursor, whole.cursor);
+        for (id, item) in &view.items {
+            prop_assert_eq!(Some(item), whole.items.get(id));
+        }
+        let held = view.order.len();
+        prop_assert!(held >= (items as usize).min(whole.order.len()));
+        let tail: Vec<_> = whole.order.iter().skip(whole.order.len() - held).collect();
+        prop_assert_eq!(view.order.iter().collect::<Vec<_>>(), tail);
+        prop_assert_eq!(sub.hello().start.is_none(), held == whole.order.len());
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+        #[test]
+        fn window_and_pages_rebuild_the_whole_transcript(
+            ops in proptest::collection::vec(any::<u8>(), 0..300),
+            items in 1u32..12,
+        ) {
+            roomy(move || rebuilds(ops, items))?;
+        }
+
+        #[test]
+        fn the_window_holds_whole_items_and_at_least_the_asked_count(
+            ops in proptest::collection::vec(any::<u8>(), 0..300),
+            items in 1u32..12,
+        ) {
+            roomy(move || window_is_whole(ops, items))?;
+        }
+    }
+
+    #[test]
+    fn a_cut_never_splits_an_item() {
+        // X stands alone, A and B overlap, C stands alone.
+        let events = log(&[0, 2, 5, 2, 2, 5, 5, 2, 5]);
+        let starts: Vec<usize> = events
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| matches!(e.event, Event::ItemStarted { .. }))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(starts.len(), 4);
+        let log: im::Vector<Envelope> = events.iter().cloned().collect();
+        assert_eq!(cut_before(&log, log.len(), 1), starts[3]);
+        assert_eq!(
+            cut_before(&log, log.len(), 2),
+            starts[1],
+            "B alone would cut A"
+        );
+        assert_eq!(cut_before(&log, log.len(), 3), starts[1]);
+        assert_eq!(cut_before(&log, starts[3], 1), starts[1]);
+        // Nothing older than the cut: the whole prefix, so the view stops asking.
+        assert_eq!(cut_before(&log, log.len(), 4), 0);
+        assert_eq!(cut_before(&log, starts[1], 1), 0);
+    }
+
+    /// `BBOXY_OLD_SESSION=<session.jsonl> cargo test --release --features embedded
+    /// --lib old_session_opens_on_its_window -- --ignored --nocapture`
+    #[cfg(feature = "embedded")]
+    #[tokio::test]
+    #[ignore = "wall-clock measurement on a real session log, never make test"]
+    async fn old_session_opens_on_its_window() {
+        use crate::frontends::gui::{bridge::WINDOW_ITEMS, view::Preparer};
+        let Some(path) = std::env::var_os("BBOXY_OLD_SESSION") else {
+            println!("UNMEASURED: BBOXY_OLD_SESSION unset");
+            return;
+        };
+        let started = std::time::Instant::now();
+        let events: Vec<Envelope> = std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        let parsed = started.elapsed();
+        let g = gateway(&events);
+        let clock = std::time::Instant::now();
+        let mut sub = g.subscribe(request(&g, Some(WINDOW_ITEMS), None)).unwrap();
+        let mut window = Transcript::default();
+        window.hello(g.session(), sub.hello().epoch);
+        drain(&mut sub, &mut window);
+        let folded = clock.elapsed();
+        let whole = whole_of(&g, &events);
+        // Preparation runs where the GUI runs it: on the blocking pool.
+        let time = |t: Transcript| {
+            crate::runtime::blocking(move || {
+                let clock = std::time::Instant::now();
+                Preparer::default()
+                    .prepare(std::sync::Arc::new(t), 1120.)
+                    .unwrap();
+                clock.elapsed()
+            })
+        };
+        let (window_items, whole_items) = (window.order.len(), whole.order.len());
+        let w = time(window).await;
+        let a = time(whole).await;
+        println!(
+            "events {} parsed {parsed:?}; window {window_items} items folded {folded:?} prepared {w:?}; whole {whole_items} items prepared {a:?}",
+            events.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_page_over_the_socket_is_the_page_in_process_and_ends() {
+        let events = log(&[0, 2, 5, 2, 2, 6, 5, 0, 2, 5, 2, 5, 1, 2, 5]);
+        let g = gateway(&events);
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("gateway.sock");
+        let server = unix::UnixServer::bind(socket.clone(), g.clone())
+            .await
+            .unwrap();
+        let mut window = g.subscribe(request(&g, Some(1), None)).unwrap();
+        let start = window.hello().start.expect("older history");
+        let fold = |sub: &mut Subscription| {
+            let mut page = Transcript::default();
+            page.hello(g.session(), Epoch(1));
+            drain(sub, &mut page);
+            page
+        };
+        let near = fold(&mut g.subscribe(request(&g, Some(2), Some(start))).unwrap());
+        let (_client, mut remote) =
+            unix::UnixClient::connect(&socket, request(&g, Some(2), Some(start)))
+                .await
+                .unwrap();
+        assert_eq!(
+            remote.hello().start,
+            g.subscribe(request(&g, Some(2), Some(start)))
+                .unwrap()
+                .hello()
+                .start
+        );
+        let mut far = Transcript::default();
+        far.hello(g.session(), Epoch(1));
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(e) = remote.recv().await {
+                far.apply(&e);
+            }
+        })
+        .await;
+        assert!(ended.is_ok(), "a page ends its connection");
+        assert!(!near.order.is_empty());
+        assert_eq!(far.order, near.order);
+        assert_eq!(far.items, near.items);
+        drop(window.try_recv());
+        server.close().await.unwrap();
+    }
+
+    #[test]
+    fn a_page_takes_no_live_event_and_ends() {
+        let events = log(&[0, 2, 5, 2, 5, 2, 5, 0, 2, 5]);
+        let g = gateway(&events);
+        let head = g.hello().head;
+        let mut page = g.subscribe(request(&g, Some(1), Some(head))).unwrap();
+        let mut later = events.last().unwrap().clone();
+        later.seq = Some(Seq(head.0 + 1));
+        later.at = Seq(head.0 + 1);
+        g.hub.publish(later);
+        let mut seen = vec![];
+        while let TryRecv::Envelope(e) = page.try_recv() {
+            seen.push(e.seq.unwrap());
+        }
+        assert!(matches!(page.try_recv(), TryRecv::Closed));
+        assert!(
+            !seen.is_empty() && seen.iter().all(|s| *s < head),
+            "{seen:?}"
+        );
     }
 }

@@ -99,6 +99,7 @@ pub fn subscribe(g: &InProc, ephemeral: bool) -> Subscription {
         after: None,
         ephemeral,
         tail: None,
+        before: None,
     })
     .unwrap()
 }

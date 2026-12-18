@@ -1209,6 +1209,7 @@ fn process_close_child() {
                     after: None,
                     ephemeral: false,
                     tail: None,
+                    before: None,
                 })
                 .unwrap();
             tokio::time::timeout(Duration::from_secs(8), async {
@@ -1255,6 +1256,7 @@ fn process_close_child() {
                         after: Some((g.hello().epoch, g.hello().head)),
                         ephemeral: false,
                         tail: None,
+                        before: None,
                     })
                     .unwrap();
                 let mut ready = Some(ready_tx);

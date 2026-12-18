@@ -67,6 +67,9 @@ pub struct Transcript {
     /// Wall time (ms) of the newest event this view applied: what the header's
     /// "quiet" reads, so a silent agent and a stalled view are both visible.
     pub last_event_ms: u64,
+    /// Set when the view caught up with only the newest items: the first seq
+    /// whose items it holds. Older items arrive as pages ([`Self::prepend`]).
+    pub history_start: Option<Seq>,
 }
 impl Default for Transcript {
     fn default() -> Self {
@@ -89,10 +92,31 @@ impl Default for Transcript {
             last_unknown_tag: None,
             duplicate_durable: 0,
             last_event_ms: 0,
+            history_start: None,
         }
     }
 }
 impl Transcript {
+    /// Put a page of older history (`Subscribe::before`) in front: its items
+    /// come first, in their order, and `start` is where history now begins.
+    /// The page holds item events only, from a cut, so every item in it is
+    /// whole; an item this view already has keeps its own, newer state.
+    pub fn prepend(&mut self, page: &Transcript, start: Option<Seq>) {
+        let mut order: Vector<ItemId> = page
+            .order
+            .iter()
+            .filter(|id| !self.items.contains_key(id))
+            .copied()
+            .collect();
+        for id in &order {
+            if let Some(item) = page.items.get(id) {
+                self.items.insert(*id, item.clone());
+            }
+        }
+        order.append(std::mem::take(&mut self.order));
+        self.order = order;
+        self.history_start = start;
+    }
     pub fn hello(&mut self, session: SessionId, epoch: Epoch) {
         if self.session.is_some_and(|s| s != session) {
             *self = Self::default();

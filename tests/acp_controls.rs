@@ -83,6 +83,7 @@ impl Fixture {
                 after: None,
                 ephemeral: true,
                 tail: None,
+                before: None,
             })
             .unwrap();
         gateway

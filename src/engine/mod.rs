@@ -1637,6 +1637,7 @@ mod hardening_tests {
                 after: None,
                 ephemeral: false,
                 tail: None,
+                before: None,
             })
             .unwrap();
         gateway
@@ -1797,6 +1798,7 @@ mod hardening_tests {
                 after: None,
                 ephemeral: false,
                 tail: None,
+                before: None,
             })
             .unwrap();
         gateway
@@ -1992,6 +1994,7 @@ mod hardening_tests {
                 after: None,
                 ephemeral: false,
                 tail: None,
+                before: None,
             })
             .unwrap();
         g.send(envelope(
@@ -2220,6 +2223,7 @@ mod trial_launch_tests {
                 after: Some((hello.epoch, hello.head)),
                 ephemeral: false,
                 tail: None,
+                before: None,
             })
             .unwrap();
         for op in [

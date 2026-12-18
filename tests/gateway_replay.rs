@@ -27,6 +27,7 @@ async fn subscribe_at_every_seq_and_reset() {
                 after: Some((epoch, Seq(after))),
                 ephemeral: false,
                 tail: None,
+                before: None,
             })
             .unwrap();
         let mut seq = (1..=after).collect::<Vec<_>>();
@@ -44,6 +45,7 @@ async fn subscribe_at_every_seq_and_reset() {
             after: Some((Epoch(0), Seq(head + 10))),
             ephemeral: true,
             tail: None,
+            before: None,
         })
         .unwrap();
     assert!(matches!(

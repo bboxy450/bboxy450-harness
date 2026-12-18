@@ -36,6 +36,7 @@ async fn transport_replay_and_duplicate_admission_equal_inproc() {
         after: None,
         ephemeral: false,
         tail: None,
+        before: None,
     };
     let (client, mut sub) = UnixClient::connect(&path, req).await.unwrap();
     let op = support::prompt(&s.gateway, "remote");
@@ -68,6 +69,7 @@ async fn withheld_ack_times_out_without_blocking_envelopes_and_same_id_is_safe()
         epoch: Epoch(1),
         head: Seq(0),
         meta: meta.clone(),
+        start: None,
     };
     let effects = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let n = effects.clone();
@@ -104,6 +106,7 @@ async fn withheld_ack_times_out_without_blocking_envelopes_and_same_id_is_safe()
             after: None,
             ephemeral: false,
             tail: None,
+            before: None,
         },
     )
     .await
@@ -142,6 +145,7 @@ async fn disconnection_resolves_all_pending_sends() {
         epoch: Epoch(1),
         head: Seq(0),
         meta: meta.clone(),
+        start: None,
     };
     let server = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
@@ -161,6 +165,7 @@ async fn disconnection_resolves_all_pending_sends() {
             after: None,
             ephemeral: false,
             tail: None,
+            before: None,
         },
     )
     .await
@@ -202,6 +207,7 @@ async fn idle_durable_subscriber_keeps_transport_fresh_without_semantic_activity
             after: Some((hello.epoch, hello.head)),
             ephemeral: false,
             tail: None,
+            before: None,
         },
     )
     .await
@@ -291,6 +297,7 @@ async fn transport_status_bypasses_only_the_item_ephemeral_filter() {
             after: None,
             ephemeral: false,
             tail: None,
+            before: None,
         })
         .unwrap();
     let item = ItemId::new();

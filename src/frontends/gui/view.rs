@@ -399,6 +399,9 @@ pub struct HarnessView {
     /// The row at the top of the viewport when the zoom changed and its offset from the
     /// viewport's top; the first layout at the new zoom puts it back there.
     anchor: Option<(ItemId, f32)>,
+    /// The session and history start the last frame laid out: when older
+    /// history is prepended, the top visible row keeps its place.
+    history_seen: Option<(Option<SessionId>, Option<Seq>)>,
     /// Focus swells fired so far (keys the swell tween); 0 while none is running.
     swell: u32,
     was_focused: bool,
@@ -515,6 +518,7 @@ impl Default for HarnessView {
             zoom: Zoom::default(),
             zoom_shown: None,
             anchor: None,
+            history_seen: None,
             swell: 0,
             was_focused: false,
         }
@@ -707,6 +711,16 @@ impl HarnessView {
     pub fn request_visible_rows(&self, bridge: &super::bridge::Bridge) {
         if let Some(prepared) = &self.retained_prepared {
             bridge.set_visible_rows(&prepared.source, &self.visible_rows, &self.markdown_scroll);
+            // The oldest item held is on screen and older history exists: fetch it.
+            let source = &prepared.source;
+            if let Some(start) = source.history_start
+                && self
+                    .visible_rows
+                    .iter()
+                    .any(|row| source.order.front() == Some(&row.id))
+            {
+                bridge.load_earlier(start);
+            }
         }
     }
 
@@ -791,6 +805,15 @@ impl HarnessView {
             let animating = self.anim.animates();
             let (view_top, view_bottom) =
                 (self.frame.scroll - 240., self.frame.scroll + rows_h + 240.);
+            let history = (model.session, model.history_start);
+            if self.anchor.is_none()
+                && self
+                    .history_seen
+                    .is_some_and(|(session, start)| session == history.0 && start != history.1)
+            {
+                self.anchor = self.top_visible();
+            }
+            self.history_seen = Some(history);
             let mut anchor_top = None;
             for id in &model.order {
                 let Some(row) = prepared.rows.get(id) else {
@@ -840,7 +863,11 @@ impl HarnessView {
                 if let Some(top) = anchor_top {
                     self.scroll.anchor(top - dy, (total - rows_h).max(0.));
                 }
-                self.anchor = None;
+                // Rows above the anchor that are still being prepared would move it
+                // again (prepended history): hold it until preparation is complete.
+                if prepared.complete {
+                    self.anchor = None;
+                }
             }
         }
         for prompt in state

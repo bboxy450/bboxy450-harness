@@ -116,6 +116,7 @@ impl UnixServer {
                 after: Some((hello.epoch, hello.head)),
                 ephemeral: false,
                 tail: None,
+                before: None,
             })
             .map_err(|_| io::Error::other("session closed"))?;
         lifecycle.set_approver(false);
@@ -139,6 +140,7 @@ impl UnixServer {
                             lifecycle = gateway.subscribe(Subscribe {
                                 session: gateway.session(), after: Some((hello.epoch, hello.head)), ephemeral: false,
                                 tail: None,
+                                before: None,
                             }).map_err(|_| io::Error::other("session closed"))?;
                         }
                     }
@@ -291,6 +293,7 @@ mod close_tests {
             after: Some((hello.epoch, hello.head)),
             ephemeral: false,
             tail: None,
+            before: None,
         };
         let mut face = gateway.subscribe(request.clone()).unwrap();
         let held = Arc::new(TerminalWriteHold::default());
@@ -397,7 +400,20 @@ impl UnixClient {
         sub: Subscribe,
         approver: bool,
     ) -> Result<(Self, Subscription), ClientError> {
-        Self::connect_request(path, Some(sub.session), sub.after, sub.ephemeral, approver).await
+        let catch_up = CATCH_UP.load(std::sync::atomic::Ordering::Relaxed);
+        let window = sub
+            .tail
+            .map(|tail| (tail, sub.before))
+            .or((sub.after.is_none() && catch_up > 0).then_some((catch_up, None)));
+        Self::connect_request(
+            path,
+            Some(sub.session),
+            sub.after,
+            sub.ephemeral,
+            approver,
+            window,
+        )
+        .await
     }
     /// Learn the session from Hello at an arbitrary host-chosen seat address.
     /// Catch-up for this process's views: a fresh view (no cursor) asks for
@@ -412,7 +428,26 @@ impl UnixClient {
         ephemeral: bool,
         approver: bool,
     ) -> Result<(Self, Subscription), ClientError> {
-        Self::connect_request(path, None, after, ephemeral, approver).await
+        let tail = CATCH_UP.load(std::sync::atomic::Ordering::Relaxed);
+        let window = (after.is_none() && tail > 0).then_some((tail, None));
+        Self::connect_request(path, None, after, ephemeral, approver, window).await
+    }
+    /// [`Self::discover`] for a view that catches up with only the last `tail`
+    /// items; older items come as pages ([`Self::page`]).
+    pub async fn discover_tail(
+        path: &Path,
+        after: Option<(Epoch, Seq)>,
+        ephemeral: bool,
+        approver: bool,
+        tail: u32,
+    ) -> Result<(Self, Subscription), ClientError> {
+        // A process-wide catch-up (the phone's) wins over the caller's.
+        let tail = match CATCH_UP.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => tail,
+            set => set,
+        };
+        let window = (after.is_none() && tail > 0).then_some((tail, None));
+        Self::connect_request(path, None, after, ephemeral, approver, window).await
     }
     async fn connect_request(
         path: &Path,
@@ -420,12 +455,15 @@ impl UnixClient {
         after: Option<(Epoch, Seq)>,
         ephemeral: bool,
         approver: bool,
+        window: Option<(u32, Option<Seq>)>,
     ) -> Result<(Self, Subscription), ClientError> {
         bbt_rt::assert_not_ui_thread();
         let mut sub = serde_json::json!({"after": after, "ephemeral": ephemeral});
-        let tail = CATCH_UP.load(std::sync::atomic::Ordering::Relaxed);
-        if after.is_none() && tail > 0 {
+        if let Some((tail, before)) = window {
             sub["tail"] = tail.into();
+            if let Some(before) = before {
+                sub["before"] = serde_json::to_value(before).unwrap();
+            }
         }
         if let Some(session) = session {
             sub["session"] = serde_json::to_value(session).unwrap();

@@ -121,6 +121,7 @@ fn subscribe(g: &InProc, approver: bool) -> Subscription {
             after: None,
             ephemeral: true,
             tail: None,
+            before: None,
         })
         .unwrap();
     sub.set_approver(approver);

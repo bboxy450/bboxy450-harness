@@ -413,3 +413,4 @@ eval-native:
 LEAN ?= lean
 test-gui-replay-lean:
 	"$(LEAN)" verification/GuiReplay.lean
+	"$(LEAN)" verification/GuiWindow.lean

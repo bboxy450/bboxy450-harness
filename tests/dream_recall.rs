@@ -224,6 +224,7 @@ async fn recall_engine_actual_request_has_separate_user_reference_after_successf
             after: None,
             ephemeral: false,
             tail: None,
+            before: None,
         })
         .unwrap();
     gateway
@@ -401,6 +402,7 @@ async fn recall_acp_real_first_prompt_after_handoff_and_before_user_request() {
             after: None,
             ephemeral: false,
             tail: None,
+            before: None,
         })
         .unwrap();
     gateway

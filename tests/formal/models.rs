@@ -1285,6 +1285,184 @@ fn replay_tail(mode: u8) -> Model {
     );
     m
 }
+// A view opens on its newest item and pages older items in on demand
+// (src/gateway/mod.rs Hub::page, src/frontends/gui/bridge.rs consume_from,
+// Transcript::prepend). Four items; the window opens holding item 3. A page
+// answers "items before `before`" from whatever log the hub holds when it
+// serves; the view takes it only if its epoch is the view's and `before` is
+// still the view's start. One log reset (A, then B) leaves the new window at
+// the same start as the old one, so only the epoch tells their pages apart.
+// mode 1 drops the start check, mode 2 the epoch check, mode 3 serves pages
+// that hold no item (`items.max(1)` removed).
+pub fn history_window(mode: u8) -> Model {
+    const LO: usize = 0; // lowest held item; items LO..4 are held
+    const LOG: usize = 1;
+    const VIEW: usize = 2;
+    const PENDING: usize = 3; // 0 idle, 1 requested, 2 served
+    const BEFORE: usize = 4;
+    const SERVED: usize = 5; // epoch of the log that served the page
+    const STALE: usize = 6; // a served page delivered again later
+    const STALE_BEFORE: usize = 7;
+    const STALE_EPOCH: usize = 8;
+    const RESETS: usize = 9;
+    const FOREIGN: usize = 10;
+    const HELD: usize = 11; // HELD + i: times item i is held, saturating at 2
+    let mut m = base::<15>(
+        "HistoryWindow",
+        mode != 0,
+        &[
+            ("lo", 4, 3),
+            ("log_epoch", 2, 1),
+            ("view_epoch", 2, 1),
+            ("pending", 2, 0),
+            ("before", 4, 0),
+            ("served", 2, 0),
+            ("stale", 1, 0),
+            ("stale_before", 4, 0),
+            ("stale_epoch", 2, 0),
+            ("resets", 1, 0),
+            ("foreign", 1, 0),
+            ("held0", 2, 0),
+            ("held1", 2, 0),
+            ("held2", 2, 0),
+            ("held3", 2, 1),
+        ],
+    );
+    m.name = match mode {
+        0 => "HarnessHistoryWindow",
+        1 => "BrokenHarnessHistoryWindowStart",
+        2 => "BrokenHarnessHistoryWindowEpoch",
+        _ => "BrokenHarnessHistoryWindowEmptyPage",
+    }
+    .into();
+    let request = m.actions.len();
+    act(
+        &mut m,
+        "RequestEarlier",
+        all([eq(PENDING, 0), Int(0).lt(Var(LO)), Var(VIEW).eq(Var(LOG))]),
+        &[(PENDING, Int(1)), (BEFORE, Var(LO))],
+    );
+    let serve = m.actions.len();
+    act(
+        &mut m,
+        "Serve",
+        eq(PENDING, 1),
+        &[(PENDING, Int(2)), (SERVED, Var(LOG))],
+    );
+    // What the view takes, given the page's `before` and serving epoch.
+    let fresh = |before: usize, epoch: usize| {
+        let start = Var(before).eq(Var(LO));
+        let same = Var(epoch).eq(Var(VIEW));
+        match mode {
+            1 => same,
+            2 => start,
+            _ => start.and(same),
+        }
+    };
+    let take = |before: usize, epoch: usize, k: i64| -> Vec<(usize, Expr)> {
+        // The page holds items i with before - k <= i < before.
+        let mut u = vec![];
+        let mut lo = Int(0);
+        for b in 0..=4i64 {
+            lo = Var(before).eq(Int(b)).ite(Int((b - k).max(0)), lo);
+        }
+        u.push((LO, lo));
+        for i in 0..4i64 {
+            let held = HELD + i as usize;
+            let paged = Int(i).lt(Var(before)).and(Var(before).le(Int(i + k)));
+            u.push((held, paged.ite(eq(held, 0).ite(Int(1), Int(2)), Var(held))));
+        }
+        u.push((FOREIGN, Var(epoch).eq(Var(VIEW)).ite(Var(FOREIGN), Int(1))));
+        u
+    };
+    let sizes: &[i64] = if mode == 3 { &[0] } else { &[1, 2] };
+    let mut accepts = vec![];
+    for &k in sizes {
+        let mut u = take(BEFORE, SERVED, k);
+        u.extend([
+            (PENDING, Int(0)),
+            (STALE, Int(1)),
+            (STALE_BEFORE, Var(BEFORE)),
+            (STALE_EPOCH, Var(SERVED)),
+        ]);
+        accepts.push(m.actions.len());
+        act(
+            &mut m,
+            &format!("AcceptPage{k}"),
+            all([
+                eq(PENDING, 2),
+                Int(k).le(Var(BEFORE)),
+                fresh(BEFORE, SERVED),
+            ]),
+            &u,
+        );
+        let mut u = take(STALE_BEFORE, STALE_EPOCH, k);
+        u.push((STALE, Int(0)));
+        act(
+            &mut m,
+            &format!("AcceptStalePage{k}"),
+            all([
+                eq(STALE, 1),
+                Int(k).le(Var(STALE_BEFORE)),
+                fresh(STALE_BEFORE, STALE_EPOCH),
+            ]),
+            &u,
+        );
+    }
+    let discard = m.actions.len();
+    act(
+        &mut m,
+        "DiscardPage",
+        all([eq(PENDING, 2), fresh(BEFORE, SERVED).negate()]),
+        &[(PENDING, Int(0))],
+    );
+    act(&mut m, "DropStale", eq(STALE, 1), &[(STALE, Int(0))]);
+    act(
+        &mut m,
+        "ResetLog",
+        eq(RESETS, 0),
+        &[(LOG, Int(2)), (RESETS, Int(1))],
+    );
+    let reopen = m.actions.len();
+    act(
+        &mut m,
+        "ReopenWindow",
+        Var(VIEW).eq(Var(LOG)).negate(),
+        &[
+            (VIEW, Var(LOG)),
+            (LO, Int(3)),
+            (FOREIGN, Int(0)),
+            (HELD, Int(0)),
+            (HELD + 1, Int(0)),
+            (HELD + 2, Int(0)),
+            (HELD + 3, Int(1)),
+        ],
+    );
+    for i in 0..4i64 {
+        let held = HELD + i as usize;
+        safe(
+            &mut m,
+            &format!("HeldIsContiguousSuffix{i}"),
+            Var(LO).le(Int(i)).ite(eq(held, 1), eq(held, 0)),
+        );
+    }
+    safe(&mut m, "NoForeignEpochItem", eq(FOREIGN, 0));
+    for fair in [
+        vec![request],
+        vec![serve],
+        accepts,
+        vec![discard],
+        vec![reopen],
+    ] {
+        m.weak_fair.push(fair);
+    }
+    m.responses.push(Response {
+        name: "HistoryEventuallyWhole".into(),
+        request: Bool(true),
+        response: all([eq(LO, 0), Var(VIEW).eq(Var(LOG))]),
+    });
+    m
+}
 // Shutdown's bounded scheduling abstraction: one fork can be in progress at
 // the first killpg. It publishes before a second watch opportunity; signalled
 // processes exit before escalation. Real 5ms/250ms timing stays a process
@@ -7794,6 +7972,10 @@ pub fn corpus() -> Vec<(Model, &'static str)> {
     registration.name = "BrokenHarnessSubscriberReplayRegistration".into();
     out.push((registration, "safety"));
     out.push((replay_tail(2), "safety"));
+    out.push((history_window(0), "pass"));
+    out.push((history_window(1), "safety"));
+    out.push((history_window(2), "safety"));
+    out.push((history_window(3), "liveness"));
     out.push((store_writer_lease(0), "pass"));
     out.push((store_writer_lease(1), "safety"));
     out.push((store_writer_lease(2), "safety"));

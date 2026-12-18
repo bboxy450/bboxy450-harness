@@ -425,6 +425,7 @@ mod tests {
                     after: None,
                     ephemeral: false,
                     tail: None,
+                    before: None,
                 })
                 .unwrap();
             g.send(OpEnvelope {

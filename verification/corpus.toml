@@ -2692,3 +2692,23 @@ frontend = "project"
 name = "BrokenHarnessInterruptTerminalClose"
 expected = "liveness"
 frontend = "project"
+
+[[model]]
+name = "HarnessHistoryWindow"
+expected = "pass"
+frontend = "project"
+
+[[model]]
+name = "BrokenHarnessHistoryWindowStart"
+expected = "safety"
+frontend = "project"
+
+[[model]]
+name = "BrokenHarnessHistoryWindowEpoch"
+expected = "safety"
+frontend = "project"
+
+[[model]]
+name = "BrokenHarnessHistoryWindowEmptyPage"
+expected = "liveness"
+frontend = "project"

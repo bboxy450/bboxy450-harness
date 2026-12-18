@@ -198,6 +198,7 @@ async fn fork_is_self_contained_and_builds_the_same_first_request() {
             after: Some((hello.epoch, hello.head)),
             ephemeral: false,
             tail: None,
+            before: None,
         })
         .unwrap();
     g.send(support::prompt(&g, "continue")).unwrap();
@@ -217,6 +218,7 @@ async fn fork_is_self_contained_and_builds_the_same_first_request() {
             after: Some((hello.epoch, hello.head)),
             ephemeral: false,
             tail: None,
+            before: None,
         })
         .unwrap();
     g.send(support::prompt(&g, "continue")).unwrap();

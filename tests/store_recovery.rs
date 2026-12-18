@@ -144,6 +144,7 @@ async fn trusted_head_cursors_survive_reassigned_sequences() {
         after: Some((Epoch(epoch), Seq(seq))),
         ephemeral: false,
         tail: None,
+        before: None,
     };
     let mut stale = gateway.subscribe(request(1, 10)).unwrap();
     assert!(matches!(

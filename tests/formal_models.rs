@@ -72,6 +72,36 @@ fn gui_polish_pending_native_models_and_controls() {
 }
 
 #[test]
+fn history_window_native_model_and_controls() {
+    let root = std::path::PathBuf::from(
+        std::env::var("HISTORY_FORMAL_OUT").unwrap_or_else(|_| "target/history/formal".into()),
+    );
+    std::fs::create_dir_all(&root).unwrap();
+    let mut manifest = String::new();
+    for (mode, expected) in [(0, "pass"), (1, "safety"), (2, "safety"), (3, "liveness")] {
+        let model = models::history_window(mode);
+        if mode == 0 {
+            let checked = model.check(1_000_000).unwrap();
+            // A then B at the same start: the old epoch's page is in flight or
+            // retained while the reopened window waits at item 3.
+            assert!(
+                checked
+                    .states
+                    .iter()
+                    .any(|s| s[2] == 2 && s[0] == 3 && s[7] == 3 && s[8] == 1),
+                "a stale page from the old epoch must meet the new window at the same start"
+            );
+            assert!(
+                checked.states.iter().any(|s| s[0] == 0),
+                "history loads whole"
+            );
+        }
+        export::export(model, expected, &root, &mut manifest).unwrap();
+    }
+    std::fs::write(root.join("manifest.tsv"), manifest).unwrap();
+}
+
+#[test]
 fn scroll_native_models_and_controls() {
     let root = std::path::PathBuf::from(
         std::env::var("SCROLL_FORMAL_OUT").unwrap_or_else(|_| "target/scroll/formal".into()),

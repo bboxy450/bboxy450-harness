@@ -506,6 +506,7 @@ async fn live_watch_uses_the_same_usage_and_spill_path_for_both_formats() {
                 after: None,
                 ephemeral: false,
                 tail: None,
+                before: None,
             })
             .unwrap();
         let mut ended = 0;
@@ -633,6 +634,7 @@ async fn preview_boundaries_are_cut_only_after_redaction() {
             after: None,
             ephemeral: false,
             tail: None,
+            before: None,
         })
         .unwrap();
     loop {
@@ -791,6 +793,7 @@ async fn a_watched_native_log_streams_live_and_continues_on_an_acp_agent_with_th
             after: None,
             ephemeral: false,
             tail: None,
+            before: None,
         })
         .unwrap();
     let mut seen = vec![];
@@ -839,6 +842,7 @@ async fn a_watched_native_log_streams_live_and_continues_on_an_acp_agent_with_th
             after: Some((next.hello().epoch, next.hello().head)),
             ephemeral: false,
             tail: None,
+            before: None,
         })
         .unwrap();
     next.send(support::prompt(&next, "what failed?")).unwrap();

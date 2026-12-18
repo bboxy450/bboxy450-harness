@@ -1306,3 +1306,14 @@ implementation_tests = ["tests/acp_agent.rs", "tests/fixtures/acp-agent/fake_age
 assumptions = "One actor; up to eight distinct failed turn identities, six failed resumes per chain, saturated back-off, one face restart bit and A-B-A face selection. A terminal Close can race a running turn, pending interrupt or resume. An explicit lifecycle Close ends the modelled work and is represented by dismissal. One ACP agent process can exit while that interrupt waits. A successful load of the same adapter session is abstracted as one action. Weak fairness of the ready deadline, reload and successful resume; a permanently broken agent cannot receive a prompt. Wire and restart events can stutter. ACP capability negotiation, replay rejection, elapsed time and process I/O remain implementation witnesses in acp_agent.rs. No Rust refinement proof."
 property = "At most one automatic Continue per interrupt, none after operator cancel or replacement. Terminal Close during work or recovery leaves the interrupt live. Failed resume re-arms. After agent-side cancel followed by EOF, load the retained adapter session before sending Continue. Under the bounded failures and weak fairness, a pending interrupt eventually sends Continue or is dismissed."
 checks = ["make test-formal", "make test"]
+
+[[contract]]
+name = "HarnessHistoryWindow"
+title = "An old session opens on its newest items; older pages join whole, once, and only in their own epoch."
+models = ["HarnessHistoryWindow", "BrokenHarnessHistoryWindowStart", "BrokenHarnessHistoryWindowEpoch", "BrokenHarnessHistoryWindowEmptyPage"]
+controls = [{name="BrokenHarnessHistoryWindowStart", expected="safety"}, {name="BrokenHarnessHistoryWindowEpoch", expected="safety"}, {name="BrokenHarnessHistoryWindowEmptyPage", expected="liveness"}]
+sources = ["src/gateway/mod.rs", "src/gateway/unix.rs", "src/frontends/gui/bridge.rs", "src/frontends/gui/model.rs", "tests/formal/models.rs", "verification/GuiWindow.lean"]
+implementation_tests = ["src/gateway/mod.rs"]
+assumptions = "Four items, a one-item window, pages of one or two items, one log reset, one stale redelivery. Item boundaries are abstracted: a page holds whole items (proved over arbitrary logs by GuiWindow.lean and the window_tests proptests). Request, serve, accept, discard and reopen are weakly fair; reset and stale delivery are not. Socket transport, GUI scrolling and real timing remain implementation tests."
+property = "Held items are always one contiguous suffix with each item held once; no item from another epoch joins the view; history eventually loads whole. Dropping the start check duplicates a page, dropping the epoch check admits the old log's page after A then B at the same start, and an empty page never finishes."
+checks = ["make test-formal", "make test"]

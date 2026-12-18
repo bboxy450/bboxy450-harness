@@ -201,6 +201,7 @@ async fn trial(
             after: None,
             ephemeral: true,
             tail: None,
+            before: None,
         })
         .unwrap();
     let op = |op| OpEnvelope {

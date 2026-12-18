@@ -3681,7 +3681,7 @@ mod python_emit_tests {
         // Text we did not generate is untouched, a trailing reminder-shaped line included.
         for own in [
             format!("fix the bug\n{line}"),
-            format!("notes\n{{\"focus\":1}}"),
+            "notes\n{\"focus\":1}".to_string(),
         ] {
             assert!(injected_turn(&own).is_none(), "{own}");
         }
