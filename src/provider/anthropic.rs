@@ -122,6 +122,7 @@ impl Anthropic {
         }
         if !req.tools.is_empty() {
             let mut tools = req.tools.into_iter().map(|tool| {
+                let tool = tool.portable();
                 json!({"name":tool.name,"description":tool.description,"input_schema":tool.parameters})
             }).collect::<Vec<_>>();
             mark(tools.last_mut().unwrap());

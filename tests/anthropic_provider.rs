@@ -458,6 +458,72 @@ async fn request_shape_preserves_pairing_and_prefix_bytes_and_uses_only_api_key(
     );
     assert_eq!(original[0]["content"], "Exact system\nline");
 }
+/// The Messages API answers HTTP 400 for `oneOf`/`anyOf`/`allOf` at the top of an
+/// `input_schema`; one such MCP tool (bboxy `harness_profiles`, `seat_spawn`) failed
+/// every turn of the anthropic profile. No sent schema may carry one, and flattening
+/// keeps every property, every allOf requirement and the alternative groups.
+#[tokio::test]
+async fn top_level_schema_combinators_are_flattened_before_the_wire() {
+    let server = sse_server::Server::start(vec![sse_server::ok(fixture("429-then-success"))]).await;
+    let mut req = request();
+    req.tools = vec![
+        ToolDef {
+            name: "spawn".into(),
+            description: "Spawn a seat".into(),
+            parameters: json!({
+                "type":"object",
+                "properties":{"cwd":{"type":"string"}},
+                "required":["cwd"],
+                "oneOf":[
+                    {"properties":{"profile":{"type":"string"}},"required":["profile"]},
+                    {"properties":{"agent":{"type":"string"},"args":{"type":"array"}},"required":["agent","args"]}
+                ],
+                "allOf":[{"properties":{"name":{"type":"string"}},"required":["name"]}]
+            }),
+        },
+        ToolDef {
+            name: "list".into(),
+            description: String::new(),
+            parameters: json!({"anyOf":[{"required":["a"]},{"required":["b"]}]}),
+        },
+    ];
+    let compat = tools_wire(&req.tools);
+    client(&server)
+        .stream(req, CancellationToken::new())
+        .collect::<Vec<_>>()
+        .await;
+    let (_, body) = captured(&server, 0);
+    // The OpenAI-compatible wire (OpenRouter, Gemini, OpenAI) sends the same root.
+    for (anthropic, openai) in body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(compat.as_array().unwrap())
+    {
+        assert_eq!(anthropic["input_schema"], openai["function"]["parameters"]);
+        assert_eq!(anthropic["description"], openai["function"]["description"]);
+    }
+    for tool in body["tools"].as_array().unwrap() {
+        for key in ["oneOf", "anyOf", "allOf"] {
+            assert!(tool["input_schema"].get(key).is_none(), "{key} in {tool}");
+        }
+        assert_eq!(tool["input_schema"]["type"], "object");
+    }
+    let spawn = &body["tools"][0];
+    let properties = spawn["input_schema"]["properties"].as_object().unwrap();
+    for name in ["cwd", "profile", "agent", "args", "name"] {
+        assert!(properties.contains_key(name), "lost property {name}");
+    }
+    assert_eq!(spawn["input_schema"]["required"], json!(["cwd", "name"]));
+    assert_eq!(
+        spawn["description"],
+        "Spawn a seat\n\nInput constraint: provide exactly one of these parameter groups: (profile) | (agent, args)."
+    );
+    assert_eq!(
+        body["tools"][1]["description"],
+        "Input constraint: provide at least one of these parameter groups: (a) | (b)."
+    );
+}
 #[tokio::test]
 async fn tool_choices_profile_defaults_and_invalid_pairing() {
     let server =

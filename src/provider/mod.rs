@@ -35,7 +35,7 @@ pub fn tools_wire(tools: &[ToolDef]) -> Value {
     json!(
         tools
             .iter()
-            .map(|t| json!({"type":"function","function":t}))
+            .map(|t| json!({"type":"function","function":t.clone().portable()}))
             .collect::<Vec<_>>()
     )
 }
@@ -45,6 +45,79 @@ pub struct ToolDef {
     pub name: String,
     pub description: String,
     pub parameters: Value,
+}
+impl ToolDef {
+    /// The same tool with a schema every provider accepts at the root.
+    pub fn portable(self) -> Self {
+        let (parameters, description) = flatten_top_level(self.parameters, self.description);
+        Self {
+            name: self.name,
+            description,
+            parameters,
+        }
+    }
+}
+/// Anthropic refuses `oneOf`, `anyOf` and `allOf` at the top of a tool schema with
+/// HTTP 400 (observed 2026-12-17); Gemini and OpenAI's root context reject them too.
+/// One such MCP tool fails every turn, so every wire sends a plain object root: the
+/// branches' properties merge into it, `allOf` requirements stay required, and
+/// `oneOf`/`anyOf` requirement groups move into the description.
+fn flatten_top_level(mut schema: Value, mut description: String) -> (Value, String) {
+    let Some(object) = schema.as_object_mut() else {
+        return (schema, description);
+    };
+    let mut groups = Vec::new();
+    for key in ["allOf", "oneOf", "anyOf"] {
+        let Some(Value::Array(branches)) = object.remove(key) else {
+            continue;
+        };
+        let mut alternatives = Vec::new();
+        for branch in branches {
+            if let Some(properties) = branch["properties"].as_object() {
+                let merged = object.entry("properties").or_insert_with(|| json!({}));
+                if let Some(merged) = merged.as_object_mut() {
+                    for (name, property) in properties {
+                        merged.entry(name).or_insert_with(|| property.clone());
+                    }
+                }
+            }
+            let required = branch["required"]
+                .as_array()
+                .map(|names| names.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+                .unwrap_or_default();
+            if key == "allOf" {
+                let top = object.entry("required").or_insert_with(|| json!([]));
+                if let Some(top) = top.as_array_mut() {
+                    for name in required {
+                        if !top.iter().any(|v| v == name) {
+                            top.push(json!(name));
+                        }
+                    }
+                }
+            } else if !required.is_empty() {
+                alternatives.push(format!("({})", required.join(", ")));
+            }
+        }
+        if !alternatives.is_empty() {
+            let quantity = if key == "oneOf" {
+                "exactly one"
+            } else {
+                "at least one"
+            };
+            groups.push(format!(
+                "Input constraint: provide {quantity} of these parameter groups: {}.",
+                alternatives.join(" | ")
+            ));
+        }
+    }
+    object.entry("type").or_insert_with(|| json!("object"));
+    for group in groups {
+        if !description.is_empty() {
+            description.push_str("\n\n");
+        }
+        description.push_str(&group);
+    }
+    (schema, description)
 }
 #[derive(Clone, Debug)]
 pub enum ToolChoice {
