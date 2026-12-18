@@ -432,6 +432,8 @@ sources = [
     "src/python_execute/cron.rs",
     "src/python_execute/mod.rs",
     "src/python_execute/process.rs",
+    # Remote host transport (ssh launch, relay) remains implementation-only; runs share the local execution model.
+    "src/python_execute/remote.rs",
     "src/python_execute/server.rs",
     "src/python_execute/tests.rs",
     "src/python_execute/wake.rs",
