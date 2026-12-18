@@ -34,15 +34,20 @@ pub fn clipped_through(log: &[Envelope]) -> Seq {
         .max()
         .unwrap_or(Seq(0))
 }
-/// Where the replayed history was last rewritten: the latest trim or summary item.
+/// Where what a provider signed its reasoning against last changed: the latest trim or
+/// summary (the history) or `tool_search` call (the request's tool list).
 pub fn rewritten_at(log: &[Envelope]) -> Seq {
     log.iter()
-        .filter_map(|e| match e.event {
+        .filter_map(|e| match &e.event {
             Event::ItemCompleted {
                 status: ItemStatus::Completed,
                 body: Item::ContextTrim { .. } | Item::Compaction { .. },
                 ..
             } => e.seq,
+            Event::ItemCompleted {
+                body: Item::ToolCall { name, .. },
+                ..
+            } if name == crate::tools::TOOL_SEARCH => e.seq,
             _ => None,
         })
         .max()
@@ -82,10 +87,11 @@ pub fn reduced(log: &[Envelope]) -> Vec<Envelope> {
             {
                 return None;
             }
-            // A provider signs its reasoning against the conversation before it
-            // (Anthropic refuses a thinking block replayed after other history, HTTP 400).
-            // A trim or summary rewrites that history, in the middle of a turn too, so
-            // reasoning recorded before the latest one is never replayed.
+            // A provider signs its reasoning against the conversation and tool list it saw
+            // (Anthropic refuses a thinking block replayed after other history or beside
+            // other tools, HTTP 400). A trim or summary rewrites that history and a
+            // `tool_search` grows that list, in the middle of a turn too, so reasoning
+            // recorded before the latest one is never replayed.
             if let Event::ItemCompleted {
                 item,
                 body: Item::Reasoning { .. },

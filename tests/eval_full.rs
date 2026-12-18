@@ -42,8 +42,9 @@ enum Wire {
 const FAR_TOOL: &str = "mcp__fixture__tool_140";
 const COMPACTED: &str = "# Earlier conversation (compacted";
 
-/// What a thinking block is bound to: the conversation before it, cache marks aside.
-fn sign(before: &[Value]) -> String {
+/// What a thinking block is bound to: the conversation before it and the tool list, cache
+/// marks aside.
+fn sign(before: &[Value], tools: &Value) -> String {
     fn strip(v: &mut Value) {
         match v {
             Value::Object(map) => {
@@ -54,7 +55,7 @@ fn sign(before: &[Value]) -> String {
             _ => {}
         }
     }
-    let mut before = json!(before);
+    let mut before = json!([before, tools]);
     strip(&mut before);
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     before.to_string().hash(&mut hasher);
@@ -72,7 +73,9 @@ fn check(wire: Wire, body: &Value) -> Result<(), String> {
                     .flatten()
                     .enumerate()
                 {
-                    if block["type"] == "thinking" && block["signature"] != sign(&messages[..i]) {
+                    if block["type"] == "thinking"
+                        && block["signature"] != sign(&messages[..i], &body["tools"])
+                    {
                         return Err(format!(
                             "messages.{i}.content.{j}: Invalid `signature` in `thinking` block. The block is bound to a different conversation."
                         ));
@@ -177,7 +180,7 @@ fn reply(wire: Wire, body: &Value, step: Step, n: usize, size: usize) -> Vec<u8>
             );
             event(
                 "content_block_delta",
-                json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":sign(&messages)}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":sign(&messages, &body["tools"])}}),
             );
             event(
                 "content_block_stop",
@@ -542,11 +545,13 @@ async fn eval_full_grader_fails_a_trial_that_used_the_shell() {
 fn eval_full_controls_refuse_stale_thinking_and_too_many_tools() {
     let user = json!({"role":"user","content":[{"type":"text","text":"hi"}]});
     let thought = |sig: String| json!({"role":"assistant","content":[{"type":"thinking","thinking":"","signature":sig}]});
-    let bound = json!({"messages":[user, thought(sign(std::slice::from_ref(&user)))]});
+    let bound =
+        json!({"messages":[user, thought(sign(std::slice::from_ref(&user), &Value::Null))]});
     assert!(check(Wire::Anthropic, &bound).is_ok());
     // the same block after a summary replaced the history before it
     let summary = json!({"role":"user","content":[{"type":"text","text":"summary"}]});
-    let stale = json!({"messages":[summary, thought(sign(std::slice::from_ref(&user)))]});
+    let stale =
+        json!({"messages":[summary, thought(sign(std::slice::from_ref(&user), &Value::Null))]});
     assert!(
         check(Wire::Anthropic, &stale)
             .unwrap_err()
@@ -557,10 +562,13 @@ fn eval_full_controls_refuse_stale_thinking_and_too_many_tools() {
     assert!(
         check(
             Wire::Anthropic,
-            &json!({"messages":[marked, thought(sign(std::slice::from_ref(&user)))]})
+            &json!({"messages":[marked, thought(sign(std::slice::from_ref(&user), &Value::Null))]})
         )
         .is_ok()
     );
+    // the same block beside a tool list that tool_search has grown
+    let grown = json!({"tools":[{"name":"found"}],"messages":[user, thought(sign(std::slice::from_ref(&user), &Value::Null))]});
+    assert!(check(Wire::Anthropic, &grown).is_err());
     let tools = |n: usize| json!({"tools":vec![json!({"type":"function"}); n]});
     assert!(check(Wire::OpenAi, &tools(128)).is_ok());
     assert!(check(Wire::OpenAi, &tools(129)).is_err());
