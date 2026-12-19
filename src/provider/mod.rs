@@ -205,6 +205,9 @@ pub struct OpenAiCompat {
     http: http::Http,
     pub redactor: Set,
     pub options: Options,
+    /// Set once the endpoint refused a request for its images; later requests
+    /// send each image as a text note from the start.
+    text_only: Arc<std::sync::atomic::AtomicBool>,
 }
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -224,50 +227,7 @@ impl Default for Options {
     }
 }
 impl OpenAiCompat {
-    pub fn request_count(&self) -> u32 {
-        self.http.request_count()
-    }
-    pub fn new(
-        endpoint: &str,
-        key: Secret,
-        redactor: Set,
-        options: Options,
-    ) -> Result<Self, ProviderError> {
-        profile::validate_endpoint(endpoint)?;
-        Ok(Self {
-            provider_id: if reqwest::Url::parse(endpoint)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_owned))
-                .as_deref()
-                == Some("openrouter.ai")
-            {
-                "openrouter".into()
-            } else {
-                "openai-compatible".into()
-            },
-            http: http::Http::new(
-                format!("{}/chat/completions", endpoint.trim_end_matches('/')),
-                key,
-                http::Format::OpenAi,
-            )?,
-            redactor,
-            options,
-        })
-    }
-}
-impl Provider for OpenAiCompat {
-    fn id(&self) -> &str {
-        &self.provider_id
-    }
-    fn caps(&self) -> Caps {
-        Caps {
-            images: true,
-            reasoning: true,
-            tool_choice: true,
-            context_tokens: 128_000,
-        }
-    }
-    fn stream(
+    fn send(
         &self,
         mut req: ModelRequest,
         cancel: CancellationToken,
@@ -301,6 +261,104 @@ impl Provider for OpenAiCompat {
             options.backoff = Duration::from_secs(15);
         }
         self.http.stream(body, options, cancel)
+    }
+    pub fn request_count(&self) -> u32 {
+        self.http.request_count()
+    }
+    pub fn new(
+        endpoint: &str,
+        key: Secret,
+        redactor: Set,
+        options: Options,
+    ) -> Result<Self, ProviderError> {
+        profile::validate_endpoint(endpoint)?;
+        Ok(Self {
+            provider_id: if reqwest::Url::parse(endpoint)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_owned))
+                .as_deref()
+                == Some("openrouter.ai")
+            {
+                "openrouter".into()
+            } else {
+                "openai-compatible".into()
+            },
+            http: http::Http::new(
+                format!("{}/chat/completions", endpoint.trim_end_matches('/')),
+                key,
+                http::Format::OpenAi,
+            )?,
+            redactor,
+            options,
+            text_only: Default::default(),
+        })
+    }
+}
+/// Replace each image part with a text note, for a model that takes no images.
+/// Returns whether there was any.
+fn images_as_text(messages: &mut [Value]) -> bool {
+    let mut any = false;
+    for part in messages
+        .iter_mut()
+        .filter_map(|m| m["content"].as_array_mut())
+        .flatten()
+        .filter(|p| p["type"] == "image_url")
+    {
+        *part = json!({"type":"text","text":"[An image was attached here. This model does not take images, so it was not sent.]"});
+        any = true;
+    }
+    any
+}
+impl Provider for OpenAiCompat {
+    fn id(&self) -> &str {
+        &self.provider_id
+    }
+    fn caps(&self) -> Caps {
+        Caps {
+            images: true,
+            reasoning: true,
+            tool_choice: true,
+            context_tokens: 128_000,
+        }
+    }
+    /// A request carrying images that is refused before any output (the model takes
+    /// no images, or every vision endpoint is down) is sent once more with each image
+    /// as a text note, so an attachment never stalls a session that replays it.
+    fn stream(
+        &self,
+        mut req: ModelRequest,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Stream<Item = ModelEvent> + Send>> {
+        use futures_util::StreamExt;
+        if self.text_only.load(std::sync::atomic::Ordering::Relaxed) {
+            images_as_text(&mut req.messages);
+        }
+        let mut plain = req.clone();
+        if !images_as_text(&mut plain.messages) {
+            return self.send(req, cancel);
+        }
+        let this = self.clone();
+        let mut first = self.send(req, cancel.clone());
+        Box::pin(async_stream::stream! {
+            let mut output = false;
+            while let Some(event) = first.next().await {
+                if let ModelEvent::Failed(error) = &event
+                    && !output
+                    && !matches!(error.class, ErrorClass::Cancelled | ErrorClass::Auth)
+                {
+                    if error.class == ErrorClass::BadRequest {
+                        this.text_only.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    let mut second = this.send(plain, cancel);
+                    while let Some(event) = second.next().await {
+                        yield event;
+                    }
+                    return;
+                }
+                output |= !matches!(event, ModelEvent::Retrying { .. });
+                yield event;
+            }
+        })
     }
 }
 /// A free OpenRouter model is often rate-limited upstream while other free

@@ -269,3 +269,39 @@ async fn empty_final_delta_after_tool_finish_preserves_ready_calls() {
         Some(ModelEvent::Finish(Finish::ToolCalls))
     ));
 }
+
+#[tokio::test]
+async fn a_model_that_refuses_images_still_answers_and_later_turns_skip_them() {
+    let text = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/sse/text.sse")).unwrap();
+    let refused = sse_server::Reply {
+        status: 404,
+        body: br#"{"error":{"message":"No endpoints found that support image input","code":404}}"#.to_vec(),
+        ..sse_server::ok(vec![])
+    };
+    let server =
+        sse_server::Server::start(vec![refused, sse_server::ok(text.clone()), sse_server::ok(text)]).await;
+    let provider = client(&server);
+    let mut req = request();
+    req.messages = vec![serde_json::json!({"role":"user","content":[
+        {"type":"text","text":"what is this"},
+        {"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]})];
+    for _ in 0..2 {
+        let events = provider
+            .stream(req.clone(), CancellationToken::new())
+            .collect::<Vec<_>>()
+            .await;
+        assert!(!events.iter().any(|e| matches!(e, ModelEvent::Failed(_))), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, ModelEvent::Text(_))), "{events:?}");
+    }
+    let bodies = server.requests.lock().unwrap().iter().map(|r| {
+        let text = String::from_utf8(r.clone()).unwrap();
+        let (_, body) = text.split_once("\r\n\r\n").unwrap();
+        serde_json::from_str::<serde_json::Value>(body).unwrap()["messages"][0]["content"][1].clone()
+    }).collect::<Vec<_>>();
+    assert_eq!(bodies.len(), 3, "the refusal, its resend, then one request for the next turn");
+    assert_eq!(bodies[0]["type"], "image_url");
+    for body in &bodies[1..] {
+        assert_eq!(body["type"], "text");
+        assert!(body["text"].as_str().unwrap().contains("does not take images"));
+    }
+}
