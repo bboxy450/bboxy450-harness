@@ -583,7 +583,11 @@ impl Preparer {
                 // emit() gets; "source" still shows every character of the raw text.
                 // A peer message, cron firing or Python wake draws its header as that
                 // block too, under its own caption, with the body as Markdown.
-                let injected = f::injected_turn(&text);
+                // A wake's leading `<seat-attention>` brief draws as tags above the
+                // turn; what follows parses as it would without it.
+                let attention = f::seat_attention(&text);
+                let shown = attention.as_ref().map_or(text.as_str(), |a| a.rest);
+                let injected = f::injected_turn(shown);
                 // An injected turn reads caption, its technical fields (a wake's focus,
                 // attention and run; a peer's sender and ids; a cron job) folded under a
                 // chevron the operator can tap, then the message. Hover-only controls
@@ -595,10 +599,18 @@ impl Preparer {
                         face.arguments_closed.then(|| i.record.clone()),
                         &*i.body,
                     ),
-                    None => match f::trailing_object(&text) {
+                    None => match f::trailing_object(shown) {
                         Some((prose, value)) => ("YOU", Some(value), prose),
-                        None => ("YOU", None, text.as_str()),
+                        None => ("YOU", None, shown),
                     },
+                };
+                let due_prose;
+                let prose = match &attention {
+                    Some(a) if !a.due.is_empty() => {
+                        due_prose = format!("{}\n\n{prose}", a.due);
+                        due_prose.as_str()
+                    }
+                    _ => prose,
                 };
                 let doc = if prose.is_empty() && record.is_some() {
                     None
@@ -628,6 +640,12 @@ impl Preparer {
                             f::disclosure(face.arguments_closed, &ink),
                         )
                         .into(),
+                    );
+                }
+                if let Some(a) = &attention {
+                    parts.insert(
+                        0,
+                        named(format!("attention/{id}"), f::attention_tags(a, &ink)).into(),
                     );
                 }
                 let body = if parts.len() == 1 {

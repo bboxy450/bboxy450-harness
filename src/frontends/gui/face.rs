@@ -250,15 +250,35 @@ fn spacer() -> c::Item {
     }
 }
 pub fn pill(label: &str, fg: Rgba, bg: Rgba, size: f32) -> c::Element {
+    chip(None, label, fg, bg, None, 999., size)
+}
+/// A pill with an optional leading symbol, a border and its own corner radius: the
+/// round `pill` is radius 999 without either; a tag is squarer and outlined.
+pub fn chip(
+    symbol: Option<&str>,
+    label: &str,
+    fg: Rgba,
+    bg: Rgba,
+    border: Option<Rgba>,
+    radius: f32,
+    size: f32,
+) -> c::Element {
+    let mut kids = Vec::with_capacity(2);
+    if let Some(name) = symbol {
+        kids.push(fixed(icon(name, fg, size, 1.6)));
+    }
+    kids.push(fixed(line(label, size, 600, fg, false)));
     frame(
         Frame {
             fill: bg,
-            radius: [999.; 4],
-            padding: [1., 7., 1., 7.],
+            border,
+            radius: [radius; 4],
+            padding: [1., 7., 1., if symbol.is_some() { 5. } else { 7. }],
+            gap: 4.,
             row: true,
             ..Default::default()
         },
-        vec![fixed(line(label, size, 600, fg, false))],
+        kids,
     )
 }
 
@@ -348,6 +368,17 @@ pub fn icon_commands(name: &str) -> Option<Vec<P>> {
             vec![[6., 8.], [10.5, 8.]],
             vec![[6., 10.5], [10.5, 10.5]],
         ]),
+        "target" => {
+            let mut v = circle(8., 8., 4.75);
+            v.extend(circle(8., 8., 1.25));
+            v.extend(polys(&[
+                vec![[8., 1.5], [8., 4.25]],
+                vec![[8., 11.75], [8., 14.5]],
+                vec![[1.5, 8.], [4.25, 8.]],
+                vec![[11.75, 8.], [14.5, 8.]],
+            ]));
+            v
+        }
         "search" => {
             let mut v = circle(7., 7., 4.25);
             v.extend(polys(&[vec![[10.25, 10.25], [14., 14.]]]));
@@ -1042,6 +1073,101 @@ pub fn trailing_object(text: &str) -> Option<(&str, serde_json::Value)> {
                 .is_some_and(|o| !o.is_empty())
                 .then(|| (text[..at].trim_end(), value))
         })
+}
+/// A turn's leading `<seat-attention>` brief, produced by bbt-mux `mcp/attention.rs`
+/// (`brief`) and by `python_execute/wake.rs` when the seat did not answer. Display
+/// only: the stored text keeps its tags.
+pub struct Attention<'a> {
+    /// `"ship it"` or `none`; `None` when the brief could not name it.
+    pub focus: Option<&'a str>,
+    /// The tasks tag: `1 live task, nothing due`, `Due before anything else`.
+    pub tasks: &'a str,
+    /// Words after the tag's colon: the next step when the tasks could not be read.
+    pub detail: &'a str,
+    /// The due list, Markdown, drawn above the message.
+    pub due: &'a str,
+    /// Anything due or unread: drawn in the warning tint.
+    pub warn: bool,
+    /// The message after the brief.
+    pub rest: &'a str,
+}
+pub fn seat_attention(text: &str) -> Option<Attention<'_>> {
+    let (inner, rest) = text
+        .strip_prefix("<seat-attention>")?
+        .split_once("</seat-attention>")?;
+    let inner = inner.trim();
+    let (focus, tail) = match inner.strip_prefix("Focus: ") {
+        // Something due: "Focus: X" on its own line, the list below.
+        Some(f) if f.contains('\n') => {
+            let (f, t) = f.split_once('\n')?;
+            (Some(f.trim()), t)
+        }
+        // A quoted focus may hold ". " itself; it ends at its closing quote.
+        Some(f) if f.starts_with('"') => match f[1..].find("\". ") {
+            Some(i) => (Some(&f[..i + 2]), &f[i + 4..]),
+            None => (Some(f), ""),
+        },
+        Some(f) => f
+            .split_once(". ")
+            .map_or((Some(f), ""), |(a, b)| (Some(a), b)),
+        None => (None, inner),
+    };
+    let tail = tail.trim();
+    let (head, due) = tail
+        .split_once('\n')
+        .map_or((tail, ""), |(h, d)| (h, d.trim()));
+    let (tasks, detail) = head.split_once(": ").unwrap_or((head, ""));
+    let tasks = tasks.trim_end_matches([':', '.']);
+    Some(Attention {
+        focus,
+        tasks,
+        detail: detail.trim(),
+        due,
+        warn: !due.is_empty() || !tasks.contains("nothing due"),
+        rest: rest.trim_start_matches(['\n', '\r']),
+    })
+}
+/// The brief as tags: a square-cornered, outlined `Focus:` tag with a target, the
+/// focus in dim words, then the tasks tag; calm cyan, or the warning tint when
+/// something is due or unread. Its text reads `Focus: "…" 1 live task, nothing due`.
+pub fn attention_tags(a: &Attention, ink: &Ink) -> c::Element {
+    let tone = if a.warn { ink.ask } else { hex("#5CC8E8") };
+    let tag = |symbol, label: &str| {
+        fixed(chip(
+            symbol,
+            label,
+            tone,
+            alpha(tone, 0.12),
+            Some(alpha(tone, 0.55)),
+            3.,
+            11.,
+        ))
+    };
+    let mut row = vec![
+        tag(Some("target"), "Focus:"),
+        fill(line(a.focus.unwrap_or("unread"), 12., 500, ink.dim, false)),
+    ];
+    if !a.tasks.is_empty() {
+        row.push(tag(None, a.tasks));
+    }
+    let row = frame(
+        Frame {
+            gap: 6.,
+            row: true,
+            ..Default::default()
+        },
+        row,
+    );
+    if a.detail.is_empty() {
+        return row;
+    }
+    vstack(
+        vec![
+            fixed(row),
+            fixed(c::Element::Text(text(a.detail, 12., 400, ink.dim, false))),
+        ],
+        4.,
+    )
 }
 /// A turn written into the seat by the machine rather than typed by the operator:
 /// its bubble caption, the record its header carries (drawn as an `emit_block`) and
@@ -3568,6 +3694,30 @@ mod python_emit_tests {
                 t.concat()
             })
             .collect()
+    }
+    #[test]
+    fn seat_attention_reads_the_three_brief_forms_and_leaves_the_message() {
+        let a = seat_attention(
+            "<seat-attention>Focus: \"ship. it\". 1 live task, nothing due.</seat-attention>\n\nPython execution completion.",
+        )
+        .unwrap();
+        assert_eq!(a.focus, Some("\"ship. it\""));
+        assert_eq!(a.tasks, "1 live task, nothing due");
+        assert!(!a.warn);
+        assert_eq!(a.rest, "Python execution completion.");
+        let a = seat_attention("<seat-attention>Focus: none. Your tasks could not be read (settling): run attention.get() before you close or start anything.</seat-attention>\n\nhi").unwrap();
+        assert_eq!(a.focus, Some("none"));
+        assert_eq!(a.tasks, "Your tasks could not be read (settling)");
+        assert!(a.detail.starts_with("run attention.get()"));
+        assert!(a.warn);
+        let a = seat_attention("<seat-attention>Focus: \"f\"\nDue before anything else:\n- tasks/x.den: report</seat-attention>\n\nhi").unwrap();
+        assert_eq!(a.tasks, "Due before anything else");
+        assert_eq!(a.due, "- tasks/x.den: report");
+        assert!(a.warn);
+        let a = seat_attention("<seat-attention>Your focus and tasks could not be read: attention_get did not answer.</seat-attention>\n\nhi").unwrap();
+        assert_eq!(a.focus, None);
+        assert!(a.warn);
+        assert!(seat_attention("plain message").is_none());
     }
     #[test]
     fn trailing_object_splits_a_wake_into_prose_and_its_record() {
