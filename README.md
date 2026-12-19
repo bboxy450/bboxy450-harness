@@ -385,6 +385,15 @@ recovery in local ACP metadata. No original sessions are used as prompts.
 sequence guard under delayed redelivery within a session, excluding telemetry,
 reset and ephemeral events. This is an abstraction of the GUI reducer.
 
+For full-seat evals, run `import runpy; runpy.run_path("scripts/eval-catalog.py")["export"](tools, "target/seat.json")` in the seat Python runtime from the harness checkout with an existing target directory.
+Set `export EVAL_MCP_CATALOG="$PWD/target/seat.json"` for both `make eval-full` and
+`EVAL_LANE=full EVAL_MODELS="..." make eval-native`. The local fixture replays the
+external schemas alongside the real Python server and 140 stress tools. Refresh the
+snapshot after server changes. Without a snapshot the scripted check covers only
+the stress fixture and Python. Live full runs require the snapshot. For Anthropic
+set `EVAL_PROVIDER=anthropic` and specify Claude IDs with an Anthropic key or
+`EVAL_ANTHROPIC_PROFILE` naming an unattended Anthropic profile.
+
 For an opt-in live batch set OPENROUTER_API_KEY and run `make eval-native`
 from a clean signed checkout. EVAL_TRIALS defaults to 4. The runner checks
 the free quota and zero prices, prefers GLM and moves past unavailable routes.

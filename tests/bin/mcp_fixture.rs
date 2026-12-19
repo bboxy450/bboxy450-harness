@@ -136,6 +136,15 @@ async fn run() {
                     }
                     continue;
                 }
+                if mode == "catalog" {
+                    let path = std::env::args().nth(2).unwrap();
+                    let tools: Value =
+                        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                    tx.send(json!({"jsonrpc":"2.0","id":id,"result":{"tools":tools}}))
+                        .await
+                        .unwrap();
+                    continue;
+                }
                 let names: Vec<String> = if mode == "many" {
                     // More tools than one request carries (tools::WIRE_TOOLS).
                     (1..=140).map(|n| format!("tool_{n:03}")).collect()

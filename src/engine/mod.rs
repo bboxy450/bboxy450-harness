@@ -636,6 +636,23 @@ impl SessionActor {
             .await?;
         }
         let tools = self.tools.with_mcp(definitions, bindings);
+        #[cfg(feature = "test-fixtures")]
+        if std::env::var_os("EVAL_MCP_CATALOG").is_some() {
+            let names = tools
+                .definitions()
+                .iter()
+                .map(|d| d.wire.name.as_str())
+                .filter(|n| n.starts_with("mcp__"))
+                .collect::<Vec<_>>();
+            self.record_item(
+                Some(turn),
+                Item::Notice {
+                    level: Level::Info,
+                    text: format!("eval registry {}", names.join(" ")),
+                },
+            )
+            .await?;
+        }
         let ctx = turn_loop::Context {
             shell_nudge: crate::tools::ShellNudge::replay(&self.store.events),
             turn,

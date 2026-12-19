@@ -156,7 +156,10 @@ fn step(wire: Wire, body: &Value, shell: bool, compacted: &AtomicUsize) -> Step 
             "bash".into(),
             json!({"command":"head -c 20000 /dev/zero | tr '\\0' x"}),
         ),
-        _ => match tools.iter().find(|t| t.ends_with("__python_execute")) {
+        _ => match tools
+            .iter()
+            .find(|t| *t == "mcp__bboxy_python__python_execute")
+        {
             Some(python) => Step::Call(python.clone(), json!({"source":"print('x' * 20000)"})),
             None => Step::Say("MISSING python_execute"),
         },
@@ -332,6 +335,7 @@ fn grade(log: &[Envelope]) -> Value {
     let mut called = std::collections::BTreeMap::<&str, usize>::new();
     let (mut trims, mut compactions, mut mid_turn) = (0, 0, 0);
     let mut refusals = vec![];
+    let mut warnings = vec![];
     let (mut said, mut failed) = (Value::Null, vec![]);
     let (mut signed, mut ending) = (0, "none");
     let mut working = std::collections::BTreeSet::new();
@@ -341,6 +345,14 @@ fn grade(log: &[Envelope]) -> Value {
             e["kind"].as_str(),
             e["body"]["kind"].as_str(),
         ) {
+            (Some("item_completed"), _, Some("notice"))
+                if e["body"]["level"] != "info"
+                    && e["body"]["text"]
+                        .as_str()
+                        .is_some_and(|t| t.starts_with("mcp ")) =>
+            {
+                warnings.push(e["body"]["text"].clone());
+            }
             (Some("item_started"), Some("tool_call"), _) => {
                 working.insert(e["turn"].to_string());
             }
@@ -353,7 +365,7 @@ fn grade(log: &[Envelope]) -> Value {
                 if e["status"]["status"] == "completed" =>
             {
                 let name = e["body"]["name"].as_str().unwrap_or("");
-                let key = if name.ends_with("__python_execute") {
+                let key = if name == "mcp__bboxy_python__python_execute" {
                     "python_execute"
                 } else if matches!(name, "bash" | "exec") {
                     "shell"
@@ -413,8 +425,10 @@ fn grade(log: &[Envelope]) -> Value {
         && n("tool_search") > 0
         && n("far_tool") > 0
         && mid_turn > 0
+        && ending == "EndTurn"
+        && warnings.is_empty()
         && refusals.is_empty();
-    json!({"lane":"full","python_execute":n("python_execute"),"shell":n("shell"),"tool_search":n("tool_search"),"far_tool":n("far_tool"),
+    json!({"lane":"full","mcp_warnings":warnings,"python_execute":n("python_execute"),"shell":n("shell"),"tool_search":n("tool_search"),"far_tool":n("far_tool"),
         "trims":trims,"compactions":compactions,"mid_turn_compactions":mid_turn,"signed_thoughts":signed,"ending":ending,"refusals":refusals,"said":said,"failed_calls":failed,"pass":pass})
 }
 async fn turn(s: &support::Session, sub: &mut bboxy450_harness::gateway::Subscription, text: &str) {
@@ -434,8 +448,33 @@ const TASK: &str = "Do exactly this, one tool call per step. 1: use tool_search 
 async fn session(provider: Arc<dyn Provider>, model: &str, set: Set) -> Value {
     let temp = tempfile::tempdir().unwrap();
     std::fs::create_dir(temp.path().join("profiles")).unwrap();
-    let profile = json!({"name":"scripted","model":"mock","endpoint":"https://example.invalid/v1","context_tokens":64000,
+    let mut profile = json!({"name":"scripted","model":"mock","endpoint":"https://example.invalid/v1","context_tokens":64000,
         "mcpServers":{"fixture":{"command":env!("CARGO_BIN_EXE_mcp-fixture"),"args":["many"],"timeout_s":5}}});
+    let mut expected = std::collections::BTreeSet::new();
+    let mut server_count = 2;
+    if let Some(path) = std::env::var_os("EVAL_MCP_CATALOG") {
+        let catalog: std::collections::BTreeMap<String, Vec<Value>> =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        for required in ["bboxy", "bboxy_code", "bboxy_python"] {
+            assert!(!catalog[required].is_empty());
+        }
+        for (server, tools) in catalog {
+            assert_ne!(server, "fixture");
+            for tool in &tools {
+                let name = tool["name"].as_str().unwrap();
+                assert!(expected.insert(format!("mcp__{server}__{name}")));
+            }
+            // The real Python server is already running. Replay only external schemas.
+            if server != "bboxy_python" {
+                let path = temp.path().join(format!("catalog-{server_count}.json"));
+                std::fs::write(&path, serde_json::to_vec(&tools).unwrap()).unwrap();
+                profile["mcpServers"][server] = json!({"command":env!("CARGO_BIN_EXE_mcp-fixture"),
+                    "args":["catalog",path],"timeout_s":5});
+                server_count += 1;
+            }
+        }
+        expected.extend((1..=140).map(|n| format!("mcp__fixture__tool_{n:03}")));
+    }
     std::fs::write(
         temp.path().join("profiles/scripted.md"),
         format!("---\n{}\n---\n", serde_yaml::to_string(&profile).unwrap()),
@@ -461,7 +500,7 @@ async fn session(provider: Arc<dyn Provider>, model: &str, set: Set) -> Value {
     let mut sub = support::subscribe(&s.gateway, false);
     // A seat's first turn starts with its servers up: the session's Python and the catalogue.
     let mut ready = std::collections::BTreeSet::new();
-    while ready.len() < 2 {
+    while ready.len() < server_count {
         let e = tokio::time::timeout(Duration::from_secs(20), sub.recv())
             .await
             .expect("MCP servers settle")
@@ -481,12 +520,44 @@ async fn session(provider: Arc<dyn Provider>, model: &str, set: Set) -> Value {
     turn(
         &s,
         &mut sub,
-        &format!("Call the far tool, then run Python. {TASK}"),
+        &format!(
+            "Call the far tool, then run Python using mcp__bboxy_python__python_execute. {TASK}"
+        ),
     )
     .await;
     // close() checks the protocol laws and the paired wire history of the whole log
     let log = support::close(s).await;
     let mut row = grade(&log);
+    if !expected.is_empty() {
+        let snapshots: Vec<_> = log
+            .iter()
+            .filter_map(|e| match &e.event {
+                Event::ItemCompleted {
+                    body: Item::Notice { text, .. },
+                    ..
+                } => text.strip_prefix("eval registry ").map(|names| {
+                    names
+                        .split_whitespace()
+                        .map(str::to_owned)
+                        .collect::<std::collections::BTreeSet<_>>()
+                }),
+                _ => None,
+            })
+            .collect();
+        row["mcp_expected"] = json!(expected.len());
+        row["mcp_registered"] = json!(snapshots.iter().map(|s| s.len()).collect::<Vec<_>>());
+        row["mcp_missing"] = json!(
+            expected
+                .iter()
+                .filter(|n| snapshots.is_empty() || snapshots.iter().any(|s| !s.contains(*n)))
+                .collect::<Vec<_>>()
+        );
+        row["mcp_complete"] =
+            json!(snapshots.len() == 2 && snapshots.iter().all(|s| s == &expected));
+        if row["mcp_complete"] != true {
+            row["pass"] = json!(false);
+        }
+    }
     row["laws"] = json!(true);
     row
 }
@@ -587,15 +658,24 @@ async fn eval_full_live() {
     };
     let (provider, count): (Arc<dyn Provider>, Box<dyn Fn() -> u32>) =
         if std::env::var("EVAL_PROVIDER").as_deref() == Ok("anthropic") {
-            let key = Secret::new(std::env::var("ANTHROPIC_API_KEY").unwrap(), &set);
+            let key = if let Ok(name) = std::env::var("EVAL_ANTHROPIC_PROFILE") {
+                use bboxy450_harness::provider::profile::Profile;
+                let profile = Profile::load(&Profile::path(&name).unwrap()).await.unwrap();
+                assert_eq!(profile.provider.as_deref(), Some("anthropic"));
+                profile.key(&set, Default::default()).await.unwrap()
+            } else {
+                Secret::new(std::env::var("ANTHROPIC_API_KEY").unwrap(), &set)
+            };
             let api = Arc::new(Anthropic::new("", key, set.clone(), options).unwrap());
             (api.clone(), Box::new(move || api.request_count()))
         } else {
             let key = Secret::new(std::env::var("OPENROUTER_API_KEY").unwrap(), &set);
-            let api = Arc::new(
+            let mut route =
                 OpenAiCompat::new("https://openrouter.ai/api/v1", key, set.clone(), options)
-                    .unwrap(),
-            );
+                    .unwrap();
+            // A different free model must never earn this model's score.
+            route.provider_id = "openai-compatible".into();
+            let api = Arc::new(route);
             (api.clone(), Box::new(move || api.request_count()))
         };
     let mut row = session(provider, &model, set).await;

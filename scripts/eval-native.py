@@ -32,6 +32,8 @@ def outcome(row):
     a request the provider refused; our bug whatever the model did.
     passed: graded correct with a clean exit. failed: everything else the model did.
     """
+    if row.get("mcp_warnings") or row.get("mcp_complete") is False:
+        return "fault"
     if row.get("ending") in UNAVAILABLE:
         return "unavailable"
     # The full lane has no GUI replay comparison; its faults are laws and refused requests.
@@ -133,7 +135,8 @@ def run(binary, target, provider, model, credential, key, n, research, game=None
         env["TYPESAFE_API_KEY"] = jev
     if FULL:
         # python_execute needs this user's interpreter and runtime; never a seat's identity.
-        env.update(HOME=os.environ["HOME"], PATH=os.environ["PATH"])
+        env.update(HOME=os.environ["HOME"], PATH=os.environ["PATH"],
+                   EVAL_MCP_CATALOG=str(Path(os.environ["EVAL_MCP_CATALOG"]).resolve(strict=True)))
     result = subprocess.run([binary, "eval_full_live" if FULL else "frontends::eval::live",
                              "--exact", "--ignored", "--nocapture"], env=env,
                             capture_output=True, text=True,
@@ -154,7 +157,13 @@ def main():
         sys.exit("Unknown provider")
     paid = provider == "anthropic"
     credential = "ANTHROPIC_API_KEY" if paid else "OPENROUTER_API_KEY"
-    key = os.environ.pop(credential)
+    if FULL and paid and os.environ.get("EVAL_ANTHROPIC_PROFILE"):
+        credential = "EVAL_ANTHROPIC_PROFILE"
+    key = os.environ.pop(credential, None)
+    if not key:
+        sys.exit(f"{provider} eval requires {credential}")
+    if FULL and not os.environ.get("EVAL_MCP_CATALOG"):
+        sys.exit("Full live eval requires EVAL_MCP_CATALOG (export the seat schemas first)")
     os.environ.pop("ANTHROPIC_API_KEY", None)
     os.environ.pop("OPENROUTER_API_KEY", None)
     jev = os.environ.pop("TYPESAFE_API_KEY") if os.environ.get("EVAL_TURN_CHECK") == "1" else None
@@ -191,7 +200,7 @@ def main():
         failures = completed = 0
         trials = int(os.environ.get("EVAL_TRIALS", "1" if game else "4"))
         research = os.environ.get("EVAL_RESEARCH") == "1"
-        sweep = os.environ.get("EVAL_SWEEP") == "1"
+        sweep = FULL or os.environ.get("EVAL_SWEEP") == "1"
         with (target / "native-eval.jsonl").open("a") as ledger:
             for model in models:
                 for n in range(trials):
@@ -217,11 +226,15 @@ def main():
                     if not paid:
                         time.sleep(max(0, 3.2 * row["requests"] - (time.monotonic() - started)))
                     if row["ending"] in ("RateLimited", "Transient", "timeout"):
+                        if FULL:
+                            failures += 1
                         break
-                    if row["ending"] in ("Auth", "BadRequest") or not row["laws"] or not row["gui"]:
+                    if row["ending"] == "Auth" or outcome(row) == "fault":
                         failures += 1
                         if not sweep or row["ending"] == "Auth":
                             return 1
+                        if FULL:
+                            continue
                         break
                     completed += 1
                     failures += int(not row["pass"] or row["exit"] != 0)

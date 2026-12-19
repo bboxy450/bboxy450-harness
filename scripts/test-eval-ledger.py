@@ -78,3 +78,9 @@ with tempfile.TemporaryDirectory() as tmp:
     assert json.loads(out.stdout.splitlines()[-1])["matched"] == 2, out.stdout
     assert run("compare", str(path), "A").returncode != 0
 print("eval ledger: 4 outcomes, one denominator, matched comparison OK")
+
+full = row(lane="full", pass_=True, mcp_complete=True)
+del full["gui"]
+assert ev.outcome(full) == "passed"
+assert ev.outcome(dict(full, mcp_complete=False)) == "fault"
+assert ev.outcome(dict(full, mcp_warnings=["mcp bboxy: tool limit 128"])) == "fault"
