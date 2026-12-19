@@ -1094,6 +1094,15 @@ pub struct Attention<'a> {
     /// The message after the brief.
     pub rest: &'a str,
 }
+impl Attention<'_> {
+    /// The due list as Markdown. `Also in attention:` follows the last bullet on the
+    /// next line, which Markdown reads as more of that bullet; a blank line makes it
+    /// its own paragraph.
+    pub fn due_markdown(&self) -> String {
+        self.due
+            .replace("\nAlso in attention:", "\n\nAlso in attention:")
+    }
+}
 pub fn seat_attention(text: &str) -> Option<Attention<'_>> {
     let (inner, rest) = text
         .strip_prefix("<seat-attention>")?
@@ -3762,7 +3771,7 @@ mod python_emit_tests {
         .unwrap();
         assert_eq!((a.tasks, a.detail, a.warn), ("2 live tasks, nothing due", "\"A: one\"; \"B\".", false));
         assert!(!a.warn);
-        assert_eq!(a.rest, "Python execution completion.");
+        assert_eq!(a.rest, "hi");
         let a = seat_attention("<seat-attention>Focus: none. Your tasks could not be read (settling): run attention.get() before you close or start anything.</seat-attention>\n\nhi").unwrap();
         assert_eq!(a.focus, Some("none"));
         assert_eq!(a.tasks, "Your tasks could not be read (settling)");
@@ -3771,7 +3780,15 @@ mod python_emit_tests {
         let a = seat_attention("<seat-attention>Focus: \"f\"\nDue before anything else:\n- tasks/x.den: report</seat-attention>\n\nhi").unwrap();
         assert_eq!(a.tasks, "Due before anything else");
         assert_eq!(a.due, "- tasks/x.den: report");
+        assert_eq!(a.due_markdown(), a.due);
         assert!(a.warn);
+        // "Also in attention" is its own paragraph, never more of the last bullet.
+        let a = seat_attention("<seat-attention>\nFocus: \"A\"\nDue before anything else:\n- \"B\" (claimed): not your focus\nAlso in attention: \"A\" (claimed, your focus)\n</seat-attention>\n\nhi").unwrap();
+        assert_eq!(a.tasks, "Due before anything else");
+        assert_eq!(
+            a.due_markdown(),
+            "- \"B\" (claimed): not your focus\n\nAlso in attention: \"A\" (claimed, your focus)"
+        );
         let a = seat_attention("<seat-attention>Your focus and tasks could not be read: attention_get did not answer.</seat-attention>\n\nhi").unwrap();
         assert_eq!(a.focus, None);
         assert!(a.warn);

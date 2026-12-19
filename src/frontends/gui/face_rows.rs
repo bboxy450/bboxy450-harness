@@ -503,7 +503,7 @@ impl Preparer {
         let due_prose;
         let prose = match &attention {
             Some(a) if !a.due.is_empty() => {
-                due_prose = format!("{}\n\n{prose}", a.due);
+                due_prose = format!("{}\n\n{prose}", a.due_markdown());
                 due_prose.as_str()
             }
             _ => prose,
