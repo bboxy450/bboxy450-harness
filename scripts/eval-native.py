@@ -228,6 +228,8 @@ def main():
                     if row["ending"] in ("RateLimited", "Transient", "timeout"):
                         if FULL:
                             failures += 1
+                            if paid and row["ending"] != "RateLimited":
+                                continue
                         break
                     if row["ending"] == "Auth" or outcome(row) == "fault":
                         failures += 1

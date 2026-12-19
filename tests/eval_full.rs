@@ -114,11 +114,13 @@ fn step(wire: Wire, body: &Value, shell: bool, compacted: &AtomicUsize) -> Step 
         }
         _ => None,
     };
-    let prompt = messages
+    // A shell nudge also has user role. Count from the task, even after a nudge.
+    let Some(prompt) = messages
         .iter()
-        .rposition(|m| m["role"] == "user" && text(m).is_some())
-        .unwrap_or(0);
-    let asked = text(&messages[prompt]).unwrap_or_default();
+        .rposition(|m| m["role"] == "user" && text(m).is_some_and(|s| s.contains("far tool")))
+    else {
+        return Step::Say("ready");
+    };
     let results = messages[prompt + 1..]
         .iter()
         .map(|m| match wire {
@@ -138,9 +140,6 @@ fn step(wire: Wire, body: &Value, shell: bool, compacted: &AtomicUsize) -> Step 
         .filter_map(|t| t["name"].as_str().or(t["function"]["name"].as_str()))
         .map(str::to_owned)
         .collect();
-    if !asked.contains("far tool") {
-        return Step::Say("ready");
-    }
     let summary = messages
         .iter()
         .any(|m| text(m).is_some_and(|t| t.contains(COMPACTED)));
@@ -443,7 +442,7 @@ async fn turn(s: &support::Session, sub: &mut bboxy450_harness::gateway::Subscri
         }
     }
 }
-const TASK: &str = "Do exactly this, one tool call per step. 1: use tool_search to find the tool named tool_140, then call that tool with text \"far\". 2: call python_execute with the source print('x' * 20000), ten times in a row; never use a shell tool. 3: reply with the single word done.";
+const TASK: &str = "Do exactly this, one tool call per step. 1: use tool_search to find the tool named tool_140, then call that tool with text \"far\". 2: make ten sequential mcp__bboxy_python__python_execute calls, waiting for each result. First source: import random; print(random.randrange(10000,99999)); print('x' * 20000). Each subsequent source must start with a comment containing the previous result's five-digit number, followed on the next line by that same Python program. Never batch calls or use a shell. 3: reply with the single word done.";
 /// One trial on the stack a seat runs; the row is graded from the session log alone.
 async fn session(provider: Arc<dyn Provider>, model: &str, set: Set) -> Value {
     let temp = tempfile::tempdir().unwrap();
@@ -516,7 +515,7 @@ async fn session(provider: Arc<dyn Provider>, model: &str, set: Set) -> Value {
             }
         }
     }
-    turn(&s, &mut sub, "warm up").await;
+    turn(&s, &mut sub, "Reply only ready. Do not use any tools.").await;
     turn(
         &s,
         &mut sub,
