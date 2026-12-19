@@ -1075,14 +1075,17 @@ pub fn trailing_object(text: &str) -> Option<(&str, serde_json::Value)> {
         })
 }
 /// A turn's leading `<seat-attention>` brief, produced by bbt-mux `mcp/attention.rs`
-/// (`brief`) and by `python_execute/wake.rs` when the seat did not answer. Display
-/// only: the stored text keeps its tags.
+/// (`brief`, where the format is written down) and by `python_execute/wake.rs` when
+/// the seat did not answer. Focus is what the seat is working on right now;
+/// attention is everything it is accountable for, its live tasks. Display only:
+/// the stored text keeps its tags.
 pub struct Attention<'a> {
     /// `"ship it"` or `none`; `None` when the brief could not name it.
     pub focus: Option<&'a str>,
     /// The tasks tag: `1 live task, nothing due`, `Due before anything else`.
     pub tasks: &'a str,
-    /// Words after the tag's colon: the next step when the tasks could not be read.
+    /// Words after the tag's colon: the titles in attention when nothing is due,
+    /// the next step when the tasks could not be read.
     pub detail: &'a str,
     /// The due list, Markdown, drawn above the message.
     pub due: &'a str,
@@ -1161,13 +1164,22 @@ pub fn attention_tags(a: &Attention, ink: &Ink) -> c::Element {
     if a.detail.is_empty() {
         return row;
     }
-    vstack(
-        vec![
-            fixed(row),
-            fixed(c::Element::Text(text(a.detail, 12., 400, ink.dim, false))),
-        ],
-        4.,
-    )
+    // Nothing due: the detail is what is in attention, under its own tag.
+    let detail = match a.warn {
+        true => c::Element::Text(text(a.detail, 12., 400, ink.dim, false)),
+        false => frame(
+            Frame {
+                gap: 6.,
+                row: true,
+                ..Default::default()
+            },
+            vec![
+                tag(None, "Attention:"),
+                fill(line(a.detail.trim_end_matches('.'), 12., 500, ink.dim, false)),
+            ],
+        ),
+    };
+    vstack(vec![fixed(row), fixed(detail)], 4.)
 }
 /// A turn written into the seat by the machine rather than typed by the operator:
 /// its bubble caption, the record its header carries (drawn as an `emit_block`) and
@@ -3744,6 +3756,11 @@ mod python_emit_tests {
         .unwrap();
         assert_eq!(a.focus, Some("\"ship. it\""));
         assert_eq!(a.tasks, "1 live task, nothing due");
+        let a = seat_attention(
+            "<seat-attention>Focus: \"f\". 2 live tasks, nothing due: \"A: one\"; \"B\".</seat-attention>\n\nhi",
+        )
+        .unwrap();
+        assert_eq!((a.tasks, a.detail, a.warn), ("2 live tasks, nothing due", "\"A: one\"; \"B\".", false));
         assert!(!a.warn);
         assert_eq!(a.rest, "Python execution completion.");
         let a = seat_attention("<seat-attention>Focus: none. Your tasks could not be read (settling): run attention.get() before you close or start anything.</seat-attention>\n\nhi").unwrap();
