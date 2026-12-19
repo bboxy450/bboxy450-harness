@@ -197,7 +197,9 @@ impl Registry {
         }
         let mut registry = self.clone();
         let mut all = self.defs.as_ref().clone();
-        if !defs.is_empty() {
+        // Search only when the tools cannot all ride: a few MCP tools are
+        // simply loaded, with no extra step to find them.
+        if all.len() + defs.len() > WIRE_TOOLS {
             all.push(Definition {
                 wire: ToolDef {
                     name: TOOL_SEARCH.into(),
@@ -221,6 +223,9 @@ impl Registry {
     /// and what it has found, at most [`WIRE_TOOLS`]. Every definition stays
     /// callable by name; the rest are one search away, never silently cut.
     pub fn wire(&self) -> Vec<ToolDef> {
+        if self.get(TOOL_SEARCH).is_none() {
+            return self.defs.iter().map(|d| d.wire.clone()).collect();
+        }
         let found = self.found.lock().unwrap();
         let loaded = |name: &str| {
             !name.starts_with("mcp__")
@@ -1204,6 +1209,15 @@ mod tool_limit_tests {
         // Argument names count too.
         assert_eq!(registry.search("summary", 1)[0].name, "mcp__bboxy__task_report");
         assert!(registry.search("zzzz-nothing", 5).is_empty());
+    }
+    #[test]
+    fn tool_limit_a_few_mcp_tools_all_ride_without_search() {
+        let defs = vec![mcp("wallet_list", "List wallets", &[]), mcp("task_report", "Report", &["summary"])];
+        let registry = Registry::new().with_mcp(defs, BTreeMap::new());
+        let names: Vec<String> = registry.wire().into_iter().map(|t| t.name).collect();
+        assert!(registry.get(TOOL_SEARCH).is_none(), "{names:?}");
+        assert!(names.contains(&"mcp__bboxy__wallet_list".to_owned()), "{names:?}");
+        assert_eq!(names.len(), 8 + 2);
     }
     #[test]
     fn tool_limit_no_search_tool_without_mcp_tools() {

@@ -1389,8 +1389,10 @@ impl Preparer {
         let id = row.id;
         let python = folds.python(model, row);
         let mut d = f::describe(name, tool_kind.clone(), input_raw, output, cwd);
-        // A call named only by its kind (`think`, `tool`) reads by its title.
+        // A call named only by its kind (`think`, `tool`) reads by its title;
+        // a legacy name that is itself the command keeps it.
         if d.target.is_empty()
+            && !name.chars().any(char::is_whitespace)
             && let Some(t) = title.as_deref().filter(|t| !t.trim().is_empty())
         {
             d.target = t.to_owned();

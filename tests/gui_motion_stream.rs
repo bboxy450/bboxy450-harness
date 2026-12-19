@@ -422,7 +422,7 @@ async fn a_running_card_orbits_and_a_live_thought_sheens_until_they_finish() {
         let thought = model.order[1];
         let mut p = Preparer::default();
         let mut view = live_view();
-        let live = state(&mut p, &model, Faces::default());
+        let live = state(&mut p, &model, tool_open(tool));
         let frame = view.render(&live, SIZE).unwrap();
         let arcs0 = orbit_prims(frame);
         assert!(
@@ -515,7 +515,7 @@ async fn a_running_card_orbits_and_a_live_thought_sheens_until_they_finish() {
             row.completed = Some(Seq(2));
             row.completed_ms = Some(900);
         }
-        let done = state(&mut p, &model, Faces::default());
+        let done = state(&mut p, &model, tool_open(tool));
         view.anim.tick(1500.);
         let frame = view.render(&done, SIZE).unwrap();
         assert_eq!(orbit_prims(frame), 0);
@@ -741,7 +741,7 @@ async fn a_live_frame_paints_the_orbit_and_the_sheen_in_pixels() {
         let tool = model.order[0];
         let thought = model.order[1];
         let mut p = Preparer::default();
-        let live = state(&mut p, &model, Faces::default());
+        let live = state(&mut p, &model, tool_open(tool));
         let (w, h) = (SIZE[0] as u32, SIZE[1] as u32);
         let mut renderer = bbt_render::chrome::ChromeRenderer::with_context(
             context,
@@ -878,4 +878,12 @@ async fn a_completing_thought_relabels_without_refading_its_body() {
         assert_eq!(alpha_in(frame, &body, "carefully"), 1.);
     })
     .await;
+}
+
+/// One tool call folds into its "1 tool called" row (a788130); a test that watches the
+/// card's orbit opens that row first.
+fn tool_open(tool: ItemId) -> Faces {
+    [(tool, bboxy450_harness::frontends::gui::rich::Face { group_open: true, ..Default::default() })]
+        .into_iter()
+        .collect()
 }

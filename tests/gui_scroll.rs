@@ -54,6 +54,11 @@ fn history() -> Transcript {
     );
     model
 }
+/// One tool call folds into its "1 tool called" row (a788130); a test that reads the
+/// card opens that row first.
+fn opened(face: Face) -> Face {
+    Face { group_open: true, ..face }
+}
 fn prepared(model: Transcript, faces: im::OrdMap<ItemId, Face>) -> FrameState {
     let model = Arc::new(model);
     let mut p = Preparer::default();
@@ -120,7 +125,7 @@ async fn inset_output_scroll_has_one_owner_and_hands_off_only_at_its_edge() {
             "locations":[],"spill":null
         })).unwrap();
         let id = push(&mut model, body);
-        let state = prepared(model, im::ordmap! { id => Face { output_closed: true, ..Default::default() } });
+        let state = prepared(model, im::ordmap! { id => opened(Face { output_closed: true, ..Default::default() }) });
         let mut view = HarnessView::default();
         let frame = view.render(&state, SIZE).unwrap();
         let outer = frame.scroll;
@@ -151,7 +156,7 @@ async fn vertical_swipes_never_pan_a_single_long_line() {
         }))
         .unwrap();
         let id = push(&mut model, body);
-        let state = prepared(model, Default::default());
+        let state = prepared(model, im::ordmap! { id => opened(Face::default()) });
         let mut view = HarnessView::default();
         let frame = view.render(&state, SIZE).unwrap();
         let key = format!("codeout/{id}/output");

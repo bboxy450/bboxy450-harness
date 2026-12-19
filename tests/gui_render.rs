@@ -2077,7 +2077,8 @@ async fn tool_calls_in_a_run_collapse_into_one_row() {
     assert_eq!(calls(&layout, ids[0]), Some(3));
     assert!(ids[1..].iter().all(|id| caption(&layout, *id).is_none()));
 
-    // across rounds: a thought between two calls ends the run; two rounds of two make two groups
+    // across rounds: a thought between two calls of one turn is a round boundary, not a
+    // new step (4ab17f0), so three rounds of calls read as one row of five
     let rounds = vec![
         read(1),
         thought(3),
@@ -2089,11 +2090,10 @@ async fn tool_calls_in_a_run_collapse_into_one_row() {
     ];
     let ids: Vec<ItemId> = rounds.iter().map(|r| r.id).collect();
     let layout = face_layout(rounds).await;
-    assert_eq!(calls(&layout, ids[0]), Some(1));
-    assert_eq!(calls(&layout, ids[2]), Some(2));
-    assert_eq!(caption(&layout, ids[3]), None);
-    assert_eq!(calls(&layout, ids[5]), Some(2));
-    assert_eq!(caption(&layout, ids[6]), None);
+    assert_eq!(calls(&layout, ids[0]), Some(5));
+    for id in [ids[2], ids[3], ids[5], ids[6]] {
+        assert_eq!(caption(&layout, id), None);
+    }
 
     // across turns: the receipt block sits between them on the web
     let mut other = read(3);
