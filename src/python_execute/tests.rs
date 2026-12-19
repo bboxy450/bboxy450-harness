@@ -2702,6 +2702,58 @@ async fn a_queued_wake_carries_the_reminder_at_admission() {
     rig.close().await;
 }
 
+// A background run's own result reads the seat's brief a moment before its
+// completion wake. The result asks as a result, so the wake still says the
+// brief; the next wake, with nothing changed, is the message alone, and a
+// focus change is said again (observed silent on 0.3.14, 2026-12-19).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_runs_own_result_does_not_silence_its_completion_wake() {
+    let (wake, mut inbox) = mpsc::channel(1);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_owned();
+    let rig = Rig::start_with_completion(dir, SessionId::new(), true, Some(wake)).await;
+    std::fs::write(root.join("attention-ledger"), "{}").unwrap();
+    let set = rig.run("tools.native.attention_set(focus='A')").await;
+    assert_eq!(set["status"], "completed", "{set}");
+    let mut wake_text = async |source: &str| {
+        let handle = rig
+            .call("python_execute", json!({"source":source, "wait_ms":0}))
+            .await;
+        assert_eq!(handle["completion_wake"], "pending", "{handle}");
+        let queued = tokio::time::timeout(Duration::from_secs(20), inbox.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let done = queued.admit(&[]).await.expect("admitted");
+        let [crate::protocol::InputBlock::Text { text }] = done.blocks.as_slice() else {
+            panic!("one completion message")
+        };
+        let text = text.clone();
+        done.settled.send(true).unwrap();
+        text
+    };
+    // The rig's seat server is `native`, so the run reads as its result would
+    // (worker.py `_remind` asks the seat with `result: true`).
+    let as_result = "tools.native.attention_get(result=True)";
+    let first = wake_text(as_result).await;
+    assert!(
+        first.starts_with("<seat-attention>Focus: \"A\". 1 live task, nothing due.</seat-attention>\n\nPython execution completion."),
+        "{first}"
+    );
+    let said: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("attention-ledger")).unwrap()).unwrap();
+    assert!(said["result"].is_string() && said["wake"].is_string(), "both channels asked: {said}");
+    let second = wake_text(as_result).await;
+    assert!(second.starts_with("Python execution completion."), "unchanged: {second}");
+    let third = wake_text(&format!("tools.native.attention_set(focus='B'); {as_result}")).await;
+    assert!(third.starts_with("<seat-attention>Focus: \"B\"."), "a change is said: {third}");
+    // Broken control: a result that asks as a wake (0.3.14) silences its wake.
+    let broken =
+        wake_text("tools.native.attention_set(focus='C'); tools.native.attention_get(wake=True)").await;
+    assert!(broken.starts_with("Python execution completion."), "the control must be silent: {broken}");
+    rig.close().await;
+}
+
 // The seat's brief goes first, in words, and the process data stays as it was.
 // A seat that sends no brief (an older term) still gets the reminder record.
 #[test]

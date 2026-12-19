@@ -2776,16 +2776,17 @@ REMIND_EVERY = 120
 def _remind(now=None, force=False):
     """The run's result carries this seat's `focus` and `attention` as two short
     fields when the seat has not heard them yet. The seat decides
-    (`attention_get {wake: true}`, term mcp/attention.rs `gate`): it says them
+    (`attention_get {result: true}`, term mcp/attention.rs `gate`): it says them
     when they changed, when something due has waited past its cooldown, and at
     least every half hour; otherwise `brief` is null and the result stays clean.
-    The same rule gates wakes, so what a result said a wake does not repeat.
+    Wakes are gated by the same rule but remembered apart: a background run's
+    result lands just before its completion wake and must not silence it.
     Without a seat that answers, at most every REMIND_EVERY seconds (always when
     `force`); the marker is a file in the session store."""
     now = time.time() if now is None else now
     try:
         # Quiet: the lookup keeps its receipt but is not one of the run's steps.
-        response = _rpc_sync("call", {"server": "bboxy", "tool": "attention_get", "arguments": {"wake": True},
+        response = _rpc_sync("call", {"server": "bboxy", "tool": "attention_get", "arguments": {"result": True},
                                       "op_id": None, "timeout_ms": 5000, "quiet": True})
         result = response["result"]
         seen = None if result.get("isError") else MCPResult(result, response["request_op_id"]).data

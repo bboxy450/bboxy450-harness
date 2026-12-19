@@ -115,8 +115,19 @@ for line in sys.stdin:
                 structured["reminder"]["brief"] = ("<seat-attention>Focus: " + shown + ". Your tasks could not be read "
                                                    "(settling): run attention.get() before you close or start anything.</seat-attention>")
             # A test writes this file: the seat has heard its brief (term attention::gate).
-            if name == "attention_get" and args.get("wake") and (root / "attention-heard").exists():
+            if name == "attention_get" and (args.get("wake") or args.get("result")) and (root / "attention-heard").exists():
                 structured["reminder"]["brief"] = None
+            # A test writes "{}" here: the seat then remembers what it said, to wakes
+            # and to results apart, as term attention::gate does.
+            ledger = root / "attention-ledger"
+            channel = "wake" if args.get("wake") else "result" if args.get("result") else None
+            if name == "attention_get" and channel and ledger.exists():
+                said = json.loads(ledger.read_text() or "{}")
+                if said.get(channel) == structured["reminder"]["brief"]:
+                    structured["reminder"]["brief"] = None
+                else:
+                    said[channel] = structured["reminder"]["brief"]
+                    ledger.write_text(json.dumps(said))
             result = {"content": [{"type": "text", "text": json.dumps(structured)}],
                       "structuredContent": structured, "isError": False}
             print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
