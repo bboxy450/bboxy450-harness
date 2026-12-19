@@ -202,6 +202,27 @@ async fn steering_setup(scenario: &str) -> (Fake, Subscription) {
 }
 
 #[tokio::test]
+async fn shell_nudge_reaches_live_agent_once() {
+    let (f, mut sub) = steering_setup("steering-shell").await;
+    tokio::time::timeout(Duration::from_secs(5), until_end(&mut sub))
+        .await
+        .unwrap();
+    let log = close(f).await;
+    assert_eq!(ended(&log), vec![StopReason::EndTurn]);
+    assert_eq!(
+        completed(&log)
+            .iter()
+            .filter(|(_, body)| matches!(body, Item::UserMessage { blocks }
+        if matches!(&blocks[..], [InputBlock::Text { text }] if text.contains("python_execute"))))
+            .count(),
+        1
+    );
+    assert!(completed(&log).iter().any(
+        |(_, body)| matches!(body, Item::AgentMessage {markdown} if markdown.contains("STEERED"))
+    ));
+}
+
+#[tokio::test]
 async fn steering_reaches_running_codex_and_claude_without_cancellation() {
     for scenario in ["steering-codex", "steering-claude"] {
         let (f, mut sub) = steering_setup(scenario).await;

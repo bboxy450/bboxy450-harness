@@ -99,6 +99,12 @@ def prompt(rid, text):
             chunk("agent_message_chunk", "normal fallback delivered")
             return "end_turn"
         chunk("agent_message_chunk", "working; original prompt remains open")
+        if SCENARIO == "steering-shell":
+            for i, title in enumerate(["Bash", "sh", "Bash"]):
+                update({"sessionUpdate": "tool_call", "toolCallId": str(i), "title": title,
+                        "kind": "execute", "status": "in_progress"})
+                update({"sessionUpdate": "tool_call_update", "toolCallId": str(i), "status": "completed"})
+
         while True:
             message = read()
             method = message.get("method")
@@ -106,7 +112,8 @@ def prompt(rid, text):
                 raise AssertionError("steering must not cancel the running prompt")
             if method == "_session/steering":
                 assert message["params"]["_meta"]["steering"]["idleBehavior"] == "promptRequired"
-                assert "second" in " ".join(b.get("text", "") for b in message["params"]["prompt"])
+                expected = "python_execute" if SCENARIO == "steering-shell" else "second"
+                assert expected in " ".join(b.get("text", "") for b in message["params"]["prompt"])
                 if SCENARIO == "steering-missing":
                     send({"jsonrpc":"2.0", "id":message["id"], "error":{"code":-32601,"message":"unsupported method"}})
                 elif SCENARIO == "steering-idle":

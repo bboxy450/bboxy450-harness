@@ -1178,7 +1178,34 @@ pub struct Injected<'a> {
     pub record: serde_json::Value,
     pub body: std::borrow::Cow<'a, str>,
 }
-/// `None` for anything that is not one of those formats: the operator's own prompt.
+impl Injected<'_> {
+    pub fn folded(&self) -> bool {
+        self.caption != "YOU" && self.record.as_object().is_some_and(|o| !o.is_empty())
+    }
+}
+
+/// One display projection for queued and recorded input. Raw text stays in the transcript.
+pub fn prompt_parts(text: &str) -> Injected<'_> {
+    if let Some(mut message) = injected_turn(text) {
+        let (badge, separator) = match message.caption {
+            "TOOL HINT" => ("Observed", " "),
+            "TURN CHECK" => ("Review", " "),
+            "WAKE" if message.record["status"] == "failed" => ("Failed", " "),
+            "WAKE" if message.record.get("running_minutes").is_some() => ("In progress", " "),
+            "WAKE" => ("Observed", " "),
+            _ => ("Observed", "\n\n"),
+        };
+        message.body = format!("[[{badge}]]{separator}{}", message.body).into();
+        return message;
+    }
+    let (body, record) = trailing_object(text).unwrap_or((text, serde_json::Value::Null));
+    Injected {
+        caption: "YOU",
+        record,
+        body: body.into(),
+    }
+}
+
 pub fn injected_turn(text: &str) -> Option<Injected<'_>> {
     // Every wake ends with one JSON line carrying the seat's `reminder` (focus and
     // attention). It folds into the record; the message parses as it always did.
@@ -1196,6 +1223,20 @@ pub fn injected_turn(text: &str) -> Option<Injected<'_>> {
     injected_kind(text)
 }
 fn injected_kind(text: &str) -> Option<Injected<'_>> {
+    // Match complete machine prompts, never an operator's arbitrary bracketed prefix.
+    for (prompt, caption) in [
+        (crate::tools::SHELL_HINT, "TOOL HINT"),
+        (crate::engine::turn_loop::NUDGE, "TURN CHECK"),
+    ] {
+        if text == prompt {
+            let (_, body) = prompt.split_once("] ")?;
+            return Some(Injected {
+                caption,
+                record: serde_json::json!({}),
+                body: body.into(),
+            });
+        }
+    }
     if let Some(rest) = text.strip_prefix("Bboxy peer message\n") {
         // Several messages delivered in one turn arrive joined; the first one's header is
         // the record, each later one is a rule, its sender in bold and its body.
@@ -3736,6 +3777,28 @@ mod python_emit_tests {
             assert!(trailing_object(plain).is_none(), "{plain}");
         }
     }
+    #[test]
+    fn automatic_prompt_styles() {
+        let hint = prompt_parts(crate::tools::SHELL_HINT);
+        assert_eq!(hint.caption, "TOOL HINT");
+        assert!(!hint.folded() && hint.body.starts_with("[[Observed]] For shell"));
+        let check = prompt_parts(crate::engine::turn_loop::NUDGE);
+        assert!(check.body.starts_with("[[Review]]"));
+        let attention = seat_attention("<seat-attention>Focus: test</seat-attention>\n\nPython execution completion.\n{\"status\":\"failed\"}").unwrap();
+        let wake = prompt_parts(attention.rest);
+        assert_eq!(attention.focus, Some("test"));
+        assert!(wake.folded() && wake.body.starts_with("[[Failed]]"));
+        assert!(wake.body.contains("Python run failed"));
+        for own in [
+            "[Tool hint] hello",
+            "[[Observed]] hello",
+            "<seat-attention>test</seat-attention>\n\nmy note",
+        ] {
+            let p = prompt_parts(own);
+            assert_eq!((p.caption, p.body.as_ref()), ("YOU", own));
+        }
+    }
+
     #[test]
     fn injected_turns_draw_their_header_as_a_record_and_their_body_as_markdown() {
         // The exact producer formats: bbt-mux messaging/ledger.rs, python_execute

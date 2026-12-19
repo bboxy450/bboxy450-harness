@@ -168,6 +168,7 @@ enum Call {
     },
     Prompt,
     Steer {
+        advisory: bool,
         op: OpId,
         blocks: Vec<InputBlock>,
         deadline: Instant,
@@ -245,6 +246,7 @@ struct Running {
 }
 
 pub struct AcpAgentActor {
+    shell_nudge: crate::tools::ShellNudge,
     store: Store,
     gateway: InProc,
     work: mpsc::Receiver<Admitted>,
@@ -432,6 +434,7 @@ impl AcpAgentActor {
             decided,
             last_request: String::new(),
             recovery: Recovery::replay(&store.events),
+            shell_nudge: crate::tools::ShellNudge::replay(&store.events),
             store,
             gateway: gateway.clone(),
             work,
@@ -723,7 +726,7 @@ impl AcpAgentActor {
                         a.steering_supported && a.session.is_some() && !a.bootstrap_pending
                     })
                 {
-                    self.steer(blocks, id).await?;
+                    self.steer(blocks, id, false).await?;
                 } else if self.steering_unknown() {
                     // Not yet known whether this agent can take input mid-turn:
                     // hold it until the prompt is sent instead of parking it
@@ -1339,7 +1342,12 @@ impl AcpAgentActor {
     }
     // Protocol: https://github.com/agentclientprotocol/codex-acp/blob/main/docs/steering.md
     // Also implemented by claude-agent-acp; this is capability based, not vendor based.
-    async fn steer(&mut self, blocks: Vec<InputBlock>, op: OpId) -> std::io::Result<()> {
+    async fn steer(
+        &mut self,
+        blocks: Vec<InputBlock>,
+        op: OpId,
+        advisory: bool,
+    ) -> std::io::Result<()> {
         if blocks.iter().any(|b| matches!(b, InputBlock::Image { .. }))
             && !self.agent.as_ref().is_some_and(|a| a.images_supported)
         {
@@ -1366,6 +1374,7 @@ impl AcpAgentActor {
         let sent = call(
             agent,
             Call::Steer {
+                advisory,
                 op,
                 blocks,
                 deadline: Instant::now() + Duration::from_secs(10),
@@ -1473,6 +1482,16 @@ impl AcpAgentActor {
                 )
                 .await;
         }
+        // Without steering, ride the next real prompt. Keep user and image blocks intact.
+        let mut advisory = None;
+        if self.agent.as_ref().is_some_and(|a| a.session.is_some())
+            && let Some(r) = self.running.as_ref().filter(|r| !r.prompt_sent)
+            && let Some(hint) = self.shell_nudge.take()
+        {
+            advisory = Some(content_block(&hint));
+            self.record(Some(r.turn), Item::UserMessage { blocks: vec![hint] })
+                .await?;
+        }
         if self.agent.as_ref().is_some_and(|a| a.session.is_some())
             && let Some(r) = self.running.as_ref().filter(|r| {
                 !r.prompt_sent
@@ -1529,6 +1548,7 @@ impl AcpAgentActor {
                 prompt.push(json!({"type":"text","text":block}));
             }
         }
+        prompt.extend(advisory);
         for block in &r.blocks {
             if let InputBlock::Image { blob } = block {
                 use base64::Engine as _;
@@ -1572,7 +1592,7 @@ impl AcpAgentActor {
                     a.steering_supported && a.session.is_some() && !a.bootstrap_pending
                 });
             if steerable {
-                self.steer(blocks, op).await?;
+                self.steer(blocks, op, false).await?;
             } else {
                 self.preempt(blocks, op).await?;
             }
@@ -2044,10 +2064,20 @@ impl AcpAgentActor {
         let Some(call_kind) = id.as_u64().and_then(|n| agent.calls.remove(&n)) else {
             return Ok(());
         };
-        if let Call::Steer { op, blocks, .. } = call_kind {
+        if let Call::Steer {
+            op,
+            blocks,
+            advisory,
+            ..
+        } = call_kind
+        {
             return match m.pointer("/result/outcome").and_then(Value::as_str) {
                 Some("injected" | "startedNewTurn") => {
                     self.steering_receipt(op, blocks, true).await
+                }
+                Some("promptRequired") if advisory => {
+                    self.shell_nudge = crate::tools::ShellNudge::Due;
+                    Ok(())
                 }
                 Some("promptRequired")
                     if m.pointer("/result/reason").and_then(Value::as_str)
@@ -2057,6 +2087,10 @@ impl AcpAgentActor {
                 }
                 _ if m.pointer("/error/code").and_then(Value::as_i64) == Some(-32601) => {
                     self.agent.as_mut().unwrap().steering_supported = false;
+                    if advisory {
+                        self.shell_nudge = crate::tools::ShellNudge::Due;
+                        return Ok(());
+                    }
                     self.preempt(blocks, op).await
                 }
                 _ => self.steering_receipt(op, blocks, false).await,
@@ -2938,7 +2972,21 @@ impl AcpAgentActor {
                     } else {
                         ItemStatus::Completed
                     };
-                    self.complete(item, st, tool_body(t, "(no output)")).await?;
+                    let body = tool_body(t, "(no output)");
+                    if !self.trial_recall_suppressed {
+                        self.shell_nudge.observe(&st, &body);
+                    }
+                    self.complete(item, st, body).await?;
+                    if self.agent.as_ref().is_some_and(|a| {
+                        a.steering_supported && a.session.is_some() && !a.bootstrap_pending
+                    }) && self
+                        .running
+                        .as_ref()
+                        .is_some_and(|r| r.prompt_sent && r.cancel_at.is_none())
+                        && let Some(hint) = self.shell_nudge.take()
+                    {
+                        self.steer(vec![hint], OpId::new(), true).await?;
+                    }
                     self.publish(
                         Event::Status {
                             phase: Phase::Thinking,

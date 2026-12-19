@@ -474,6 +474,92 @@ impl Folds {
 }
 
 impl Preparer {
+    /// A pending prompt and its saved row differ only in delivery status.
+    pub(super) fn prompt_row(
+        &mut self,
+        id: ItemId,
+        text: &str,
+        face: &Face,
+        content_width: f32,
+        status: Option<&str>,
+    ) -> Result<(c::Element, Option<super::super::rich::Body>), String> {
+        let ink = f::ink(self.context());
+        // A message ending in a JSON object draws that object as the block an
+        // emit() gets; "source" still shows every character of the raw text.
+        // A peer message, cron firing or Python wake draws its header as that
+        // block too, under its own caption, with the body as Markdown.
+        // A wake's leading `<seat-attention>` brief draws as tags above the
+        // turn; what follows parses as it would without it.
+        let attention = f::seat_attention(text);
+        let shown = attention.as_ref().map_or(text, |a| a.rest);
+        let message = f::prompt_parts(shown);
+        let folded = message.folded();
+        let prose = message.body.as_ref();
+        let record = message
+            .record
+            .as_object()
+            .filter(|o| !o.is_empty() && (!folded || face.arguments_closed))
+            .map(|_| &message.record);
+        let due_prose;
+        let prose = match &attention {
+            Some(a) if !a.due.is_empty() => {
+                due_prose = format!("{}\n\n{prose}", a.due);
+                due_prose.as_str()
+            }
+            _ => prose,
+        };
+        let doc = if prose.is_empty() && record.is_some() {
+            None
+        } else {
+            Some(self.documents.prepare(
+                id,
+                if prose.is_empty() { "…" } else { prose },
+                true,
+                (content_width - 26.).max(1.),
+                self.zoom.scale(),
+                &self.metrics,
+            )?)
+        };
+        let mut parts: Vec<c::Item> = doc.iter().map(|d| d.element.clone().into()).collect();
+        if let Some(value) = record {
+            let block = f::emit_block(value, false, &ink).0.into();
+            // An injected turn reads header first, like a letter.
+            let at = if folded { 0 } else { parts.len() };
+            parts.insert(at, block);
+        }
+        if folded {
+            parts.insert(
+                0,
+                named(
+                    format!("more/{id}"),
+                    f::disclosure(face.arguments_closed, &ink),
+                )
+                .into(),
+            );
+        }
+        if let Some(a) = &attention {
+            parts.insert(
+                0,
+                named(format!("attention/{id}"), f::attention_tags(a, &ink)).into(),
+            );
+        }
+        let body = if parts.len() == 1 {
+            parts.remove(0).element
+        } else {
+            f::vstack(parts, 6.)
+        };
+        let (content, toggle) = f::prompt_content(body, id, face.source, text, &ink);
+        let caption = status.map(|s| format!("{} · {s}", message.caption));
+        let bubble = f::prompt_bubble(
+            content,
+            caption.as_deref().unwrap_or(message.caption),
+            Some(toggle),
+            status.is_some(),
+            &ink,
+        );
+        Ok((bubble, doc.filter(|_| !face.source)))
+    }
+
     #[allow(clippy::too_many_arguments)] // The face, transcript and measured geometry are independent inputs.
     pub(super) fn face_row(
         &mut self,
@@ -579,85 +665,8 @@ impl Preparer {
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
-                // A message ending in a JSON object draws that object as the block an
-                // emit() gets; "source" still shows every character of the raw text.
-                // A peer message, cron firing or Python wake draws its header as that
-                // block too, under its own caption, with the body as Markdown.
-                // A wake's leading `<seat-attention>` brief draws as tags above the
-                // turn; what follows parses as it would without it.
-                let attention = f::seat_attention(&text);
-                let shown = attention.as_ref().map_or(text.as_str(), |a| a.rest);
-                let injected = f::injected_turn(shown);
-                // An injected turn reads caption, its technical fields (a wake's focus,
-                // attention and run; a peer's sender and ids; a cron job) folded under a
-                // chevron the operator can tap, then the message. Hover-only controls
-                // never reach a phone.
-                let folded = injected.is_some();
-                let (caption, record, prose) = match &injected {
-                    Some(i) => (
-                        i.caption,
-                        face.arguments_closed.then(|| i.record.clone()),
-                        &*i.body,
-                    ),
-                    None => match f::trailing_object(shown) {
-                        Some((prose, value)) => ("YOU", Some(value), prose),
-                        None => ("YOU", None, shown),
-                    },
-                };
-                let due_prose;
-                let prose = match &attention {
-                    Some(a) if !a.due.is_empty() => {
-                        due_prose = format!("{}\n\n{prose}", a.due);
-                        due_prose.as_str()
-                    }
-                    _ => prose,
-                };
-                let doc = if prose.is_empty() && record.is_some() {
-                    None
-                } else {
-                    Some(self.documents.prepare(
-                        id,
-                        if prose.is_empty() { "…" } else { prose },
-                        true,
-                        (content_width - 26.).max(1.),
-                        self.zoom.scale(),
-                        &self.metrics,
-                    )?)
-                };
-                let mut parts: Vec<c::Item> =
-                    doc.iter().map(|d| d.element.clone().into()).collect();
-                if let Some(value) = &record {
-                    let block = f::emit_block(value, false, &ink).0.into();
-                    // An injected turn reads header first, like a letter.
-                    let at = if injected.is_some() { 0 } else { parts.len() };
-                    parts.insert(at, block);
-                }
-                if folded {
-                    parts.insert(
-                        0,
-                        named(
-                            format!("more/{id}"),
-                            f::disclosure(face.arguments_closed, &ink),
-                        )
-                        .into(),
-                    );
-                }
-                if let Some(a) = &attention {
-                    parts.insert(
-                        0,
-                        named(format!("attention/{id}"), f::attention_tags(a, &ink)).into(),
-                    );
-                }
-                let body = if parts.len() == 1 {
-                    parts.remove(0).element
-                } else {
-                    f::vstack(parts, 6.)
-                };
-                let (content, toggle) = f::prompt_content(body, id, face.source, &text, &ink);
-                let bubble = f::prompt_bubble(content, caption, Some(toggle), false, &ink);
-                if !face.source {
-                    rich = doc;
-                }
+                let (bubble, doc) = self.prompt_row(id, &text, face, content_width, None)?;
+                rich = doc;
                 bubble
             }
             Item::AgentMessage { markdown } if folds.loops.contains_key(&id) => {

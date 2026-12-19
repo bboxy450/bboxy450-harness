@@ -3972,7 +3972,6 @@ impl Preparer {
         faces: &super::rich::Faces,
     ) -> Result<(), String> {
         let ctx = self.context();
-        let ink = super::face::ink(ctx);
         let gutter = (14_f32 - 4.).max(ctx.density.tokens().gap as f32);
         let width = prepared.width - 2. * gutter - 8.;
         for prompt in prompts.values().filter(|p| {
@@ -3980,30 +3979,14 @@ impl Preparer {
         }) {
             self.documents.begin_row();
             let result = (|| {
-                let doc = self.documents.prepare(
-                    ItemId(prompt.op.0),
-                    &prompt.text,
-                    true,
-                    (width - 26.).max(1.),
-                    self.zoom.scale(),
-                    &self.metrics,
-                )?;
                 let id = ItemId(prompt.op.0);
-                let source = faces.get(&id).is_some_and(|f| f.source);
-                let (content, toggle) = super::face::prompt_content(
-                    doc.element.clone(),
+                let (bubble, doc) = self.prompt_row(
                     id,
-                    source,
                     &prompt.text,
-                    &ink,
-                );
-                let bubble = super::face::prompt_bubble(
-                    content,
-                    &format!("YOU · {}", prompt.status),
-                    Some(toggle),
-                    true,
-                    &ink,
-                );
+                    faces.get(&id).unwrap_or(&Default::default()),
+                    width,
+                    Some(&prompt.status),
+                )?;
                 let mut element = super::face::frame(
                     super::face::Frame {
                         padding: [4., gutter + 4., 18., gutter + 4.],
@@ -4015,7 +3998,7 @@ impl Preparer {
                 super::face::zoom_text(&mut element, self.zoom.scale());
                 let mut layout =
                     element.layout(Rect::new(0., 0., prepared.width, 0.), ctx, &self.metrics)?;
-                if !source {
+                if let Some(doc) = doc {
                     super::rich::restore(&mut layout, &doc.blocks);
                 }
                 Ok::<_, String>(layout)
@@ -5031,7 +5014,7 @@ mod onboarding_markdown_tests {
         let device = bbt_render::device::DeviceContext::new().await.unwrap();
         crate::runtime::blocking(move || {
             let mut renderer=bbt_render::chrome::ChromeRenderer::with_context(device,super::super::assets::icons()).unwrap();
-            let source_text = "# Heading\n\n- **bold** [link](https://example.com) `inline`\n\n```python\nprint('never executed')\n```";
+            let source_text = "# Heading\n\n[[Observed]]\n\n- **bold** [link](https://example.com) `inline`\n\n```python\nprint('never executed')\n```";
             let base: Envelope = serde_json::from_str(include_str!("../../../tests/fixtures/protocol/all-items.jsonl").lines().next().unwrap()).unwrap();
             let mut model = Transcript::default();
             model.apply(&base);
@@ -5062,6 +5045,7 @@ mod onboarding_markdown_tests {
                         let t = text(node);
                         for want in ["Heading", "bold", "link", "inline", "never executed"] { assert!(t.contains(want), "missing {want}: {t}"); }
                         assert!(!t.contains("**bold**"));
+                        assert!(t.contains("◉\u{a0}Observed") && !t.contains("[[Observed]]"), "{t}");
                         assert!(t.contains("bold link"),"Markdown span separators must survive: {t}");
                         assert!(node.rect.h > 90.);
                         fn bounds(n: &c::Layout, width: f32) { if let c::LayoutKind::Text { runs, .. } = &n.kind { for r in runs { assert!(r.rect.right() <= width + 2., "{:?} > {width}", r.rect); } } for child in &n.children { bounds(child, width); } }

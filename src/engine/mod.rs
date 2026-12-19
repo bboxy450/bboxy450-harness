@@ -637,6 +637,7 @@ impl SessionActor {
         }
         let tools = self.tools.with_mcp(definitions, bindings);
         let ctx = turn_loop::Context {
+            shell_nudge: crate::tools::ShellNudge::replay(&self.store.events),
             turn,
             generation,
             current: self.generation.clone(),

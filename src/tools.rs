@@ -43,6 +43,110 @@ pub struct Definition {
     pub concurrency: Concurrency,
     pub kind: ToolKind,
 }
+pub(crate) const SHELL_HINT: &str = "[Tool hint] For shell commands and inline scripts, use `python_execute` instead. Combine related steps in one call and return only the result you need.";
+
+/// Both backends finish a tool once. Ignore deltas, cancellations and transcript prose.
+#[derive(Default)]
+pub(crate) enum ShellNudge {
+    #[default]
+    Fresh,
+    Once,
+    Due,
+    Sent,
+}
+
+impl ShellNudge {
+    pub(crate) fn replay(events: &[Envelope]) -> Self {
+        let mut state = Self::Fresh;
+        for e in events {
+            if let Event::ItemCompleted { status, body, .. } = &e.event {
+                state.observe(status, body);
+                if matches!(state, Self::Due) {
+                    return Self::Sent;
+                }
+            }
+        }
+        state
+    }
+
+    pub(crate) fn observe(&mut self, status: &ItemStatus, body: &Item) {
+        if matches!(self, Self::Due | Self::Sent)
+            || !matches!(status, ItemStatus::Completed | ItemStatus::Failed { .. })
+        {
+            return;
+        }
+        if let Item::ToolCall {
+            name,
+            tool_kind,
+            input_raw,
+            title,
+            server: None,
+            ..
+        } = body
+            && shell_run(name, tool_kind, input_raw, title.as_deref())
+        {
+            *self = if matches!(self, Self::Fresh) {
+                Self::Once
+            } else {
+                Self::Due
+            };
+        }
+    }
+
+    pub(crate) fn take(&mut self) -> Option<InputBlock> {
+        if !matches!(self, Self::Due) {
+            return None;
+        }
+        *self = Self::Sent;
+        Some(InputBlock::Text {
+            text: SHELL_HINT.into(),
+        })
+    }
+}
+
+fn shell_run(name: &str, kind: &ToolKind, raw: &str, title: Option<&str>) -> bool {
+    if name.starts_with("mcp") || name == "python_execute" {
+        return false;
+    }
+    match name.to_ascii_lowercase().as_str() {
+        "bash" | "sh" | "shell" | "shell_command" | "exec_command" => return true,
+        "exec" | "execute" | "python" | "python3" => {}
+        _ if !matches!(kind, ToolKind::Execute) => return false,
+        _ => {}
+    }
+    let input = serde_json::from_str::<Value>(raw).unwrap_or_default();
+    let cmd = input
+        .get("command")
+        .or_else(|| input.get("cmd"))
+        .unwrap_or(&input);
+    let argv = cmd.as_array().or_else(|| input["args"].as_array());
+    let command = input["program"]
+        .as_str()
+        .or_else(|| cmd.as_str())
+        .or_else(|| cmd.as_array()?.first()?.as_str())
+        .or(title)
+        .unwrap_or(name);
+    let mut words = command.split_whitespace();
+    let program = words
+        .next()
+        .unwrap_or_default()
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
+    match program {
+        "sh" | "bash" | "zsh" => true,
+        "python" | "python3" => {
+            words.next().is_some_and(|s| {
+                s == "-c" || s.starts_with("<<") || s == "-" && command.contains("<<")
+            }) || argv
+                .and_then(|args| args.get(usize::from(cmd.is_array())))
+                .is_some_and(|s| s == "-c")
+                || input["code"].is_string()
+        }
+        _ => false,
+    }
+}
+
 #[derive(Clone)]
 pub struct Registry {
     defs: Arc<Vec<Definition>>,
@@ -1133,6 +1237,48 @@ fn trial_read(file: &std::fs::File) -> Result<String, String> {
         return Err("trial file exceeds bound".into());
     }
     String::from_utf8(bytes).map_err(|_| "trial file is not UTF-8".into())
+}
+
+#[cfg(test)]
+#[test]
+fn shell_nudge_after_two_runs_only() {
+    let mut state = ShellNudge::default();
+    let call = |id: &str, name: &str, input: Value| Item::ToolCall {
+        call_id: id.into(),
+        name: name.into(),
+        tool_kind: ToolKind::Execute,
+        title: None,
+        server: None,
+        input_raw: input.to_string(),
+        output: vec![],
+        locations: vec![],
+        raw_output: None,
+        spill: None,
+    };
+    let bash = call("a", "Bash", json!({"command":"date"}));
+    state.observe(&ItemStatus::Cancelled, &bash);
+    for name in ["mcp__bboxy__python_execute", "read", "exec"] {
+        state.observe(
+            &ItemStatus::Completed,
+            &call("x", name, json!({"program":"python3","args":["file.py"]})),
+        );
+    }
+    state.observe(&ItemStatus::Completed, &bash);
+    assert!(state.take().is_none());
+    state.observe(
+        &ItemStatus::Completed,
+        &call("b", "execute", json!({"command":["/bin/sh","-c","date"]})),
+    );
+    assert!(matches!(state.take(), Some(InputBlock::Text {text}) if text == SHELL_HINT));
+    state.observe(&ItemStatus::Completed, &bash);
+    assert!(state.take().is_none());
+    for cmd in [
+        "python3 -c 'print(1)'",
+        "python <<< 'print(1)'",
+        "python3 - <<'PY'",
+    ] {
+        assert!(shell_run("execute", &ToolKind::Execute, "", Some(cmd)));
+    }
 }
 
 #[cfg(test)]

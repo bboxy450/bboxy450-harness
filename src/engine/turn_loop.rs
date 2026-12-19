@@ -49,6 +49,7 @@ macro_rules! harness_turn_topology {
  };
 }
 pub(crate) struct Context {
+    pub shell_nudge: crate::tools::ShellNudge,
     pub turn: TurnId,
     pub generation: u64,
     pub current: Arc<AtomicU64>,
@@ -67,7 +68,7 @@ pub(crate) struct Context {
 }
 /// The one message a turn check sends when the model stopped early. Labelled, so
 /// the transcript never passes it off as the operator's.
-const NUDGE: &str = "[Turn check] You ended the turn before finishing what was asked. Continue with your tools until it is done, then reply with a short summary. If you are blocked or need a decision from the operator, say so instead.";
+pub(crate) const NUDGE: &str = "[Turn check] You ended the turn before finishing what was asked. Continue with your tools until it is done, then reply with a short summary. If you are blocked or need a decision from the operator, say so instead.";
 /// The nudge, with the seat's reminder as its trailing record when the seat has one.
 pub(super) fn nudge_text(reminder: Option<Value>) -> String {
     match reminder {
@@ -348,6 +349,7 @@ impl TurnRunner {
     }
     async fn completed(&mut self, item: ItemId, status: ItemStatus) {
         if let Some((_, body)) = self.open.remove(&item) {
+            self.ctx.shell_nudge.observe(&status, &body);
             self.emit(Event::ItemCompleted { item, status, body }, None)
                 .await;
         }
@@ -785,6 +787,11 @@ impl TurnRunner {
                     }
                     if self.round >= self.ctx.max_rounds {
                         return Ok(Control::Stop(StopReason::MaxRounds));
+                    }
+                    if !self.ctx.tools.is_trial()
+                        && let Some(hint) = self.ctx.shell_nudge.take()
+                    {
+                        self.user(vec![hint], None).await;
                     }
                     self.group.reap().await;
                     self.next_round().await?;
