@@ -162,7 +162,7 @@ impl Service {
                     &self.0.mcp.capture(),
                     &server,
                     "attention_get",
-                    json!({}),
+                    json!({"wake": true}),
                     None,
                     Some(context).filter(|c| c["guard_version"] == 1),
                     Some(Duration::from_secs(5)),
@@ -248,11 +248,15 @@ impl Service {
 /// Put the seat's attention in front of the wake, in words: `reminder.brief`,
 /// which the seat's `attention_get` writes (term `mcp/attention.rs`), so a seat
 /// that remembers nothing reads its focus and what is due before the process
-/// data. A seat that sends no brief (an older term) gets the reminder as the
-/// trailing JSON record, as before.
+/// data. The seat says it only when the seat has not heard it (`brief` null:
+/// unchanged since it was last said, term `attention::gate`); then the wake is
+/// the message alone. A seat that sends no brief (an older term) gets the
+/// reminder as the trailing JSON record, as before.
 pub(super) fn stamp(text: &str, reminder: Value) -> String {
-    if let Some(brief) = reminder["brief"].as_str() {
-        return format!("{brief}\n\n{text}");
+    match reminder.get("brief") {
+        Some(Value::String(brief)) => return format!("{brief}\n\n{text}"),
+        Some(Value::Null) => return text.to_owned(),
+        _ => {}
     }
     if let Some((head, tail)) = text.rsplit_once('\n')
         && let Ok(Value::Object(mut record)) = serde_json::from_str::<Value>(tail)

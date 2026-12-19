@@ -114,6 +114,9 @@ for line in sys.stdin:
                 structured["reminder"]["attention"]["tasks_error"] = "settling"
                 structured["reminder"]["brief"] = ("<seat-attention>Focus: " + shown + ". Your tasks could not be read "
                                                    "(settling): run attention.get() before you close or start anything.</seat-attention>")
+            # A test writes this file: the seat has heard its brief (term attention::gate).
+            if name == "attention_get" and args.get("wake") and (root / "attention-heard").exists():
+                structured["reminder"]["brief"] = None
             result = {"content": [{"type": "text", "text": json.dumps(structured)}],
                       "structuredContent": structured, "isError": False}
             print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)

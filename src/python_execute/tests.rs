@@ -2710,6 +2710,9 @@ fn stamp_puts_the_seats_brief_first() {
     let r = json!({"focus":"f","attention":{"tasks":["T"],"rules":0,"muted":false},"due":[],"brief":brief});
     let wake = "Python execution completion.\n{\"status\":\"completed\"}";
     assert_eq!(wake::stamp(wake, r), format!("{brief}\n\n{wake}"));
+    // The seat heard this already (term attention::gate): the wake is the message alone.
+    let heard = json!({"focus":"f","attention":{"tasks":["T"],"rules":0,"muted":false},"due":[],"brief":null});
+    assert_eq!(wake::stamp(wake, heard), wake);
     let legacy = json!({"focus":"f","attention":{"tasks":[],"rules":0,"muted":false}});
     let plain = wake::stamp(
         "Python execution X is still running after 30 minutes.",
@@ -2778,7 +2781,8 @@ async fn python_run_completion_wakes_recovered_loss_once() {
     let [crate::protocol::InputBlock::Text { text }] = wake.blocks.as_slice() else {
         panic!("one wake input")
     };
-    let result: Value = serde_json::from_str(text.split_once('\n').unwrap().1).unwrap();
+    // The record is the wake's last line, after the seat's brief and the header.
+    let result: Value = serde_json::from_str(text.rsplit_once('\n').unwrap().1).unwrap();
     assert_eq!(wake.turn.0, id);
     assert_eq!(result["status"], "lost");
     assert_eq!(result["error"], "execution_interrupted");

@@ -2774,30 +2774,39 @@ REMIND_EVERY = 120
 
 
 def _remind(now=None, force=False):
-    """Every REMIND_EVERY seconds at most (always when `force`), the run's result carries this seat's
-    `focus` and `attention` as two short fields, so the goal stays in the model's
-    visible context while it works and costs nothing while it is idle (operator,
-    2026-12-17). The marker is a file in the session store; nothing is a wake."""
+    """The run's result carries this seat's `focus` and `attention` as two short
+    fields when the seat has not heard them yet. The seat decides
+    (`attention_get {wake: true}`, term mcp/attention.rs `gate`): it says them
+    when they changed, when something due has waited past its cooldown, and at
+    least every half hour; otherwise `brief` is null and the result stays clean.
+    The same rule gates wakes, so what a result said a wake does not repeat.
+    Without a seat that answers, at most every REMIND_EVERY seconds (always when
+    `force`); the marker is a file in the session store."""
     now = time.time() if now is None else now
-    marker = os.path.join(store._directory, ".reminded")
-    try:
-        if not force and now - os.stat(marker).st_mtime < REMIND_EVERY:
-            return None
-    except FileNotFoundError:
-        pass
-    fields = {}
-    goal = focus.get()
-    if goal:
-        fields["focus"] = goal
     try:
         # Quiet: the lookup keeps its receipt but is not one of the run's steps.
-        response = _rpc_sync("call", {"server": "bboxy", "tool": "attention_get", "arguments": {},
+        response = _rpc_sync("call", {"server": "bboxy", "tool": "attention_get", "arguments": {"wake": True},
                                       "op_id": None, "timeout_ms": 5000, "quiet": True})
         result = response["result"]
         seen = None if result.get("isError") else MCPResult(result, response["request_op_id"]).data
         seen = seen if isinstance(seen, dict) else None
     except BaseException:
         seen = None
+    reminder = (seen or {}).get("reminder")
+    gated = isinstance(reminder, dict) and "brief" in reminder
+    if gated and reminder["brief"] is None and not force:
+        return None
+    marker = os.path.join(store._directory, ".reminded")
+    if not gated:
+        try:
+            if not force and now - os.stat(marker).st_mtime < REMIND_EVERY:
+                return None
+        except FileNotFoundError:
+            pass
+    fields = {}
+    goal = focus.get()
+    if goal:
+        fields["focus"] = goal
     if isinstance(seen, dict):
         summary = {}
         tasks = [t.get("title") or t.get("path") for t in seen.get("tasks") or [] if isinstance(t, dict)]
@@ -2805,7 +2814,7 @@ def _remind(now=None, force=False):
             summary["tasks"] = [str(t)[:120] for t in tasks[:5]]
         # What is due, as the seat's attention_get words it (term mcp/attention.rs):
         # first in the summary, so a result that names tasks also says what to do.
-        due = (seen.get("reminder") or {}).get("due") or []
+        due = (reminder or {}).get("due") or []
         due = [f'{d.get("title") or d.get("path")}: {d.get("next")}'[:240]
                for d in due if isinstance(d, dict)][:3]
         if due:
