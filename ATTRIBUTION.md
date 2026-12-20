@@ -9,6 +9,10 @@ License: https://github.com/bboxy450/bboxy450-harness/blob/main/LICENSE
 
 **Slop respectfully. Keep the credit attached.**
 
+The automatic Python result views are inspired by [Tern command lenses](https://github.com/stencil-hq/tern/blob/main/docs/src/guides/lenses.md).
+The native table, sparkline, receipt projection and visual-python.jsonl scenario are
+project-owned, with the scenario using this project's rich-all-items replay format.
+
 Chart interpreter selection and artifact-pin display are project-owned contributions.
 Dream C1 cumulative rest accounting and its verification witnesses are project-owned.
 Their source headers carry this policy and origin with extracts.

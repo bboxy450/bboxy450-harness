@@ -338,6 +338,12 @@ test-python-signatures:
 
 check-python-execute:
 	@set -eu; if [ -f ../../scripts/cache-env.sh ]; then . ../../scripts/cache-env.sh; fi; cargo check --offline --locked --jobs 2 -p bboxy450-harness --features acp-agent --lib --target-dir '$(TARGET_DIR)'
+.PHONY: test-visual-python smoke-visual-python
+smoke-visual-python:
+	cargo run --offline --locked -j2 -p bboxy450-harness --target-dir '$(TARGET_DIR)' --features standalone -- gui --replay src/frontends/fixtures/visual-python.jsonl --capture 960x800 --no-chrome --screenshot '$(TARGET_DIR)/visual-python.png'
+
+test-visual-python:
+	@set -eu; if [ -f ../../scripts/cache-env.sh ]; then . ../../scripts/cache-env.sh; fi; cargo nextest run --offline --locked --jobs 2 -p bboxy450-harness --features standalone --lib --target-dir '$(TARGET_DIR)' -E 'test(python) | test(artifact_broker) | test(visual_result)'
 test-python-execute: test-python-signatures
 	@set -eu; if [ -f ../../scripts/cache-env.sh ]; then . ../../scripts/cache-env.sh; fi; cargo nextest run --offline --locked --jobs 2 -p bboxy450-harness --features acp-agent --lib --target-dir '$(TARGET_DIR)' -E 'test(python_execute::tests)'
 test-loop:

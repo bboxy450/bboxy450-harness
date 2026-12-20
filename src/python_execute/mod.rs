@@ -279,6 +279,47 @@ pub(crate) fn display_reference(reference: &str) -> bool {
     }
 }
 
+// Project existing run receipts into the same bounded display list as display().
+// No file scan, new durable state, or parsing of source, stdout or emitted JSON.
+// bboxy450-harness — https://github.com/bboxy450/bboxy450-harness/blob/main/ATTRIBUTION.md
+fn visual_results(record: &Record) -> Vec<&str> {
+    let mut seen = std::collections::HashSet::new();
+    let generated = record.children.iter().filter_map(|child| {
+        if child.status != "succeeded"
+            || !matches!(child.server.as_deref(), Some("bboxy" | "native"))
+            || !matches!(
+                child.tool.as_deref(),
+                Some("artifact_store" | "artifact_update")
+            )
+        {
+            return None;
+        }
+        let data = &child.result.as_ref()?["structuredContent"];
+        if !matches!(
+            data["media_type"].as_str(),
+            Some("image/svg+xml" | "image/png")
+        ) {
+            return None;
+        }
+        let reference = data["reference"].as_str()?;
+        let id = data["id"].as_str()?;
+        let revision = data["revision"].as_u64()?;
+        (revision > 0
+            && display_reference(reference)
+            && (reference == format!("![[artifact:{id}]]")
+                || reference == format!("![[artifact:{id}:{revision}]]")))
+        .then_some(reference)
+    });
+    record
+        .displayed
+        .iter()
+        .map(String::as_str)
+        .chain(generated)
+        .filter(|reference| seen.insert(*reference))
+        .take(256)
+        .collect()
+}
+
 fn envelope(value: Value) -> Value {
     let failed = value.get("error").is_some_and(|v| !v.is_null());
     let mut response = json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value,"isError":failed});
@@ -766,11 +807,12 @@ impl Service {
             end += 1;
         }
         let running = wake::running(&record.status);
+        let displayed = visual_results(record);
         if detail {
             return json!({"execution_id":record.execution_id,"status":record.status,"cwd":record.cwd,"host":record.host,
             "context":record.context,"pid":record.pid,"exit_code":record.exit_code,"signal":record.signal,
             "output":record.output.get(offset..end).unwrap_or_default(),"next_cursor":(end<record.output.len() || running).then(||end.to_string()),
-            "omitted_bytes":record.omitted_bytes,"emitted":record.emitted,"displayed":record.displayed,"stored":record.stored,"reminder":record.reminder,"edits":record.edits,"duration_ms":record.duration_ms,"children":record.children.iter().map(|c|json!({"id":c.id,"sequence":c.sequence,"kind":c.kind,"label":c.label,"server":c.server,"tool":c.tool,"arguments_digest":c.arguments_digest,"server_generation":c.server_generation,"schema_digest":c.schema_digest,"status":c.status,"result_cursor":format!("child:{}:0",c.sequence)})).collect::<Vec<_>>(),
+            "omitted_bytes":record.omitted_bytes,"emitted":record.emitted,"displayed":displayed,"stored":record.stored,"reminder":record.reminder,"edits":record.edits,"duration_ms":record.duration_ms,"children":record.children.iter().map(|c|json!({"id":c.id,"sequence":c.sequence,"kind":c.kind,"label":c.label,"server":c.server,"tool":c.tool,"arguments_digest":c.arguments_digest,"server_generation":c.server_generation,"schema_digest":c.schema_digest,"status":c.status,"result_cursor":format!("child:{}:0",c.sequence)})).collect::<Vec<_>>(),
             "error":record.error.as_ref().map(|failure|failure.get("error").unwrap_or(failure)),
             "failure":record.error,"hints":record.error.as_ref().and_then(|failure|failure.get("hints")).cloned().unwrap_or_else(||json!([])),"retry_script":false});
         }
@@ -778,8 +820,8 @@ impl Service {
         if let Some(host) = &record.host {
             lean["host"] = json!(host);
         }
-        if !record.displayed.is_empty() {
-            lean["displayed"] = json!(record.displayed);
+        if !displayed.is_empty() {
+            lean["displayed"] = json!(displayed);
         }
         match record.emitted.as_slice() {
             [] => {}

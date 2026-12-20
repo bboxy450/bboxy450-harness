@@ -2497,6 +2497,18 @@ display(second.data)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn visual_result_uses_image_receipt_without_display_or_stdout() {
+    let rig = Rig::start_managed(true).await;
+    let record = rig.run("saved = tools.native.artifact_store(content='α')\nprint('![[artifact:0000000000000000000000000B]]')\nraise ValueError('later failure')").await;
+    assert_eq!(record["status"], "failed");
+    assert_eq!(
+        record["displayed"],
+        json!(["![[artifact:0000000000000000000000000A]]"])
+    );
+    rig.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn artifact_display_retries_only_definite_nonadmission() {
     let rig = Rig::start_managed(true).await;
     let source = r#"

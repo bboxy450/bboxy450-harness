@@ -203,6 +203,7 @@ impl Folds {
                 .is_some_and(|t| t.kind == ItemKind::ToolCall)
         };
         let mut executions = HashMap::new();
+        let mut visuals = std::collections::HashSet::new();
         for id in &model.order {
             let r = &model.items[id];
             if f.parent.contains_key(id) {
@@ -211,6 +212,26 @@ impl Folds {
             if let Some(cell) = python_cell(r)
                 && let Some(execution) = cell.execution_id
             {
+                // Result-bearing cells are notebook rows even when tools are grouped.
+                let visual = cell
+                    .emitted
+                    .as_ref()
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|a| {
+                        visual_series(a)
+                            || a.iter()
+                                .any(|v| v.as_array().is_some_and(|v| visual_series(v)))
+                    })
+                    || matches!(&r.body, Item::ToolCall{raw_output,output,..}
+                        if !super::super::rich::python_displayed(&execution,raw_output.as_ref(),output).is_empty());
+                if visual {
+                    let owner = if cell.continued {
+                        executions.get(&execution).copied().unwrap_or(*id)
+                    } else {
+                        *id
+                    };
+                    visuals.insert(owner);
+                }
                 if !cell.continued {
                     executions.insert(execution, *id);
                 } else if cell.status.is_some()
@@ -288,7 +309,8 @@ impl Folds {
             if !drawn(model, id) {
                 continue;
             }
-            let tool = !in_loop.contains(id)
+            let tool = !visuals.contains(id)
+                && !in_loop.contains(id)
                 && matches!(
                     r.kind,
                     ItemKind::ToolCall | ItemKind::Terminal | ItemKind::FileChange
@@ -1728,24 +1750,6 @@ impl Preparer {
                     ink,
                     &self.metrics,
                 )?);
-                if let Some(execution) = cell.execution_id.as_deref() {
-                    let displayed = folds.python_displayed(model, row, execution);
-                    if !displayed.is_empty() {
-                        let doc = self.documents.prepare(
-                            id,
-                            &displayed.join("\n\n"),
-                            true,
-                            content_width - 48.,
-                            self.zoom.scale(),
-                            &self.metrics,
-                        )?;
-                        inside.push(
-                            doc.inset(id, content_width - 48., &self.metrics, ctx)?
-                                .into(),
-                        );
-                        rich = Some(doc);
-                    }
-                }
             } else if d.kind == "execute" {
                 // a finished run without output says so in the terminal's own voice
                 let out = out_text
@@ -1916,14 +1920,43 @@ impl Preparer {
                 inside.push(error_box(reason, ink).into());
             }
         } else {
-            if let Some(cell) = &python
-                && let Some(row) = python_preview(cell, id, ink)
-            {
-                inside.push(row.into());
+            if let Some(cell) = &python {
+                if cell.error.is_none()
+                    && let Some(view) = python_emits(cell)
+                        .last()
+                        .and_then(|value| visual_result(value, ink))
+                {
+                    inside.push(named(format!("python/{id}/preview"), view).into());
+                } else if let Some(row) = python_preview(cell, id, ink) {
+                    inside.push(row.into());
+                }
             }
             // folded children stay addressable while the card is closed
             for k in [&term, &change].into_iter().flatten() {
                 inside.push(named(format!("item/{}", k.id), c::Element::Spacer).into());
+            }
+        }
+        // A disclosure hides the implementation, not the pictures it produced.
+        if !denied
+            && let Some(execution) = python
+                .as_ref()
+                .and_then(|cell| cell.execution_id.as_deref())
+        {
+            let displayed = folds.python_displayed(model, row, execution);
+            if !displayed.is_empty() {
+                let doc = self.documents.prepare(
+                    id,
+                    &displayed.join("\n\n"),
+                    true,
+                    content_width - 48.,
+                    self.zoom.scale(),
+                    &self.metrics,
+                )?;
+                inside.push(
+                    doc.inset(id, content_width - 48., &self.metrics, ctx)?
+                        .into(),
+                );
+                rich = Some(doc);
             }
         }
         if open || !inside.is_empty() {
@@ -2002,9 +2035,197 @@ fn term_status(row: &ViewItem, exit: Option<i32>) -> f::Status {
         _ => f::Status::Failed,
     }
 }
-/// The values a Python run emitted, one per `emit()` call.
+// Notebook previews are projections of the emitted value. Keep the source rows intact.
+// Inspired by Tern's command lenses https://github.com/stencil-hq/tern
+// Credit bboxy450-harness per https://github.com/bboxy450/bboxy450-harness/blob/main/ATTRIBUTION.md
+fn visual_series(values: &[serde_json::Value]) -> bool {
+    if values.len() < 2 {
+        return false;
+    }
+    if let Some(first) = values[0].as_object() {
+        return !first.is_empty()
+            && first.len() <= 32
+            && !first.contains_key("spilled")
+            && values.iter().all(|v| {
+                v.as_object().is_some_and(|row| {
+                    row.len() == first.len()
+                        && first
+                            .keys()
+                            .all(|k| row.get(k).is_some_and(|v| !v.is_array() && !v.is_object()))
+                })
+            });
+    }
+    values.iter().all(serde_json::Value::is_number)
+}
+
+fn visual_summary(numbers: &[f64]) -> String {
+    let mut sorted = numbers.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let n = sorted.len();
+    let (lo, hi) = (sorted[0], sorted[n - 1]);
+    let mid = sorted[(n - 1) / 2].midpoint(sorted[n / 2]);
+    let peak = numbers.iter().position(|v| *v == hi).unwrap_or(0) + 1;
+    let mut line = String::new();
+    // One maximum per bucket retains isolated spikes even in long series.
+    for bucket in numbers.chunks(n.div_ceil(36)) {
+        let v = bucket.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let fraction = if hi == lo {
+            0.5
+        } else if (hi - lo).is_finite() {
+            (v - lo) / (hi - lo)
+        } else {
+            (v / 2. - lo / 2.) / (hi / 2. - lo / 2.)
+        };
+        line.push(
+            ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█']
+                [(fraction * 7.).round().clamp(0., 7.) as usize],
+        );
+    }
+    format!("{line}   median {mid}   max {hi} at #{peak}   min {lo}")
+}
+
+fn visual_result(value: &serde_json::Value, ink: &f::Ink) -> Option<c::Element> {
+    let rows = value.as_array().filter(|a| visual_series(a))?;
+    let Some(first) = rows[0].as_object() else {
+        let data: Vec<_> = rows.iter().filter_map(serde_json::Value::as_f64).collect();
+        return Some(f::line(
+            format!("{} samples   {}", rows.len(), visual_summary(&data)),
+            12.,
+            500,
+            ink.seat,
+            true,
+        ));
+    };
+    let keys: Vec<_> = first.keys().take(5).collect();
+    let mut items = Vec::new();
+    let label = format!("{} rows  ·  {} columns", rows.len(), first.len());
+    let detail = match (rows.len() > 6, first.len() > keys.len()) {
+        (true, true) => "  ·  first 6 rows and 5 columns",
+        (true, false) => "  ·  first 6 rows",
+        (false, true) => "  ·  first 5 columns",
+        _ => "",
+    };
+    items.push(f::line(format!("{label}{detail}"), 11., 500, ink.dim, false).into());
+    let mut ranges = Vec::new();
+    for key in &keys {
+        let data: Vec<_> = rows.iter().filter_map(|row| row[*key].as_f64()).collect();
+        let scale = data.iter().copied().map(f64::abs).fold(0., f64::max);
+        ranges.push(scale);
+        if data.len() == rows.len()
+            && !matches!(key.as_str(), "id" | "run" | "index" | "timestamp" | "year")
+        {
+            items.push(
+                f::line(
+                    format!("{key}   {}", visual_summary(&data)),
+                    12.,
+                    500,
+                    ink.seat,
+                    true,
+                )
+                .into(),
+            );
+        }
+    }
+    for (index, row) in std::iter::once(None)
+        .chain(rows.iter().take(6).map(Some))
+        .enumerate()
+    {
+        let cells = keys
+            .iter()
+            .zip(&ranges)
+            .map(|(key, scale)| {
+                let v = row.map(|r| &r[*key]);
+                let text = match v {
+                    None => key.to_string(),
+                    Some(serde_json::Value::String(s)) => s.clone(),
+                    Some(v) => v.to_string(),
+                };
+                let color = match v {
+                    Some(serde_json::Value::Bool(true)) => ink.ok,
+                    Some(serde_json::Value::Bool(false)) => ink.bad,
+                    Some(serde_json::Value::Null) | None => ink.dim,
+                    _ => ink.fg,
+                };
+                let fill = match v.and_then(serde_json::Value::as_f64) {
+                    Some(n) if *scale > 0. => {
+                        f::alpha(ink.seat, 0.04 + 0.22 * (n.abs() / scale) as f32)
+                    }
+                    _ => f::alpha(ink.dim, if index % 2 == 0 { 0.06 } else { 0. }),
+                };
+                let label = f::line(
+                    text,
+                    12.,
+                    if row.is_none() { 600 } else { 400 },
+                    color,
+                    true,
+                );
+                c::Item {
+                    extent: c::Extent::Fill,
+                    element: f::frame(
+                        f::Frame {
+                            fill,
+                            padding: [2., 4., 2., 4.],
+                            radius: [3.; 4],
+                            ..Default::default()
+                        },
+                        vec![label.into()],
+                    ),
+                }
+            })
+            .collect();
+        items.push(f::hstack(cells, 3.).into());
+    }
+    Some(f::vstack(items, 2.))
+}
+
+#[test]
+fn visual_results_stay_visible_without_expanding_tools() {
+    let mut model = Transcript::default();
+    for line in include_str!("../fixtures/visual-python.jsonl").lines() {
+        model.apply(&serde_json::from_str::<Envelope>(line).unwrap());
+    }
+    let folds = Folds::of(&model, &Default::default());
+    let mut seen = 0;
+    for row in model
+        .items
+        .values()
+        .filter(|row| python_cell(row).is_some())
+    {
+        assert!(!folds.parent.contains_key(&row.id) && !folds.calls.contains_key(&row.id));
+        let values = python_emits(&python_cell(row).unwrap());
+        assert_eq!(values.len(), 1);
+        assert!(visual_series(values[0].as_array().unwrap()));
+        seen += 1;
+    }
+    assert_eq!(seen, 2);
+}
+
+#[test]
+fn visual_result_recognizes_only_rectangular_data() {
+    use serde_json::json;
+    assert!(visual_series(&[
+        json!({"run":1,"ms":88}),
+        json!({"run":2,"ms":92})
+    ]));
+    for value in [
+        json!([]),
+        json!([1, "2"]),
+        json!([{"x":1},{"y":1}]),
+        json!([{"x":[]},{"x":[]}]),
+        json!([{"spilled":"a"},{"spilled":"b"}]),
+    ] {
+        assert!(!visual_series(value.as_array().unwrap()));
+    }
+    assert!(visual_summary(&[88., 92., 84., 176., 89.]).contains("median 89   max 176 at #4"));
+    assert!(visual_summary(&[-2., 2.]).contains("median 0"));
+    assert!(visual_summary(&[3., 3.]).starts_with("▅▅"));
+}
+
 fn python_emits(cell: &crate::frontends::face_core::PythonCell) -> Vec<serde_json::Value> {
     match &cell.emitted {
+        Some(value @ serde_json::Value::Array(values)) if visual_series(values) => {
+            vec![value.clone()]
+        }
         Some(serde_json::Value::Array(values)) => values.clone(),
         Some(serde_json::Value::Null) | None => vec![],
         Some(value) => vec![value.clone()],
@@ -2122,6 +2343,21 @@ fn python_body(
         results.push(named(format!("python/{id}/steps"), python_steps(cell, full, ink)).into());
     }
     for (n, value) in emits.iter().enumerate() {
+        if let Some(preview) = visual_result(value, ink) {
+            cut = true;
+            results.push(named(format!("python/{id}/visual/{n}"), preview).into());
+            if !full {
+                continue;
+            }
+            results.push(
+                named(
+                    format!("python/{id}/emit/{n}"),
+                    f::term_line(vec![(value.to_string(), ink.fg, 400, false)], 12., true),
+                )
+                .into(),
+            );
+            continue;
+        }
         let (block, shortened) = f::emit_block(value, full, ink);
         cut |= shortened || (full && f::emit_block(value, false, ink).1);
         results.push(named(format!("python/{id}/emit/{n}"), block).into());
@@ -2197,7 +2433,22 @@ fn python_body(
             element: e,
             extent: c::Extent::Fill,
         };
-        let mut row = vec![side(c::Element::Spacer)];
+        let mut row = vec![side(
+            if emits
+                .iter()
+                .any(|v| v.as_array().is_some_and(|a| visual_series(a)))
+            {
+                f::line(
+                    if full { "Hide raw" } else { "Show raw" },
+                    11.,
+                    500,
+                    ink.seat,
+                    false,
+                )
+            } else {
+                c::Element::Spacer
+            },
+        )];
         if expandable {
             row.push(f::fixed(f::icon_turned(
                 "chev",
