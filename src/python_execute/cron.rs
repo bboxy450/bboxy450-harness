@@ -26,6 +26,15 @@ pub(super) struct Job {
     fired: u64,
 }
 
+impl Job {
+    fn wake_text(&self) -> String {
+        format!(
+            "Cron job {} ({}) fired, run {}.\n\n{}",
+            self.id, self.schedule, self.fired, self.prompt
+        )
+    }
+}
+
 /// One parsed schedule: a bit per allowed value of each field.
 #[derive(Debug, PartialEq)]
 pub(super) struct Schedule {
@@ -306,10 +315,7 @@ impl Service {
                 let service = self.clone();
                 let firing = firing.clone();
                 bbt_rt::handle().spawn(async move {
-                    let text = format!(
-                        "Cron job {} ({}) fired, run {}. Its prompt follows; act on it. Remove the job with the cron tool {{\"delete\":\"{}\"}}.\n\n{}",
-                        job.id, job.schedule, job.fired, job.id, job.prompt
-                    );
+                    let text = job.wake_text();
                     service
                         .publish_wake(TurnId(Ulid::new()), &context, text)
                         .await;
@@ -331,6 +337,20 @@ mod schedule_tests {
         let mut t: libc::tm = unsafe { std::mem::zeroed() };
         (t.tm_min, t.tm_hour, t.tm_mday, t.tm_mon, t.tm_wday) = (min, hour, mday, mon1 - 1, wday);
         t
+    }
+
+    #[test]
+    fn cron_wake_is_metadata_and_the_verbatim_prompt_only() {
+        let job = Job {
+            id: Ulid::new(),
+            schedule: "15,45 * * * *".into(),
+            prompt: "Read proposals.\nKeep notes.".into(),
+            fired: 2,
+        };
+        assert_eq!(
+            job.wake_text(),
+            format!("Cron job {} (15,45 * * * *) fired, run 2.\n\nRead proposals.\nKeep notes.", job.id)
+        );
     }
 
     #[test]
