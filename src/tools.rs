@@ -46,13 +46,13 @@ pub struct Definition {
 pub(crate) const SHELL_HINT: &str = "[Tool hint] For shell commands and inline scripts, use `python_execute` instead. Combine related steps in one call and return only the result you need.";
 
 /// Both backends finish a tool once. Ignore deltas, cancellations and transcript prose.
+/// The hint is due after two shell runs since the last hint, every time the seat drifts.
 #[derive(Default)]
 pub(crate) enum ShellNudge {
     #[default]
     Fresh,
     Once,
     Due,
-    Sent,
 }
 
 impl ShellNudge {
@@ -60,17 +60,20 @@ impl ShellNudge {
         let mut state = Self::Fresh;
         for e in events {
             if let Event::ItemCompleted { status, body, .. } = &e.event {
-                state.observe(status, body);
-                if matches!(state, Self::Due) {
-                    return Self::Sent;
+                // A hint already in the log starts the count again.
+                if matches!(body, Item::UserMessage { blocks }
+                    if matches!(&blocks[..], [InputBlock::Text { text }] if text == SHELL_HINT))
+                {
+                    state = Self::Fresh;
                 }
+                state.observe(status, body);
             }
         }
         state
     }
 
     pub(crate) fn observe(&mut self, status: &ItemStatus, body: &Item) {
-        if matches!(self, Self::Due | Self::Sent)
+        if matches!(self, Self::Due)
             || !matches!(status, ItemStatus::Completed | ItemStatus::Failed { .. })
         {
             return;
@@ -97,7 +100,7 @@ impl ShellNudge {
         if !matches!(self, Self::Due) {
             return None;
         }
-        *self = Self::Sent;
+        *self = Self::Fresh;
         Some(InputBlock::Text {
             text: SHELL_HINT.into(),
         })
@@ -1241,7 +1244,7 @@ fn trial_read(file: &std::fs::File) -> Result<String, String> {
 
 #[cfg(test)]
 #[test]
-fn shell_nudge_after_two_runs_only() {
+fn shell_nudge_again_after_drift() {
     let mut state = ShellNudge::default();
     let call = |id: &str, name: &str, input: Value| Item::ToolCall {
         call_id: id.into(),
@@ -1272,6 +1275,28 @@ fn shell_nudge_after_two_runs_only() {
     assert!(matches!(state.take(), Some(InputBlock::Text {text}) if text == SHELL_HINT));
     state.observe(&ItemStatus::Completed, &bash);
     assert!(state.take().is_none());
+    state.observe(&ItemStatus::Completed, &bash);
+    assert!(state.take().is_some());
+    // Replay: old shell runs with no hint leave it due; a logged hint restarts the count.
+    let done = |body: Item| -> Envelope {
+        serde_json::from_value(json!({"at": 1, "cause": null, "epoch": 1, "seq": 1, "ts_ms": 1,
+            "session": "00000000000000000000000000", "v": {"major": 1, "minor": 0},
+            "event": {"type": "item_completed", "item": "00000000000000000000000001",
+                "status": {"status": "completed"}, "body": body}}))
+        .expect("fixture envelope")
+    };
+    let hint = Item::UserMessage {
+        blocks: vec![InputBlock::Text {
+            text: SHELL_HINT.into(),
+        }],
+    };
+    let old = [done(bash.clone()), done(bash.clone()), done(bash.clone())];
+    assert!(ShellNudge::replay(&old).take().is_some());
+    let hinted = [done(bash.clone()), done(bash.clone()), done(hint), done(bash.clone())];
+    let mut state = ShellNudge::replay(&hinted);
+    assert!(state.take().is_none());
+    state.observe(&ItemStatus::Completed, &bash);
+    assert!(state.take().is_some());
     for cmd in [
         "python3 -c 'print(1)'",
         "python <<< 'print(1)'",
