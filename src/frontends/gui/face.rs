@@ -3512,7 +3512,7 @@ pub fn loading_session(steps: &[(&str, String, Step)], ink: &Ink, anim: &mut Clo
 
 /// The empty session (harness-spec.md "Empty session"): the 52 px mark inside a breathing
 /// seat halo, "What are we building?", `profile · model in ~/<cwd leaf>`, and three chips
-/// named `empty/chip/0..2` (`/ commands`, `@ a file`, `Describe a change`). Translated
+/// named `empty/chip/0..2` (`/ commands`, `@ a file`, `Explore project`). Translated
 /// from harness.js empty() and lab.css .hx-empty (bboxy450-term lab/web;
 /// https://github.com/bboxy450/bboxy450-term/blob/main/ATTRIBUTION.md).
 ///
@@ -3560,7 +3560,7 @@ pub fn empty_session(
             line(sub, 12., 400, ink.dim, false),
         )));
     }
-    let chips = ["/ commands", "@ a file", "Describe a change"]
+    let chips = ["/ commands", "@ a file", "Explore project"]
         .iter()
         .enumerate()
         .map(|(i, label)| {

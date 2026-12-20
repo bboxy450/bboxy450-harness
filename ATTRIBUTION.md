@@ -13,6 +13,7 @@ The automatic Python result views are inspired by [Tern command lenses](https://
 The native table, sparkline, receipt projection and visual-python.jsonl scenario are
 project-owned, with the scenario using this project's rich-all-items replay format.
 
+First-session agent setup and the Explore project draft are project-owned.
 Chart interpreter selection and artifact-pin display are project-owned contributions.
 Dream C1 cumulative rest accounting and its verification witnesses are project-owned.
 Their source headers carry this policy and origin with extracts.

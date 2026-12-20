@@ -79,7 +79,7 @@ pub fn actions(snapshot: &Snapshot) -> Vec<(String, Action)> {
                 ));
             }
         }
-        if entry.adapter && entry.profile && !(entry.agent == Agent::Pi && !entry.native) {
+        if entry.usable() {
             out.push((
                 format!("setup/{slug}/use"),
                 Action::SwitchProfile(slug.into()),
@@ -109,17 +109,22 @@ pub fn element(
     let panel_width = (width - 32.).clamp(208., 600.);
     let mut title = f::text("Choose your coding agent", 20., 600, ink.fg, false);
     title.align = c::Alignment::Center;
+    let found = snapshot
+        .entries
+        .iter()
+        .filter(|e| e.native || e.adapter)
+        .count();
+    let hint = match found {
+        0 => "No agents found. Pick one below to see what it needs.".to_owned(),
+        1 => "Found one agent. Check its connector and sign in with your provider.".to_owned(),
+        n => {
+            format!("Found {n} agents. Connect one to start. You can switch from the profile menu.")
+        }
+    };
     let mut children = vec![
         centered(f::identity_mark(&ink, 0.5, 1., "setup/portrait")).into(),
         named("setup/title", c::Element::Text(title)).into(),
-        centered(paragraph(
-            "Installed agents appear automatically.",
-            13.5,
-            400,
-            ink.dim,
-            false,
-        ))
-        .into(),
+        centered(paragraph(hint, 13.5, 400, ink.dim, false)).into(),
     ];
     if let Some(error) = &snapshot.error {
         children.push(paragraph(error, 13.5, 400, ink.ask, false).into());
@@ -127,28 +132,18 @@ pub fn element(
     for notice in notices {
         children.push(paragraph(*notice, 12., 400, ink.ask, false).into());
     }
-    for entry in &snapshot.entries {
+    let mut entries: Vec<_> = snapshot.entries.iter().collect();
+    entries.sort_by_key(|e| (!e.usable(), !e.native, !e.profile));
+    for entry in entries {
         let slug = entry.agent.cli();
         let expanded = details.contains(&entry.agent);
         let install = snapshot.installs.get(&entry.agent);
         let running = install.is_some_and(|i| i.running);
-        let available =
-            entry.adapter && entry.profile && !(entry.agent == Agent::Pi && !entry.native);
+        let available = entry.usable();
         let action = if running {
             button(&format!("setup/{slug}/cancel"), "Cancel", ctx, false)
         } else if available {
-            button(&format!("setup/{slug}/use"), "Use", ctx, false)
-        } else if !entry.recipes.is_empty() {
-            button(
-                &format!("setup/{slug}/install/0"),
-                if install.is_some() {
-                    "Retry"
-                } else {
-                    "Install"
-                },
-                ctx,
-                false,
-            )
+            button(&format!("setup/{slug}/use"), "Connect", ctx, false)
         } else {
             c::Element::Spacer
         };
@@ -167,12 +162,20 @@ pub fn element(
                         entry.status(),
                         12.,
                         400,
-                        if entry.adapter { ink.seat } else { ink.dim },
+                        if available { ink.ok } else { ink.dim },
                         false,
                     )),
                     button(
                         &format!("setup/{slug}/details"),
-                        if expanded { "Less" } else { "Details" },
+                        if expanded {
+                            "Less"
+                        } else if available {
+                            "Sign-in help"
+                        } else if !entry.recipes.is_empty() {
+                            "Review install"
+                        } else {
+                            "Details"
+                        },
                         ctx,
                         false,
                     )
@@ -188,7 +191,10 @@ pub fn element(
                     if running {
                         "Installing…"
                     } else {
-                        install.result.as_deref().unwrap_or("Ready")
+                        install
+                            .result
+                            .as_deref()
+                            .unwrap_or("Checking installation…")
                     },
                     13.5,
                     500,
@@ -213,6 +219,21 @@ pub fn element(
             }
         }
         if expanded {
+            card.push(paragraph(entry.login_hint(), 13., 500, ink.fg, false).into());
+            if !entry.adapter
+                && let Some((cmd, args)) = entry.agent.adapter()
+            {
+                card.push(
+                    paragraph(
+                        format!("Required command   {cmd} {}", args.join(" ")),
+                        12.,
+                        500,
+                        ink.ask,
+                        true,
+                    )
+                    .into(),
+                );
+            }
             card.push(
                 paragraph(
                     if entry.native {
@@ -252,20 +273,23 @@ pub fn element(
             if !running {
                 for (i, recipe) in entry.recipes.iter().enumerate() {
                     card.push(paragraph(recipe.display(), 11., 400, ink.fg, true).into());
-                    if i > 0 {
-                        card.push(
-                            button(
-                                &format!("setup/{slug}/install/{i}"),
-                                format!("Install with {:?}", recipe.manager),
-                                ctx,
-                                false,
-                            )
-                            .into(),
-                        );
-                    }
+                    let verb = if install.is_some() {
+                        "Retry"
+                    } else {
+                        "Install"
+                    };
+                    card.push(
+                        button(
+                            &format!("setup/{slug}/install/{i}"),
+                            format!("{verb} with {:?}", recipe.manager),
+                            ctx,
+                            false,
+                        )
+                        .into(),
+                    );
                 }
-                if entry.recipes.is_empty() && !entry.adapter {
-                    card.push(paragraph("Use the official instructions. No supported package manager is available here.", 11., 400, ink.dim, false).into());
+                if entry.recipes.is_empty() && !entry.usable() {
+                    card.push(paragraph("No automatic install for this setup. Follow the official instructions above, then reopen setup.", 11., 400, ink.dim, false).into());
                 }
             }
             card.push(paragraph("~/.bboxy450-harness/profiles", 11., 400, ink.dim, true).into());

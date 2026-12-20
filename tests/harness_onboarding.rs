@@ -40,6 +40,8 @@ fn private_discovery_later_addition_and_profile_bytes() {
     let entry = &snapshot.entries[0];
     assert!(entry.native && !entry.adapter && entry.profile);
     assert!(entry.status().contains("adapter missing"));
+    assert!(!entry.usable());
+    assert!(entry.login_hint().contains("codex login"));
     let path = env.profiles.join("codex.md");
     let profile = Profile::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert!(profile.is_acp_agent());
@@ -79,7 +81,7 @@ fn private_discovery_later_addition_and_profile_bytes() {
     assert_eq!(std::fs::read(&goose).unwrap(), edited);
     let omp =
         Profile::parse(&std::fs::read_to_string(env.profiles.join("omp.md")).unwrap()).unwrap();
-    assert_eq!(omp.policy.as_deref(), Some("yolo"));
+    assert_eq!(omp.policy.as_deref(), Some("ask"));
     assert_eq!(omp.agent.unwrap().command, ["omp", "--mode", "acp"]);
     let snapshot = discover(&env);
     assert!(
@@ -92,7 +94,9 @@ fn private_discovery_later_addition_and_profile_bytes() {
             .is_empty()
     );
     executable(&env, "codex-acp", "exit 0");
-    assert!(discover(&env).entries[0].adapter);
+    let refreshed = discover(&env);
+    assert!(refreshed.entries[0].usable());
+    assert!(refreshed.entries[0].status().contains("sign-in unchecked"));
     assert!(std::fs::read_dir(&env.profiles).unwrap().all(|e| {
         !e.unwrap()
             .file_name()
@@ -363,7 +367,7 @@ async fn onboarding_native_setup_cards_and_markdown_raster() {
                 );
                 assert!(frame.actions.iter().any(|(_, a)| matches!(
                     a,
-                    bboxy450_harness::frontends::gui::view::Action::InstallAdapter(_)
+                    bboxy450_harness::frontends::gui::view::Action::SetupDetails(Agent::Codex)
                 )));
                 let rgba = renderer
                     .render_to_rgba(&frame.list, width, 1000, 1.)
@@ -408,6 +412,11 @@ async fn onboarding_native_setup_cards_and_markdown_raster() {
                 // scroll set before that frame is discarded; set it while the conversation shows.
                 view.activate(Action::Setup(false), &bridge);
                 view.render(&state, [width as f32, 1000.]).unwrap();
+                view.activate(Action::Chip(2), &bridge);
+                let draft = view.composer.view.text.clone();
+                assert!(draft.contains("README") && draft.contains("Do not change"));
+                view.activate(Action::Chip(2), &bridge);
+                assert_eq!(view.composer.view.text, draft);
                 assert!(view.scroll.following(), "the first frame followed the tail");
                 view.scroll.anchor(123., 1000.);
                 view.activate(Action::Setup(true), &bridge);
@@ -415,6 +424,8 @@ async fn onboarding_native_setup_cards_and_markdown_raster() {
                 view.activate(details.clone(), &bridge);
                 let expanded = view.render(&state, [width as f32, 1000.]).unwrap();
                 let text = layout_text(expanded.layout.as_ref().unwrap());
+                assert!(text.contains("codex login"));
+                assert!(expanded.actions.iter().any(|(_, a)| matches!(a, Action::InstallAdapter(_))));
                 assert!(
                     text.contains("npm install --global")
                         && text

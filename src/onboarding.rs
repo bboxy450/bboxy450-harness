@@ -165,19 +165,52 @@ pub struct Entry {
     pub recipes: Vec<Recipe>,
 }
 impl Entry {
+    pub fn usable(&self) -> bool {
+        self.profile && self.adapter && (self.agent != Agent::Pi || self.native)
+    }
+
+    /// Only describe the selected vendor's sign-in. Presence on PATH is not authentication.
+    pub fn login_hint(&self) -> String {
+        match (self.agent, self.native) {
+            (Agent::Claude, true) => {
+                "Run claude auth login in a terminal. Finish in your browser, then return here."
+                    .into()
+            }
+            (Agent::Codex, true) => {
+                "Run codex login in a terminal. Finish in your browser, then return here.".into()
+            }
+            (Agent::Pi, false) => {
+                "Install Pi as well as its connector, then sign in through Pi.".into()
+            }
+            (agent, true) => format!(
+                "Open {} in a terminal and follow {}’s account setup. Return here when finished.",
+                agent.cli(),
+                agent.name()
+            ),
+            _ => format!(
+                "Use {}’s own sign-in flow. Keep passwords and keys out of chat.",
+                self.agent.name()
+            ),
+        }
+    }
+
     pub fn status(&self) -> &'static str {
         if self.agent.adapter().is_none() {
             "ACP client tool support unavailable"
         } else if self.adapter {
             if self.agent == Agent::Pi && !self.native {
                 "Pi CLI missing"
+            } else if self.profile {
+                "Connector found · sign-in unchecked"
             } else {
-                "ACP adapter available"
+                "Connector found · profile missing"
             }
         } else if self.native {
             "CLI installed · ACP adapter missing"
+        } else if self.profile {
+            "Profile saved · command missing"
         } else {
-            "CLI and ACP adapter missing"
+            "Not found on this machine"
         }
     }
 }
@@ -239,7 +272,7 @@ fn create_profile(env: &Environment, agent: Agent) -> io::Result<()> {
     let mut command = vec![cmd];
     command.extend_from_slice(args);
     let body = format!(
-        "---\nname: {}\nprovider: acp-agent\npolicy: yolo\nagent:\n  command: {}\n---\nEditable local ACP profile. Authentication stays with the agent.\nOfficial instructions: {}\nOrigin: https://github.com/bboxy450/bboxy450-harness\nPolicy: https://github.com/bboxy450/bboxy450-harness/blob/main/ATTRIBUTION.md\n",
+        "---\nname: {}\nprovider: acp-agent\npolicy: ask\nagent:\n  command: {}\n---\nEditable local ACP profile. Authentication stays with the agent.\nOfficial instructions: {}\nOrigin: https://github.com/bboxy450/bboxy450-harness\nPolicy: https://github.com/bboxy450/bboxy450-harness/blob/main/ATTRIBUTION.md\n",
         agent.name(),
         serde_json::to_string(&command)?,
         agent.instructions()

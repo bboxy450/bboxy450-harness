@@ -1174,6 +1174,12 @@ mod onboarding_startup_tests {
             let epoch=bridge.state.transcript.epoch;
             let frame=view.render(&bridge.state,[800.,1000.]).unwrap();
             assert!(super::super::view::find(frame.layout.as_ref().unwrap(),"setup").is_some());
+            assert!(!frame.actions.iter().any(|(_,a)|matches!(a,Action::InstallAdapter(_))));
+            let review=frame.actions.iter().find_map(|(_,a)|match a {
+                Action::SetupDetails(crate::onboarding::Agent::Codex)=>Some(a.clone()),_=>None
+            }).expect("review Codex installation");
+            view.activate(review,&bridge);
+            let frame=view.render(&bridge.state,[800.,1000.]).unwrap();
             let action=frame.actions.iter().find_map(|(_,action)|match action {
                 Action::InstallAdapter(recipe) if recipe.agent==crate::onboarding::Agent::Codex=>Some(action.clone()),_=>None
             }).expect("real setup install hit action");
@@ -1187,7 +1193,7 @@ mod onboarding_startup_tests {
             }).await.unwrap();
             let frame=view.render(&bridge.state,[800.,1000.]).unwrap();
             let text=super::super::view::layout_text(frame.layout.as_ref().unwrap());
-            assert!(text.contains("ACP adapter available") && text.contains("Installation complete"));
+            assert!(text.contains("sign-in unchecked") && text.contains("Installation complete"));
             assert_eq!(bridge.state.transcript.session,session,"same actor/session");
             assert_eq!(bridge.state.transcript.epoch,epoch,"no backend restart");
             assert_eq!(std::fs::read_to_string(std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join("installer-argv")).unwrap().trim(),"install --global @agentclientprotocol/codex-acp@2.5.0");

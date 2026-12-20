@@ -182,7 +182,7 @@ pub enum Action {
     SetupDetails(crate::onboarding::Agent),
     InstallAdapter(crate::onboarding::Recipe),
     CancelInstall(crate::onboarding::Agent),
-    /// An empty-session chip: 0 opens the "/" menu, 1 inserts `@`, 2 focuses the composer.
+    /// An empty-session chip: 0 opens the "/" menu, 1 inserts `@`, 2 drafts a project question.
     Chip(u8),
 }
 #[derive(Debug, Clone, PartialEq)]
@@ -2766,12 +2766,17 @@ impl HarnessView {
                     .map(|e| format!("Answer not admitted: {}", super::bridge::refusal_text(&e)));
             }
             Action::Chip(which) => {
-                // the empty session's three ways in: "/" (opens the menu), "@", or focus
+                // Suggestions never submit a turn or replace an existing draft.
                 self.composer
                     .handle(composer::Command::Focus(composer::Field::Body));
                 match which {
                     0 => return self.edit(ui::text_edit::Command::Insert("/".into())),
                     1 => return self.edit(ui::text_edit::Command::Insert("@".into())),
+                    2 if self.composer.view.text.is_empty() && self.composer.view.attach.is_empty() => {
+                        return self.edit(ui::text_edit::Command::Insert(
+                            "Read the README and explain how to run this project. Do not change any files.".into(),
+                        ));
+                    }
                     _ => {}
                 }
             }
