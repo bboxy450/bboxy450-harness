@@ -1098,9 +1098,14 @@ impl Attention<'_> {
     /// The due list as Markdown. `Also in attention:` follows the last bullet on the
     /// next line, which Markdown reads as more of that bullet; a blank line makes it
     /// its own paragraph.
+    /// The tasks label leads it in bold, directly above the bullets it introduces.
     pub fn due_markdown(&self) -> String {
-        self.due
-            .replace("\nAlso in attention:", "\n\nAlso in attention:")
+        format!(
+            "**{}:**\n\n{}",
+            self.tasks,
+            self.due
+                .replace("\nAlso in attention:", "\n\nAlso in attention:")
+        )
     }
 }
 pub fn seat_attention(text: &str) -> Option<Attention<'_>> {
@@ -1159,7 +1164,8 @@ pub fn attention_tags(a: &Attention, ink: &Ink) -> c::Element {
         tag(Some("target"), "Focus:"),
         fill(line(a.focus.unwrap_or("unread"), 12., 500, ink.dim, false)),
     ];
-    if !a.tasks.is_empty() {
+    // With a due list the label is drawn above that list, not at the row's far end.
+    if !a.tasks.is_empty() && a.due.is_empty() {
         row.push(tag(None, a.tasks));
     }
     let row = frame(
@@ -3780,14 +3786,17 @@ mod python_emit_tests {
         let a = seat_attention("<seat-attention>Focus: \"f\"\nDue before anything else:\n- tasks/x.den: report</seat-attention>\n\nhi").unwrap();
         assert_eq!(a.tasks, "Due before anything else");
         assert_eq!(a.due, "- tasks/x.den: report");
-        assert_eq!(a.due_markdown(), a.due);
+        assert_eq!(
+            a.due_markdown(),
+            "**Due before anything else:**\n\n- tasks/x.den: report"
+        );
         assert!(a.warn);
         // "Also in attention" is its own paragraph, never more of the last bullet.
         let a = seat_attention("<seat-attention>\nFocus: \"A\"\nDue before anything else:\n- \"B\" (claimed): not your focus\nAlso in attention: \"A\" (claimed, your focus)\n</seat-attention>\n\nhi").unwrap();
         assert_eq!(a.tasks, "Due before anything else");
         assert_eq!(
             a.due_markdown(),
-            "- \"B\" (claimed): not your focus\n\nAlso in attention: \"A\" (claimed, your focus)"
+            "**Due before anything else:**\n\n- \"B\" (claimed): not your focus\n\nAlso in attention: \"A\" (claimed, your focus)"
         );
         let a = seat_attention("<seat-attention>Your focus and tasks could not be read: attention_get did not answer.</seat-attention>\n\nhi").unwrap();
         assert_eq!(a.focus, None);
