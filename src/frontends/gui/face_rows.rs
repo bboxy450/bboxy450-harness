@@ -212,15 +212,16 @@ impl Folds {
             if let Some(cell) = python_cell(r)
                 && let Some(execution) = cell.execution_id
             {
-                // Result-bearing cells are notebook rows even when tools are grouped.
+                // Match the collapsed preview: only the final emission can draw a chart or table.
                 let visual = cell
                     .emitted
                     .as_ref()
                     .and_then(serde_json::Value::as_array)
                     .is_some_and(|a| {
                         visual_series(a)
-                            || a.iter()
-                                .any(|v| v.as_array().is_some_and(|v| visual_series(v)))
+                            || a.last()
+                                .and_then(serde_json::Value::as_array)
+                                .is_some_and(|v| visual_series(v))
                     })
                     || matches!(&r.body, Item::ToolCall{raw_output,output,..}
                         if !super::super::rich::python_displayed(&execution,raw_output.as_ref(),output).is_empty());
@@ -2198,6 +2199,22 @@ fn visual_results_stay_visible_without_expanding_tools() {
         seen += 1;
     }
     assert_eq!(seen, 2);
+}
+
+#[test]
+fn visual_result_groups_mixed_python_output_by_its_last_emission() {
+    let mut model = Transcript::default();
+    for line in include_str!("../fixtures/visual-python.jsonl").lines() {
+        let mut event: serde_json::Value = serde_json::from_str(line).unwrap();
+        if let Some(raw) = event.pointer_mut("/event/body/raw_output/result") {
+            *raw = serde_json::json!([[0, 0, 0], [0, "done", ""]]);
+        }
+        model.apply(&serde_json::from_value::<Envelope>(event).unwrap());
+    }
+    let folds = Folds::of(&model, &Default::default());
+    let grouped: Vec<_> = folds.calls.values().flatten().collect();
+    assert_eq!(grouped.len(), 2);
+    assert_ne!(grouped[0], grouped[1]);
 }
 
 #[test]
