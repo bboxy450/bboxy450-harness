@@ -467,7 +467,7 @@ models = ["HarnessAcpControls", "BrokenHarnessAcpControlsStale", "BrokenHarnessA
 controls = [{name="BrokenHarnessAcpControlsStale",expected="safety"},{name="BrokenHarnessAcpControlsReplay",expected="safety"}]
 sources = ["src/protocol/mod.rs", "src/protocol/agent_config.rs", "src/backend/acp_agent.rs", "src/frontends/gui/model.rs", "src/frontends/gui/view.rs"]
 implementation_tests = ["tests/acp_controls.rs"]
-assumptions = "Birth0..2 denotes child/session A-B-A, revision0..2 denotes full advertised option identity. One selection, reordered notification/reply, refusal, disconnect/deadline unknown; only the local deadline has weak fairness. Missing wire fields default to zero epoch/revision, nil instance, empty selector and an absent optional value (distinct from an explicitly advertised empty string); decoding is implementation-only, mapped to the existing invalid-identity/option action and witnessed by acp_controls_missing_fields_reject_before_wire with no child call or control-identity/selection change (the projected status reports rejection). No provider fairness, arbitrary Rust refinement, authentication, tool semantics, frame scheduling or vendor model correctness is claimed. Real private ACP child and Unix/native GUI witnesses cover API calls, no prompt/tool effect, reconnect and dynamic effort choices."
+assumptions = "Setup 0..3 tracks query, create/load and effective readback before selection. Birth0..2 denotes child/session A-B-A, revision0..2 denotes full advertised option identity. One selection, reordered notification/reply, refusal, disconnect/deadline unknown; only the local deadline has weak fairness. Missing wire fields default to zero epoch/revision, nil instance, empty selector and an absent optional value (distinct from an explicitly advertised empty string); decoding is implementation-only, mapped to the existing invalid-identity/option action and witnessed by acp_controls_missing_fields_reject_before_wire with no child call or control-identity/selection change (the projected status reports rejection). No provider fairness, arbitrary Rust refinement, authentication, tool semantics, frame scheduling or vendor model correctness is claimed. Real private ACP child and Unix/native GUI witnesses cover API calls, no prompt/tool effect, reconnect and dynamic effort choices."
 property = "ConfirmedHasCurrentChildAndOptionIdentity; UnknownNeverRedispatches; ConfigHasNoPromptEffect; LocalDeadlineSettlesPending under WF{deadline}."
 checks = ["make test-formal", "make test"]
 
@@ -1316,4 +1316,15 @@ sources = ["src/gateway/mod.rs", "src/gateway/unix.rs", "src/frontends/gui/bridg
 implementation_tests = ["src/gateway/mod.rs"]
 assumptions = "Four items, a one-item window, pages of one or two items, one log reset, one stale redelivery. Item boundaries are abstracted: a page holds whole items (proved over arbitrary logs by GuiWindow.lean and the window_tests proptests). Request, serve, accept, discard and reopen are weakly fair; reset and stale delivery are not. Socket transport, GUI scrolling and real timing remain implementation tests."
 property = "Held items are always one contiguous suffix with each item held once; no item from another epoch joins the view; history eventually loads whole. Dropping the start check duplicates a page, dropping the epoch check admits the old log's page after A then B at the same start, and an empty page never finishes."
+checks = ["make test-formal", "make test"]
+
+[[contract]]
+name = "HarnessEvalRetry"
+title = "An unavailable provider contributes no provisional trial score"
+models = ["HarnessEvalRetry", "BrokenHarnessEvalRetry"]
+controls = [{name="BrokenHarnessEvalRetry",expected="safety"}]
+sources = ["scripts/eval-native.py", "src/provider/http.rs", "src/frontends/eval.rs", "tests/formal/models.rs"]
+implementation_tests = ["scripts/test-eval-ledger.py", "tests/eval_full.rs"]
+assumptions = "One fixed model and task, attempts one through three. Each response atomically retries, terminates unserved, or scores. No fairness for safety. Each process must return for progress. Real deadlines, paired row identity and quota checks remain implementation tests."
+property = "OnlyTerminalTrialsScore. A retry that scores its provisional failure violates safety."
 checks = ["make test-formal", "make test"]

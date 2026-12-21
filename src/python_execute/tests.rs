@@ -1847,6 +1847,17 @@ with open(os.path.join(sessions, "SQLA.jsonl"), "w") as log:
 with open(os.path.join(sessions, "SQLB.jsonl"), "w") as log:
     log.write(line("SQLB", 1, {"type": "session_started", "meta": {"session": "SQLB", "cwd": "/gone", "profile": "claude"}}))
 
+assert sql.acp_options("SQLB") is None
+import tempfile
+with tempfile.TemporaryDirectory(dir=sessions) as parent:
+    folder=os.path.join(parent,"sessions")
+    os.mkdir(folder)
+    with open(os.path.join(folder,"ACP.jsonl"),"w") as log:
+        log.write(line("ACP",1,{"type":"context_changed","config":{"acp_controls":{
+            "requested":{"model":"beta"},"options":[{"category":"model","current":"alpha"}]}}}))
+    state=Sql(folder,{},"ACP").acp_options()
+    assert state["requested"]["model"]=="beta" and state["effective"]["model"]=="alpha"
+
 start = threading.Barrier(2)
 def index():
     start.wait(timeout=5)

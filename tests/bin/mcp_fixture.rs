@@ -45,7 +45,7 @@ async fn run() {
         std::future::pending::<()>().await;
         return;
     }
-    if mode == "stubborn_group" {
+    if matches!(mode.as_str(), "stubborn_group" | "stubborn_init") {
         unsafe {
             libc::signal(libc::SIGTERM, libc::SIG_IGN);
         }
@@ -66,6 +66,9 @@ async fn run() {
         let staging = path.clone() + ".tmp";
         std::fs::write(&staging, format!("{} {}", std::process::id(), child.id())).unwrap();
         std::fs::rename(staging, path).unwrap();
+        if mode == "stubborn_init" {
+            std::future::pending::<()>().await;
+        }
     }
     if mode == "hold_stdout" {
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;

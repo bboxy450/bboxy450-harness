@@ -17,6 +17,7 @@ def send(message):
 
 def options():
     efforts = ['low', 'high'] if model == 'alpha' else ['balanced', 'deep']
+    if scenario.startswith('options'): efforts = ['low', 'high']
     if scenario == 'empty-choice': efforts.append('')
     return [dict(id='vendor-model', name='Model', category='model', type='select', currentValue=model,
                  options=[dict(group='discovered', name='Discovered', options=[dict(value=m, name=m.title()) for m in ['alpha','beta','gamma']])]),
@@ -31,7 +32,19 @@ for line in sys.stdin:
     method, params = msg.get('method'), msg.get('params', {})
     if method == 'initialize':
         result = dict(protocolVersion=1, agentCapabilities={}, agentInfo=dict(name='private-config-fixture', version='1'))
+        if scenario.startswith('options'):
+            result['agentCapabilities'] = {'sessionCapabilities': {'options': {}}}
+    elif method == 'session/options':
+        assert set(params) == {'cwd'}
+        if scenario == 'options-refused':
+            send(dict(jsonrpc='2.0', id=msg['id'], error=dict(code=-32601, message='unsupported')))
+            continue
+        result = dict(configOptions=options())
     elif method == 'session/new':
+        if scenario == 'options':
+            model, effort = [v['value'] for v in params['configOptions']]
+            assert [v['configId'] for v in params['configOptions']] == ['vendor-model','compute']
+            assert (model, effort) == ('beta','high')
         result = dict(sessionId='private-agent-session')
         if scenario == 'legacy':
             result['models'] = dict(currentModelId=model, availableModels=[dict(modelId=m, name=m.title()) for m in ['alpha','beta']])

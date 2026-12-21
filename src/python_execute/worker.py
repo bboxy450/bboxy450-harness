@@ -840,6 +840,7 @@ class Sql:
     """SQL over what this machine already records, read-only. SQLite with FTS5 and
     the JSON functions; nothing is copied: session events are read from their logs.
 
+        sql.acp_options()                              # profile request and confirmed ACP settings
         sql.tables()                                   # every table and view, with columns
         sql("select name, count(*) n from items where kind = 'tool_call' group by 1 order by n desc limit 10")
         sql("select path, title from docs where type = ? and status = ?", "task", "open")
@@ -859,6 +860,18 @@ class Sql:
     def path(self):
         """The derived index of the session logs."""
         return os.path.join(os.path.dirname(self._sessions), "sql", f"sessions-v{_SQL_VERSION}.sqlite")
+
+    def acp_options(self, session=None):
+        """Latest profile intent, effective settings and offered choices for this session."""
+        rows = self("select json_extract(event, '$.config.acp_controls') as snapshot "
+                    "from events where session=? and type='context_changed' "
+                    "and json_type(event, '$.config.acp_controls')='object' order by seq desc limit 1",
+                    session or self.session)
+        if not rows:
+            return None
+        state = json.loads(rows[0].snapshot)
+        state["effective"] = {o["category"]: o["current"] for o in state["options"]}
+        return state
 
     def _line(self, file, at, length):
         key = (file, at)

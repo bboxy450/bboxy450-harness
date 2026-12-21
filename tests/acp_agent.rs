@@ -62,7 +62,7 @@ async fn fake_with(
         profiles.join("fake.md"),
         format!(
             "---\nname: fake\nprovider: acp-agent\n{}agent:\n  command: {command}\non_unattended: {}\n---\n",
-            if scenario.starts_with("unrestricted-") { "" } else { "policy: ask\n" },
+            if scenario.starts_with("unrestricted-") { "" } else if scenario=="retry-cancelled-exit" {"model: chosen\npolicy: ask\n"} else { "policy: ask\n" },
             if matches!(unattended, Unattended::Allow) { "allow" } else { "deny" }
         ),
     )

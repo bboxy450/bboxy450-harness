@@ -254,6 +254,11 @@ def prompt(rid, text):
     return "end_turn"
 
 
+def startup_options(current):
+    return [dict(id="model",category="model",type="select",name="Model",currentValue=current,
+                 options=[dict(value=v,name=v) for v in ["default","chosen"]])]
+
+queried = False
 while True:
     m = read()
     method, rid = m.get("method"), m.get("id")
@@ -266,9 +271,14 @@ while True:
                 continue
         if SCENARIO == "question":
             assert m["params"]["clientCapabilities"]["elicitation"]["form"] == {}
-        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": SCENARIO in ("retry-cancelled-exit", "retry-terminal-close")}, "authMethods": [],
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"sessionCapabilities": {"options": {}} if SCENARIO == "retry-cancelled-exit" else {}, "loadSession": SCENARIO in ("retry-cancelled-exit", "retry-terminal-close")}, "authMethods": [],
               "agentInfo": {"name": "claude" if SCENARIO in ("steering-claude", "unrestricted-claude") else "codex" if SCENARIO.startswith("steering-") else "fixture-agent", "version": "1.2.3"},
               "_meta": {"steering": {"supported": SCENARIO.startswith("steering-")}}}})
+    elif method == "session/options":
+        assert SCENARIO == "retry-cancelled-exit" and not queried
+        assert m["params"].get("sessionId") == (SESSION if Path("retry-prompts").exists() else None)
+        queried = True
+        send({"jsonrpc":"2.0","id":rid,"result":{"configOptions":startup_options("default")}})
     elif method == "session/load" and SCENARIO in ("retry-cancelled-exit", "retry-terminal-close"):
         assert m["params"]["sessionId"] == SESSION
         assert Path(m["params"]["cwd"]).resolve() == Path.cwd()
@@ -276,7 +286,11 @@ while True:
         Path("restored-session").write_text(SESSION)
         # ACP replays history before acknowledging session/load.
         chunk("agent_message_chunk", "REPLAY OF EARLIER TEXT")
-        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+        loaded = {}
+        if SCENARIO == "retry-cancelled-exit":
+            assert queried and m["params"]["configOptions"] == [{"configId":"model","value":"chosen"}]
+            loaded["configOptions"] = startup_options("chosen")
+        send({"jsonrpc": "2.0", "id": rid, "result": loaded})
     elif method == "session/new":
         if SCENARIO in ("retry-cancelled-exit", "retry-terminal-close"):
             assert not Path("retry-prompts").exists(), "recovery replaced the ACP session"
@@ -284,6 +298,9 @@ while True:
             # Negotiation takes a while: input sent meanwhile must reach this turn.
             time.sleep(1.0)
         result = {"sessionId": SESSION}
+        if SCENARIO == "retry-cancelled-exit":
+            assert queried and m["params"]["configOptions"] == [{"configId":"model","value":"chosen"}]
+            result["configOptions"] = startup_options("chosen")
         if SCENARIO == "unrestricted-claude":
             assert m["params"]["_meta"]["claudeCode"]["options"]["allowDangerouslySkipPermissions"] is True
         if SCENARIO == "unrestricted-pi":

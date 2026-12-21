@@ -159,6 +159,12 @@ fn cancelled() -> ModelEvent {
 fn refusal_detail(body: &[u8]) -> Option<String> {
     let value: Value = serde_json::from_slice(body).ok()?;
     let error = &value["error"];
+    if ["code", "type"]
+        .iter()
+        .any(|k| error[*k] == "model_not_supported")
+    {
+        return Some("model_not_supported".into());
+    }
     let message = error["message"].as_str().filter(|m| !m.is_empty())?;
     let text = match error["type"].as_str() {
         Some(kind) => format!("{kind}: {message}"),
@@ -208,6 +214,10 @@ mod tests {
     use super::*;
     #[test]
     fn provider_error_detail_is_the_stated_reason_and_nothing_else() {
+        assert_eq!(
+            refusal_detail(br#"{"error":{"code":"model_not_supported"}}"#).as_deref(),
+            Some("model_not_supported")
+        );
         let body = br#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid `signature` in `thinking` block."},"request_id":"req_1"}"#;
         assert_eq!(
             refusal_detail(body).unwrap(),

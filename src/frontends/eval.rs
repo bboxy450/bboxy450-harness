@@ -357,6 +357,19 @@ async fn trial(
             ..
         }) => "end".into(),
         Some(TurnState::Ended {
+            reason:
+                StopReason::Error {
+                    class: ErrorClass::BadRequest,
+                    message,
+                    ..
+                },
+            ..
+        }) if message.starts_with("provider request refused (HTTP ")
+            && message.ends_with("): model_not_supported") =>
+        {
+            "ModelUnsupported".into()
+        }
+        Some(TurnState::Ended {
             reason: StopReason::Error { class, .. },
             ..
         }) if !matches!(class, ErrorClass::Unknown(_)) => format!("{class:?}"),

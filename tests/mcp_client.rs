@@ -423,16 +423,33 @@ async fn crash_stderr_and_spilled_results_never_persist_the_secret() {
 }
 #[tokio::test]
 async fn close_kills_a_server_and_member_that_ignore_eof_and_term() {
+    stubborn_close("stubborn_group").await;
+}
+#[tokio::test]
+async fn cancel_during_initialization_reaps_stubborn_group() {
+    stubborn_close("stubborn_init").await;
+}
+async fn stubborn_close(mode: &str) {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("group");
     let mut h = start(
-        "stubborn_group",
+        mode,
         true,
         vec![],
         [("MCP_GROUP".into(), path.to_string_lossy().into())].into(),
     )
     .await;
-    ready(&mut h).await;
+    if mode == "stubborn_init" {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !path.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    } else {
+        ready(&mut h).await;
+    }
     let ids = std::fs::read_to_string(path)
         .unwrap()
         .split_whitespace()

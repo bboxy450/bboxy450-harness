@@ -357,7 +357,7 @@ test-python-execute-boundaries: test-python-execute
 # EVAL_LANE=full EVAL_PROVIDER=anthropic EVAL_MODELS=... python3 -I scripts/eval-native.py DIR
 eval-full:
 	env -u BBOXY_CAPABILITY_FILE -u BBOXY_GENERATION -u BBOXY_SOCK -u BBOXY_RUN_DIR -u BBOXY_ROLE -u BBOXY_SEAT_ID -u BBOXY_PROCESS_GENERATION \
-	  cargo nextest run -j2 --features embedded,test-fixtures --test eval_full --no-capture
+	  cargo nextest run -j2 --target-dir '$(TARGET_DIR)' --features embedded,test-fixtures --test eval_full --no-capture
 
 .PHONY: land test-land
 land:
@@ -420,3 +420,9 @@ LEAN ?= lean
 test-gui-replay-lean:
 	"$(LEAN)" verification/GuiReplay.lean
 	"$(LEAN)" verification/GuiWindow.lean
+
+.PHONY: test-acp-runtime
+test-acp-runtime:
+	python3 -I scripts/test-eval-ledger.py
+	@set -eu; if [ -f ../../scripts/cache-env.sh ]; then . ../../scripts/cache-env.sh; fi; cargo nextest run --offline --locked --jobs 2 --target-dir '$(TARGET_DIR)' -p bboxy450-harness --features acp-agent,test-fixtures,embedded --test acp_controls --test acp_agent --test mcp_client --test formal_models --lib -E 'binary(acp_controls) | binary(acp_agent) | binary(mcp_client) | test(acp_controls_native_model) | test(provider_retry_models) | test(sql_reads_session_logs) | test(provider::http) | test(frontends::eval)'
+	$(MAKE) eval-full

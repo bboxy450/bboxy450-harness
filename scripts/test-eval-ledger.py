@@ -84,3 +84,17 @@ del full["gui"]
 assert ev.outcome(full) == "passed"
 assert ev.outcome(dict(full, mcp_complete=False)) == "fault"
 assert ev.outcome(dict(full, mcp_warnings=["mcp bboxy: tool limit 128"])) == "fault"
+
+from unittest.mock import patch
+for endings in [["ModelUnsupported","end"], ["ModelUnsupported"] * 3, ["BadRequest"]]:
+    rows = [row(ending=e, pass_=e=="end", requests=1, utc="fixture") for e in endings]
+    with patch.object(ev, "run", side_effect=rows) as run, patch.object(ev.time, "sleep"):
+        args = (None,None,"anthropic","m",None,None,7,False,None,None)
+        final = ev.run_trial(*args)
+        assert run.call_count == len(rows) and all(c.args == args for c in run.call_args_list)
+        if endings[-1]=="end":
+            pair=ev.compare([row("B", pass_=True),final],"A","B")
+            assert pair["before"]["trials"]==pair["after"]["trials"]==1 and pair["delta"]==0
+        assert final["requests"] == len(rows)
+        assert len(final.get("interruptions", [])) == len(rows)-1
+        assert ev.outcome(final) == {"end":"passed","ModelUnsupported":"unavailable","BadRequest":"fault"}[endings[-1]]

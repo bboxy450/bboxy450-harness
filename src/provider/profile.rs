@@ -46,6 +46,9 @@ pub struct Profile {
 /// The command line of an ACP agent, run without a shell in the session cwd.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct AgentSpec {
+    /// Initial reasoning choice from the agent's advertised catalogue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     pub command: Vec<String>,
     /// Environment for the agent process. A value starting with `!` is a command whose
     /// output is the value (like `api_key`), resolved at spawn and registered for

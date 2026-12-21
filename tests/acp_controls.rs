@@ -46,6 +46,14 @@ impl Fixture {
             format!("---\nname: private\nprovider: acp-agent\nagent:\n  command: {command}\n---\n"),
         )
         .unwrap();
+        if scenario.starts_with("options") {
+            let path = profiles.join("private.md");
+            let s = std::fs::read_to_string(&path)
+                .unwrap()
+                .replace("agent:\n  command", "agent:\n  effort: high\n  command")
+                .replace("provider: acp-agent", "provider: acp-agent\nmodel: beta");
+            std::fs::write(path, s).unwrap();
+        }
         if scenario == "bootstrap-reorder" {
             let path = profiles.join("private.md");
             let text = std::fs::read_to_string(&path)
@@ -550,6 +558,29 @@ async fn acp_controls_native_popover_routes_real_selection_and_unavailable_label
         worker.await.unwrap();
     }
     f.close().await;
+}
+
+#[tokio::test]
+async fn initial_options_precede_the_first_prompt() {
+    for scenario in ["options", "options-refused"] {
+        let f = Fixture::new(scenario).await;
+        let calls = f.calls();
+        let methods: Vec<_> = calls
+            .iter()
+            .filter_map(|c| c["method"].as_str())
+            .filter(|s| s.starts_with("session/"))
+            .collect();
+        assert_eq!(&methods[..2], &["session/options", "session/new"]);
+        assert_eq!(methods.last(), Some(&"session/prompt"));
+        assert_eq!(current(&f.state(), "model"), "beta");
+        if scenario == "options" {
+            assert_eq!(methods.len(), 3);
+            assert_eq!(current(&f.state(), "thought_level"), "high");
+        } else {
+            assert!(methods.contains(&"session/set_config_option"));
+        }
+        f.close().await;
+    }
 }
 
 #[tokio::test]

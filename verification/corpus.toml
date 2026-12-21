@@ -2712,3 +2712,13 @@ frontend = "project"
 name = "BrokenHarnessHistoryWindowEmptyPage"
 expected = "liveness"
 frontend = "project"
+
+[[model]]
+name = "HarnessEvalRetry"
+expected = "pass"
+frontend = "project"
+
+[[model]]
+name = "BrokenHarnessEvalRetry"
+expected = "safety"
+frontend = "project"

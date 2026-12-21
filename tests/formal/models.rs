@@ -3447,6 +3447,29 @@ fn acp_agent_idle_quiet_and_queue_states_are_reachable_and_the_control_is_reject
 }
 // Shared HTTP retry/terminal ownership and Anthropic stop-reason translation.
 // Wire framing and token arithmetic are separate real-HTTP witnesses.
+pub fn eval_retry(broken: bool) -> Model {
+    let mut m = base(
+        "EvalRetry",
+        broken,
+        &[("attempt", 3, 1), ("terminal", 1, 0), ("scores", 2, 0)],
+    );
+    act(
+        &mut m,
+        "UnsupportedRetry",
+        all([eq(1, 0), Var(0).lt(Int(3))]),
+        &[(0, Var(0).plus(Int(1))), (2, Int(i64::from(broken)))],
+    );
+    act(&mut m, "Unavailable", eq(1, 0), &[(1, Int(1))]);
+    act(
+        &mut m,
+        "Served",
+        eq(1, 0),
+        &[(1, Int(1)), (2, Var(2).plus(Int(1)))],
+    );
+    safe(&mut m, "OnlyTerminalTrialsScore", Var(2).le(Var(1)));
+    m
+}
+
 pub fn provider_stream(mode: u8) -> Model {
     let mut m = base::<13>(
         "ProviderStream",
@@ -4737,7 +4760,17 @@ pub fn acp_controls(control: u8) -> Model {
             ("applied", 1, 0),
             ("requests", 2, 0),
             ("prompt_effects", 0, 0),
+            ("setup", 3, 0),
         ],
+    );
+    act(&mut m, "QueryOptions", eq(8, 0), &[(8, Int(1))]);
+    act(&mut m, "CreateOrLoadWithOptions", eq(8, 1), &[(8, Int(2))]);
+    act(&mut m, "LegacySetup", eq(8, 0), &[(8, Int(2))]);
+    act(&mut m, "EffectiveResponse", eq(8, 2), &[(8, Int(3))]);
+    safe(
+        &mut m,
+        "NoSelectionBeforeEffectiveResponse",
+        eq(4, 0).or(eq(8, 3)),
     );
     if control != 0 {
         m.name = format!(
@@ -4748,7 +4781,7 @@ pub fn acp_controls(control: u8) -> Model {
     act(
         &mut m,
         "SelectAdvertised",
-        eq(4, 0),
+        all([eq(4, 0), eq(8, 3)]),
         &[(2, Var(0)), (3, Var(1)), (4, Int(1)), (6, Int(1))],
     );
     act(
@@ -7999,6 +8032,8 @@ pub fn corpus() -> Vec<(Model, &'static str)> {
             if mode == 0 { "pass" } else { "safety" },
         ));
     }
+    out.push((eval_retry(false), "pass"));
+    out.push((eval_retry(true), "safety"));
     out.push((native_usage(2), "safety"));
     use bbt_yarn::reactor_model;
     let mut projected = bboxy450_harness::harness_turn_topology!(

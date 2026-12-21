@@ -20,7 +20,7 @@ import urllib.request
 # Inspired by LEDGER (OpenWiki's evaluation), https://github.com/langchain-ai/openwiki
 # (MIT); no code copied. Every trial ends in exactly one outcome, all rates share one
 # denominator, and a score is recomputed from the whole ledger, never a running delta.
-UNAVAILABLE = ("RateLimited", "Transient", "timeout", "Auth")
+UNAVAILABLE = ("ModelUnsupported", "RateLimited", "Transient", "timeout", "Auth")
 OUTCOMES = ("passed", "failed", "fault", "unavailable")
 
 
@@ -151,6 +151,24 @@ def run(binary, target, provider, model, credential, key, n, research, game=None
     return row
 
 
+def run_trial(binary, target, provider, model, credential, key, n, research, game, jev):
+    # Never replay a game into a live output directory or exceed the free quota.
+    attempts = []
+    for attempt in range(3):
+        row = run(binary, target, provider, model, credential, key, n, research, game, jev)
+        if (row["ending"] != "ModelUnsupported" or outcome(row) != "unavailable"
+                or game or attempt == 2):
+            break
+        if provider == "openrouter" and api("key", key)["free_model_daily_requests"]["remaining"] < (10 if os.environ.get("EVAL_HARD") == "1" else 7 if research else 4):
+            break
+        attempts.append({k: row[k] for k in ("ending", "requests", "exit", "utc")})
+        time.sleep(max(2 ** attempt, 3.2 * row["requests"] if provider == "openrouter" else 0))
+    if attempts:
+        row["interruptions"] = attempts
+        row["requests"] += sum(a["requests"] for a in attempts)
+    return row
+
+
 def main():
     provider = os.environ.get("EVAL_PROVIDER", "openrouter")
     if provider not in ("anthropic", "openrouter"):
@@ -204,7 +222,7 @@ def main():
         with (target / "native-eval.jsonl").open("a") as ledger:
             for model in models:
                 for n in range(trials):
-                    if not paid and api("key", key)["free_model_daily_requests"]["remaining"] < (8 if game else 7 if research else 4):
+                    if not paid and api("key", key)["free_model_daily_requests"]["remaining"] < (8 if game else 10 if os.environ.get("EVAL_HARD") == "1" else 7 if research else 4):
                         return 75
                     if game:
                         inputs = {name: (source / name).read_bytes()
@@ -213,7 +231,7 @@ def main():
                         for name, data in inputs.items():
                             (game / name).write_bytes(data)
                     started = time.monotonic()
-                    row = run(binary, target, provider, model, credential, key, n, research, game, jev)
+                    row = run_trial(binary, target, provider, model, credential, key, n, research, game, jev)
                     row["source"] = head
                     if game:
                         row["hashes"] = {name: hashlib.sha256(data).hexdigest()
@@ -225,7 +243,7 @@ def main():
                     ROWS.append(row)
                     if not paid:
                         time.sleep(max(0, 3.2 * row["requests"] - (time.monotonic() - started)))
-                    if row["ending"] in ("RateLimited", "Transient", "timeout"):
+                    if row["ending"] in ("ModelUnsupported", "RateLimited", "Transient", "timeout"):
                         if FULL:
                             failures += 1
                             if paid and row["ending"] != "RateLimited":

@@ -29,6 +29,9 @@ fn provider_retry_models() {
     let root = std::path::PathBuf::from(dir);
     std::fs::create_dir_all(&root).unwrap();
     let mut manifest = String::new();
+    for (broken, expected) in [(false, "pass"), (true, "safety")] {
+        export::export(models::eval_retry(broken), expected, &root, &mut manifest).unwrap();
+    }
     for mode in 0..=3 {
         let expected = if mode == 0 { "pass" } else { "safety" };
         export::export(

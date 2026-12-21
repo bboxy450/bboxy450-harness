@@ -403,6 +403,14 @@ fn grade(log: &[Envelope]) -> Value {
                     e["reason"]["reason"].as_str(),
                     e["reason"]["class"].as_str(),
                 ) {
+                    (Some("error"), Some("bad_request"))
+                        if e["reason"]["message"].as_str().is_some_and(|m| {
+                            m.starts_with("provider request refused (HTTP ")
+                                && m.ends_with("): model_not_supported")
+                        }) =>
+                    {
+                        "ModelUnsupported"
+                    }
                     (Some("error"), Some("bad_request")) => "BadRequest",
                     (Some("error"), Some("rate_limited")) => "RateLimited",
                     (Some("error"), Some("transient" | "mid_stream")) => "Transient",

@@ -157,6 +157,9 @@ enum Wire {
     Eof,
 }
 enum Call {
+    Options {
+        setup: Value,
+    },
     Initialize,
     NewSession,
     LoadSession,
@@ -906,7 +909,17 @@ impl AcpAgentActor {
                 a.bootstrap_pending = false;
             }
             a.controls.replace(&result);
-            a.controls.status = "Confirmed by agent".into();
+            a.controls.status = if self.spec.effort.as_ref().is_some_and(|v| {
+                !a.controls
+                    .options
+                    .iter()
+                    .any(|o| o.category == "thought_level" && &o.current == v)
+            }) {
+                "Requested effort unconfirmed · showing agent values"
+            } else {
+                "Confirmed by agent"
+            }
+            .into();
             a.model = a
                 .controls
                 .options
@@ -984,10 +997,12 @@ impl AcpAgentActor {
             Event::ContextChanged {
                 mode: None,
                 permission_mode: None,
-                config: Some(BTreeMap::from([(
-                    "acp_controls".into(),
-                    serde_json::to_value(state).unwrap(),
-                )])),
+                config: Some(BTreeMap::from([("acp_controls".into(), {
+                    let mut snapshot = serde_json::to_value(state).unwrap();
+                    snapshot["requested"] =
+                        json!({"model":self.model,"thought_level":self.spec.effort});
+                    snapshot
+                })])),
             },
             cause,
         )
@@ -1806,6 +1821,7 @@ impl AcpAgentActor {
         // Apply them after resolving/redacting the caller's actual env values.
         let mut spec = AgentSpec {
             command: self.spec.command.clone(),
+            effort: None,
             env: BTreeMap::new(),
         };
         if self.yolo {
@@ -2178,6 +2194,11 @@ impl AcpAgentActor {
             };
             let message = format!("ACP agent refused {}: {text}{hint}", call_name(&call_kind));
             return match call_kind {
+                Call::Options { setup } => {
+                    // No session exists yet. Fall back only for the optional query.
+                    let a = self.agent.as_mut().expect("agent");
+                    start_session(a, setup)
+                }
                 Call::SetModel { .. } if self.running.is_some() => {
                     let a = self.agent.as_mut().expect("agent");
                     a.pending_model = None;
@@ -2206,6 +2227,33 @@ impl AcpAgentActor {
         }
         let result = m.get("result").cloned().unwrap_or(Value::Null);
         match call_kind {
+            Call::Options { mut setup } => {
+                let mut catalog = AgentConfig::default();
+                catalog.replace(&result);
+                let mut initial = Vec::new();
+                for o in catalog.options.iter().filter(|o| !o.legacy) {
+                    let value = match o.category.as_str() {
+                        "model" => self.model.as_ref().and_then(|wanted| {
+                            match pick_model(&result, wanted) {
+                                ModelChoice::Current => Some(o.current.clone()),
+                                ModelChoice::Set(v) => Some(v),
+                                ModelChoice::NotOffered(_) => None,
+                            }
+                        }),
+                        "thought_level" => self.spec.effort.clone(),
+                        _ => None,
+                    };
+                    if let Some(v) = value
+                        && o.choices.iter().any(|c| c.value == v)
+                    {
+                        initial.push(json!({"configId":o.id,"value":v}));
+                    }
+                }
+                if !initial.is_empty() {
+                    setup["configOptions"] = json!(initial);
+                }
+                start_session(self.agent.as_mut().expect("agent"), setup)
+            }
             Call::Initialize => {
                 let version = result.get("protocolVersion").and_then(Value::as_u64);
                 if version != Some(1) {
@@ -2260,9 +2308,25 @@ impl AcpAgentActor {
                             .await;
                     }
                     params["sessionId"] = json!(session);
-                    return call(agent, Call::LoadSession, "session/load", params);
                 }
-                call(agent, Call::NewSession, "session/new", params)?;
+                if result
+                    .pointer("/agentCapabilities/sessionCapabilities/options")
+                    .is_some_and(Value::is_object)
+                    && (self.model.is_some() || self.spec.effort.is_some())
+                {
+                    let mut query = json!({"cwd":cwd});
+                    if let Some(session) = &self.reload_session {
+                        query["sessionId"] = json!(session);
+                    }
+                    call(
+                        agent,
+                        Call::Options { setup: params },
+                        "session/options",
+                        query,
+                    )?;
+                } else {
+                    start_session(agent, params)?;
+                }
                 if fallback {
                     self.notice(Level::Info, "Launcher context rides with the first prompt (no system prompt on this agent).".into()).await?;
                 }
@@ -3524,6 +3588,7 @@ fn agent_label(spec: &AgentSpec) -> String {
 }
 fn call_name(c: &Call) -> &'static str {
     match c {
+        Call::Options { .. } => "session/options",
         Call::Initialize => "initialize",
         Call::NewSession => "session/new",
         Call::LoadSession => "session/load",
@@ -3741,6 +3806,13 @@ fn permission_reply(id: &Value, option: Option<&str>) -> Value {
         None => json!({ "outcome": "cancelled" }),
     };
     json!({ "jsonrpc": "2.0", "id": id, "result": { "outcome": outcome } })
+}
+fn start_session(agent: &mut Agent, params: Value) -> std::io::Result<()> {
+    if params.get("sessionId").is_some() {
+        call(agent, Call::LoadSession, "session/load", params)
+    } else {
+        call(agent, Call::NewSession, "session/new", params)
+    }
 }
 fn call(agent: &mut Agent, kind: Call, method: &str, params: Value) -> std::io::Result<()> {
     agent.next_id += 1;
