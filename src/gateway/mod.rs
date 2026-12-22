@@ -510,10 +510,12 @@ impl InProc {
         self.profile_switch = Some(tx);
         self
     }
+    #[cfg(feature = "acp-agent")]
     /// Whether a host owns this session's forks.
     pub(crate) fn can_fork(&self) -> bool {
         self.hub.forks.lock().unwrap().is_some()
     }
+    #[cfg(feature = "acp-agent")]
     /// Ask the host that owns this session to fork it. False when no host forks here
     /// (a bare session, a full lane): the caller says so instead of waiting.
     pub(crate) fn ask_fork(&self, fork: Fork) -> bool {
