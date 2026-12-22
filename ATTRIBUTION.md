@@ -60,6 +60,18 @@ bytes remain verifiable under the renamed suite license.
 
 ## Lineage and credits
 
+- `plugins/unrefuse/lib.rs` (and its build, `plugins/unrefuse.wasm`) is **translated from**
+  unrefuse by day50-dev, MIT, Copyright (c) 2026 day50-dev
+  (https://github.com/day50-dev/unrefuse, `core/detect.ts` and
+  `test/fixtures/replies.ts` at ab5d5b7c2573dd85f6715446b0ae8431391315ef): the
+  refusal candidate filter, the reply-only judge prompt, the judge parser and the
+  labelled replies. The translation is offered under this project's license with the
+  upstream MIT copyright and permission notice kept verbatim in
+  `plugins/LICENSE-unrefuse`, which the published crate carries beside the wasm. The cartridge
+  protocol, the host's fallback admission and the plugin host in `src/plugin.rs` are
+  project-owned; the host's port ABI is **adapted from** bboxy450-wasm
+  (https://github.com/bboxy450/bboxy450-singularity, `crates/bboxy450-wasm/src/host.rs`).
+
 - Python completion wakes, their actor-log replay fence, and their verification
   witnesses are project-owned contributions under this policy.
 

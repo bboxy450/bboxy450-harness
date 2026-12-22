@@ -73,6 +73,14 @@ pub fn tagged(log: &[Envelope]) -> Vec<(Seq, WireMessage)> {
     let bodies: BTreeMap<_, _> = log
         .iter()
         .filter_map(|e| match &e.event {
+            // A reply a plugin had rerun elsewhere stays in the transcript, not in context.
+            Event::ItemCompleted {
+                status:
+                    ItemStatus::Failed {
+                        code: Some(code), ..
+                    },
+                ..
+            } if code == crate::plugin::REFUSED => None,
             Event::ItemCompleted { item, body, .. } => Some((*item, body)),
             _ => None,
         })

@@ -625,6 +625,69 @@ fn turn_check(b: bool) -> Model {
     );
     m
 }
+// Plugin rerun (src/plugin.rs admit, src/engine/turn_loop.rs rerun_elsewhere): a plugin
+// may only propose; the host reruns a turn on a profile its grant lists and the turn has
+// not tried. Profile a serves first, b is listed, c is not.
+fn plugin_rerun(b: bool) -> Model {
+    let mut m = base::<6>(
+        "PluginRerun",
+        b,
+        &[
+            ("phase", 3, 0), // 0 round running, 1 round ended in text, 2 asking the plugin, 3 ended
+            ("tried_a", 1, 1), // the first profile has answered
+            ("tried_b", 1, 0),
+            ("tried_c", 1, 0),
+            ("reruns", 3, 0),
+            ("endings", 2, 0),
+        ],
+    );
+    // admit(): listed and untried. The control trusts whatever the plugin proposes.
+    let admit = |listed: bool, tried: usize| {
+        if b {
+            Bool(true)
+        } else if listed {
+            eq(tried, 0)
+        } else {
+            Bool(false)
+        }
+    };
+    act(&mut m, "RoundEndsInText", eq(0, 0), &[(0, Int(1))]);
+    act(&mut m, "AskPlugin", eq(0, 1), &[(0, Int(2))]);
+    act(
+        &mut m,
+        "PluginPasses",
+        eq(0, 2),
+        &[(0, Int(3)), (5, Var(5).plus(Int(1)))],
+    );
+    for (name, var, listed) in [
+        ("ProposeA", 1, false),
+        ("ProposeB", 2, true),
+        ("ProposeC", 3, false),
+    ] {
+        let ok = admit(listed, var);
+        act(
+            &mut m,
+            &format!("{name}Admitted"),
+            all([eq(0, 2), ok.clone(), Var(4).lt(Int(3))]),
+            &[(0, Int(0)), (var, Int(1)), (4, Var(4).plus(Int(1)))],
+        );
+        act(
+            &mut m,
+            &format!("{name}Refused"),
+            all([eq(0, 2), ok.negate()]),
+            &[(0, Int(3)), (5, Var(5).plus(Int(1)))],
+        );
+    }
+    safe(&mut m, "NeverAnUnlistedProfile", eq(3, 0));
+    safe(&mut m, "RerunsBoundedByTheGrant", Var(4).le(Int(1)));
+    safe(
+        &mut m,
+        "ExactlyOneEnding",
+        Var(5).le(Int(1)).and(eq(0, 3).negate().or(eq(5, 1))),
+    );
+    progress(&mut m, "EveryTurnEnds", Bool(true), eq(0, 3), vec![0, 1, 2]);
+    m
+}
 fn replay_base(b: bool) -> Model {
     // Read head=1; one concurrent append can race registration. Subscriber
     // buffer=1; loss closes with lag and replay repairs the cursor.
@@ -7926,6 +7989,7 @@ pub fn corpus() -> Vec<(Model, &'static str)> {
             approval(b, true),
             question_automation(b),
             turn_check(b),
+            plugin_rerun(b),
             replay(b),
             replay_drop(b),
             replay_healthy(b),

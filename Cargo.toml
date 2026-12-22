@@ -68,6 +68,8 @@ im = "15"
 agent-client-protocol = {version = "=3.4.0", default-features = false, features = ["stdio"], optional = true}
 rmcp = {version = "=3.5.1", default-features = false, features = ["client", "server", "transport-child-process", "transport-io"]}
 base64 = "0.22"
+# Plugins are cartridges on the bboxy450-wasm ABI (src/plugin.rs); the same pinned engine.
+wasmtime = { version = "=51.0.1", default-features = false, features = ["runtime", "cranelift", "std"] }
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }

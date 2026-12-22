@@ -120,6 +120,16 @@ property = "No approver implies eventual immediate unattended resolution."
 checks = ["make test-formal", "make test"]
 
 [[contract]]
+name = "HarnessPluginRerun"
+title = "A plugin only proposes: a turn reruns only on a listed, untried fallback profile, and still ends exactly once."
+models = ["HarnessPluginRerun", "BrokenHarnessPluginRerun"]
+sources = ["src/plugin.rs", "src/engine/turn_loop.rs", "src/engine/history.rs", "tests/formal/models.rs"]
+implementation_tests = ["src/plugin.rs", "src/engine/mod.rs", "plugins/unrefuse/lib.rs"]
+assumptions = "Finite model of one turn and three profiles: a serves first, b is listed in the grant, c is not; the plugin may propose any of them at every text ending. Judging, the cartridge's bounded calls (250 ms per call, 4 exchanges), fallback provider construction failures and the refused-reply history filter are implementation witnesses: src/plugin.rs (bundled cartridge, admit, runaway frame, operator copy) and src/engine/mod.rs (real sessions against a loopback chat-completions fallback, checked with protocol::laws::check_transcript). Weak fairness of RoundEndsInText, AskPlugin and PluginPasses only. The control admits every proposal and must violate NeverAnUnlistedProfile. No refinement proof."
+property = "No turn reaches an unlisted profile; reruns never exceed the listed untried fallbacks; exactly one ending; every turn ends under weak fairness."
+checks = ["make test-formal", "make test"]
+
+[[contract]]
 name = "HarnessTurnCheck"
 title = "A decision model may nudge an ended native turn at most once; the turn still ends exactly once."
 models = ["HarnessTurnCheck", "BrokenHarnessTurnCheck"]

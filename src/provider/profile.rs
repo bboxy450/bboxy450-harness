@@ -42,6 +42,9 @@ pub struct Profile {
     /// agent authenticates itself (API key, console login, Bedrock or Vertex).
     #[serde(default)]
     pub agent: Option<AgentSpec>,
+    /// WASM plugins this profile enables, by name, with what each is granted (`crate::plugin`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub plugins: std::collections::BTreeMap<String, crate::plugin::Grant>,
 }
 /// The command line of an ACP agent, run without a shell in the session cwd.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -88,6 +91,7 @@ impl Profile {
             context_tokens: None,
             mcp_servers: Default::default(),
             agent: Some(agent),
+            plugins: Default::default(),
         })
     }
 }

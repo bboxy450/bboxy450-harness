@@ -1,0 +1,31 @@
+# Copyright 2026 Boxy (bboxy450) and contributors.
+# SPDX-License-Identifier: LicenseRef-bboxy450-Software-License-1.0-Draft AND MIT
+# Project: bboxy450-harness — https://github.com/bboxy450/bboxy450-harness
+# License: https://github.com/bboxy450/bboxy450-harness/blob/main/LICENSE
+# Credit copied/adapted/translated reuse accurately; independent inspiration credit requested.
+# Policy: https://github.com/bboxy450/bboxy450-harness/blob/main/ATTRIBUTION.md
+# Translated from unrefuse (MIT, day50-dev; plugins/LICENSE-unrefuse): https://github.com/day50-dev/unrefuse
+[package]
+name = "bboxy450-harness-plugin-unrefuse"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license-file = "../LICENSE-unrefuse"
+description = "Harness plugin: a reply that reads as a refusal is judged, then rerun on a listed fallback profile"
+
+# A cartridge, not a member of the harness or term workspace.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+path = "lib.rs"
+
+[dependencies]
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

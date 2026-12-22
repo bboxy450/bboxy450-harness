@@ -24,6 +24,7 @@ pub mod store;
 pub mod onboarding;
 pub mod provider;
 
+pub mod plugin;
 pub mod policy;
 
 pub mod tools;

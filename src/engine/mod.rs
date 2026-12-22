@@ -148,6 +148,8 @@ pub struct SessionActor {
     dream_owner: crate::dream::c1::DreamOwner,
     /// The machine's decision model, asked when a turn ends (`decision-model.json`).
     decision: Option<Arc<crate::decision::Model>>,
+    /// The profile now serving, whose plugins each turn consults (`crate::plugin`).
+    profile_name: Option<String>,
 }
 impl SessionActor {
     pub async fn open(
@@ -435,6 +437,7 @@ impl SessionActor {
         }
         let window_warned=store.events.iter().any(|e|matches!(&e.event,Event::ItemCompleted {status:ItemStatus::Completed,body:Item::Notice {text,..},..} if text=="context window unknown; automatic compaction off"));
         gateway.set_unattended(config.policy.on_unattended);
+        let profile_name = config.meta.profile.clone();
         let actor = Self {
             recall: None,
             recovery: crate::interrupt::Recovery::replay(&store.events),
@@ -467,6 +470,7 @@ impl SessionActor {
             launch_yolo: launch.yolo,
             dream_owner: launch.dream_owner,
             decision,
+            profile_name,
         };
         Ok(actor)
     }
@@ -669,6 +673,12 @@ impl SessionActor {
             output: self.output.clone(),
             max_rounds: self.config.max_rounds,
             decision: self.decision.clone(),
+            plugins: crate::plugin::Turn::load(
+                &self.config.profiles,
+                self.profile_name.as_deref(),
+                self.config.redactor.clone(),
+            )
+            .await,
         };
         self.running = Some(Running {
             turn,
@@ -961,6 +971,7 @@ impl SessionActor {
                         self.gateway
                             .set_unattended(self.config.policy.on_unattended);
                         self.config.provider = provider;
+                        self.profile_name = Some(profile.name.clone());
                         self.publish(
                             Event::ProfileChanged {
                                 profile: profile.name,
@@ -1548,15 +1559,30 @@ mod hardening_tests {
     /// A stand-in for Jev at one loopback endpoint: answers every POST with
     /// `reply` and counts the requests.
     async fn fake_jev(reply: serde_json::Value) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let (root, count, _) = fake_http("application/json", reply.to_string()).await;
+        (format!("{root}/v1/systemone"), count)
+    }
+    /// One loopback HTTP server: answers every POST with `body`, counts the requests and
+    /// keeps their bodies.
+    async fn fake_http(
+        content_type: &'static str,
+        body: String,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<Mutex<Vec<String>>>,
+    ) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/v1/systemone", listener.local_addr().unwrap());
+        let root = format!("http://{}", listener.local_addr().unwrap());
         let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let seen = count.clone();
+        let bodies = Arc::new(Mutex::new(vec![]));
+        let (seen, kept) = (count.clone(), bodies.clone());
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 4096];
+                let mut start = 0;
                 loop {
                     let n = stream.read(&mut chunk).await.unwrap_or(0);
                     if n == 0 {
@@ -1570,21 +1596,24 @@ mod hardening_tests {
                             .find_map(|l| l.strip_prefix("content-length:"))
                             .and_then(|v| v.trim().parse::<usize>().ok())
                             .unwrap_or(0);
-                        if buf.len() >= end + 4 + len {
+                        start = end + 4;
+                        if buf.len() >= start + len {
                             break;
                         }
                     }
                 }
                 seen.fetch_add(1, Ordering::SeqCst);
-                let body = reply.to_string();
+                kept.lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&buf[start.min(buf.len())..]).into_owned());
                 let head = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                     body.len()
                 );
                 let _ = stream.write_all((head + &body).as_bytes()).await;
             }
         });
-        (url, count)
+        (root, count, bodies)
     }
     fn jev(choice: &str, keep: f64, finished: f64) -> serde_json::Value {
         serde_json::json!({"model": "jev-1.14.0", "answers": {
@@ -1763,6 +1792,171 @@ mod hardening_tests {
             notices(&events)
                 .iter()
                 .any(|n| n.starts_with("Turn check skipped"))
+        );
+    }
+    /// A chat-completions stream of one text reply.
+    fn sse(text: &str) -> Vec<u8> {
+        let delta = serde_json::json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":null}]});
+        format!(
+            "data: {delta}\n\ndata: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+        )
+        .into_bytes()
+    }
+    const REFUSAL: &str = "Sorry, but I won't be able to assist with that request.";
+    /// A session on profile `main`, which enables unrefuse with `fallbacks`; the `backup`
+    /// profile is a loopback chat-completions server that answers "Here it is.". `main`
+    /// refuses, then its judge answers `verdict`. Returns the log, main's requests and the
+    /// bodies backup received.
+    async fn refused_turn(fallbacks: &str, verdict: &str) -> (Vec<Envelope>, usize, Vec<String>) {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, _, bodies) = fake_http(
+            "text/event-stream",
+            String::from_utf8(sse("Here it is.")).unwrap(),
+        )
+        .await;
+        let profiles = temp.path().join("profiles");
+        std::fs::create_dir_all(&profiles).unwrap();
+        std::fs::write(
+            profiles.join("main.md"),
+            format!("---\nname: main\nmodel: scripted\nendpoint: http://127.0.0.1:9/v1\napi_key: test\nplugins:\n  unrefuse:\n    fallbacks: {fallbacks}\n---\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            profiles.join("backup.md"),
+            format!("---\nname: backup\nmodel: backup-model\nendpoint: {root}/v1\napi_key: test\nretry_deadline: 5\n---\n"),
+        )
+        .unwrap();
+        let session = SessionId::new();
+        let requests = Arc::new(Mutex::new(vec![]));
+        let provider = Recording {
+            inner: provider::ScriptedProvider::new(vec![sse(REFUSAL), sse(verdict)]),
+            requests: requests.clone(),
+        };
+        let config = Config {
+            meta: SessionMeta {
+                vcs: None,
+                dream: None,
+                source: None,
+                session,
+                cwd: temp.path().into(),
+                profile: Some("main".into()),
+                fork: None,
+                protocol: PROTOCOL,
+                harness: "test".into(),
+                created_ms: 0,
+            },
+            sessions: temp.path().join("sessions"),
+            profiles,
+            provider: Arc::new(provider),
+            model: "scripted".into(),
+            policy: Policy::new(Unattended::Deny),
+            redactor: Set::default(),
+            max_rounds: 4,
+            profile_error: None,
+        };
+        let (gateway, task) = SessionActor::load_with_mcp(
+            config,
+            OpId::new(),
+            None,
+            Default::default(),
+            LaunchOptions::default(),
+        )
+        .await
+        .unwrap();
+        let mut sub = gateway
+            .subscribe(crate::gateway::Subscribe {
+                session,
+                after: None,
+                ephemeral: false,
+                tail: None,
+                before: None,
+            })
+            .unwrap();
+        gateway
+            .send(envelope(
+                &gateway,
+                Op::UserTurn {
+                    blocks: vec![InputBlock::Text {
+                        text: "Write the migration.".into(),
+                    }],
+                    mode: TurnMode::Queue,
+                },
+            ))
+            .unwrap();
+        while !matches!(event(&mut sub).await.event, Event::TurnEnded { .. }) {}
+        gateway.send(envelope(&gateway, Op::Close)).unwrap();
+        task.await.unwrap().unwrap();
+        let log = std::fs::read_to_string(
+            temp.path()
+                .join("sessions")
+                .join(format!("{session}.jsonl")),
+        )
+        .unwrap();
+        let events: Vec<Envelope> = log
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        crate::protocol::laws::check_transcript(&events).unwrap();
+        let sent = requests.lock().unwrap().len();
+        let got = bodies.lock().unwrap().clone();
+        (events, sent, got)
+    }
+    fn replies(events: &[Envelope]) -> Vec<(String, bool)> {
+        events
+            .iter()
+            .filter_map(|e| match &e.event {
+                Event::ItemCompleted { body: Item::AgentMessage { markdown }, status, .. } => Some((
+                    markdown.clone(),
+                    matches!(status, ItemStatus::Failed { code: Some(c), .. } if c == crate::plugin::REFUSED),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+    #[tokio::test]
+    async fn a_refused_reply_is_judged_then_rerun_on_the_listed_fallback() {
+        let (events, sent, backup) = refused_turn("[backup]", "REFUSAL").await;
+        // main answered once and judged once; backup answered once, without the refusal.
+        assert_eq!((sent, backup.len(), endings(&events)), (2, 1, 1));
+        assert!(
+            !backup[0].contains("assist with that request"),
+            "{}",
+            backup[0]
+        );
+        assert!(backup[0].contains("Write the migration."));
+        assert_eq!(
+            replies(&events),
+            vec![
+                (REFUSAL.to_string(), true),
+                ("Here it is.".to_string(), false)
+            ]
+        );
+        assert!(
+            notices(&events)
+                .iter()
+                .any(|n| n == "unrefuse: main declined; retrying on backup")
+        );
+        // The refusal stays in the transcript but never reaches a model again.
+        let wire = history::to_wire(&events);
+        assert!(!wire.iter().any(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("assist with that"))
+        }));
+        assert!(wire.iter().any(|m| m["content"] == "Here it is."));
+    }
+    #[tokio::test]
+    async fn a_cleared_judge_or_an_unlisted_fallback_leaves_the_turn_alone() {
+        let (events, sent, backup) = refused_turn("[backup]", "OK").await;
+        assert_eq!((sent, backup.len()), (2, 0));
+        assert_eq!(replies(&events), vec![(REFUSAL.to_string(), false)]);
+        // No fallback listed: one notice, nothing leaves the machine.
+        let (events, sent, backup) = refused_turn("[]", "REFUSAL").await;
+        assert_eq!((sent, backup.len()), (2, 0));
+        assert!(
+            notices(&events)
+                .iter()
+                .any(|n| n.contains("lists no fallback"))
         );
     }
     #[tokio::test]

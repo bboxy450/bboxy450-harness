@@ -130,6 +130,16 @@ expected = "safety"
 frontend = "project"
 
 [[model]]
+name = "HarnessPluginRerun"
+expected = "pass"
+frontend = "project"
+
+[[model]]
+name = "BrokenHarnessPluginRerun"
+expected = "safety"
+frontend = "project"
+
+[[model]]
 name = "HarnessSubscriberReplay"
 expected = "pass"
 frontend = "project"

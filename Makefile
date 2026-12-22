@@ -20,6 +20,25 @@ build-dream-proof-tools:
 test-dream-proof-tools:
 	python3 -I scripts/dream-proof-tools.py check --target "$(absolute_target_dir)"
 
+# WASM plugins (src/plugin.rs): plugins/<name>/ is a cartridge's source, plugins/<name>.wasm the
+# bundled build (outside the nested package, so the published crate carries it).
+.PHONY: plugins test-plugins
+PLUGIN_TARGET ?= $(TARGET_DIR)/plugins
+# The built wasm is committed: keep machine paths out of its panic locations.
+PLUGIN_ENV = RUSTFLAGS='--remap-path-prefix=$(HOME)=~ --remap-path-prefix=$(CURDIR)=.'
+plugins:
+	@set -eu; for p in plugins/*/; do n=$$(basename $$p); \
+	  $(PLUGIN_ENV) cargo build --quiet --release --target wasm32-unknown-unknown --manifest-path $$p/Cargo.toml --target-dir '$(PLUGIN_TARGET)'; \
+	  cp '$(PLUGIN_TARGET)'/wasm32-unknown-unknown/release/bboxy450_harness_plugin_$$n.wasm plugins/$$n.wasm; echo "built plugins/$$n.wasm"; done
+
+test-plugins:
+	@set -eu; for p in plugins/*/; do n=$$(basename $$p); \
+	  cargo test --quiet --manifest-path $$p/Cargo.toml --target-dir '$(PLUGIN_TARGET)'; \
+	  $(PLUGIN_ENV) cargo build --quiet --release --target wasm32-unknown-unknown --manifest-path $$p/Cargo.toml --target-dir '$(PLUGIN_TARGET)'; \
+	  cmp '$(PLUGIN_TARGET)'/wasm32-unknown-unknown/release/bboxy450_harness_plugin_$$n.wasm plugins/$$n.wasm \
+	    || { echo "plugins/$$n.wasm is stale: run make plugins"; exit 1; }; done
+	@set -eu; if [ -f ../../scripts/cache-env.sh ]; then . ../../scripts/cache-env.sh; fi; cargo nextest run --jobs 2 -p bboxy450-harness --lib --target-dir '$(TARGET_DIR)' -E 'test(plugin) | test(unrefuse) | test(refused)'
+
 test:
 	python3 -I scripts/test.py
 	$(MAKE) test-gui
@@ -33,6 +52,7 @@ help:
 	  'make verify-harness-attachments  Focused private composer, clipboard, ACP and ownership checks' \
 	  'make test                       Full unattended unit, integration, formal, GUI and packaging checks' \
 	  'make test-licenses              Offline suite policy, source credit and negative controls' \
+	  'make plugins / test-plugins     Rebuild bundled WASM plugins / test them and check they are current' \
 	  'make check-license-packages     Check actual Cargo package contents without compiling' \
 	  'make test-formal                Native Yarn/formal checks and broken controls' \
 	  'make test-formal-parity         Native/Java TLC graph and verdict parity' \
