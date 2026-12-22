@@ -17,7 +17,7 @@
 //! | turn end | `{"event":"turn_end","finish","reply","profile","fallbacks","tried"}` | an [`Action`] |
 //! | after `judge` | `{"event":"judged","answer"}` (null when the judge failed) | an [`Action`] |
 //!
-//! A profile enables plugins in its frontmatter (`plugins: {unrefuse: {fallbacks: [b, c]}}`).
+//! A profile enables plugins in its frontmatter (`plugins: {imsorrydave: {fallbacks: [b, c]}}`).
 //! Listing a fallback is the operator's consent that this session may go to that profile; a
 //! retry anywhere else is refused here, whatever the plugin asks ([`admit`]).
 //!
@@ -25,7 +25,7 @@
 //! model; an ACP agent seat replaces its agent with the fallback's, handing it the
 //! conversation, and resends the turn. An ACP seat has no one-shot channel to its agent, so
 //! its judge is the plain model profile the grant names (`judge: <profile>`); without one a
-//! judge request is answered null, and unrefuse then goes by its phrase heuristic alone.
+//! judge request is answered null, and imsorrydave then goes by its phrase heuristic alone.
 //!
 //! The wasm comes from `~/.bboxy450-harness/plugins/<name>.wasm` when that file exists, so an
 //! agent can rebuild a plugin and drop it in, else from the copy built into the harness.
@@ -54,9 +54,9 @@ pub struct Grant {
     pub judge: Option<String>,
 }
 
-/// The plugins built into the harness. unrefuse is translated from MIT-licensed code; its
+/// The plugins built into the harness. imsorrydave is translated from unrefuse (MIT); its
 /// notice ships beside it in `plugins/LICENSE-unrefuse`.
-pub const BUNDLED: &[(&str, &[u8])] = &[("unrefuse", include_bytes!("../plugins/unrefuse.wasm"))];
+pub const BUNDLED: &[(&str, &[u8])] = &[("imsorrydave", include_bytes!("../plugins/imsorrydave.wasm"))];
 
 /// The bytes of plugin `name`: the operator's copy in `root` first, then the bundled one.
 pub fn wasm(root: Option<&Path>, name: &str) -> Option<Vec<u8>> {
@@ -542,8 +542,8 @@ mod tests {
     }
 
     #[test]
-    fn bundled_unrefuse_judges_a_refusal_then_proposes_the_next_fallback() {
-        let wasm = wasm(None, "unrefuse").unwrap();
+    fn bundled_imsorrydave_judges_a_refusal_then_proposes_the_next_fallback() {
+        let wasm = wasm(None, "imsorrydave").unwrap();
         let mut cart = Cartridge::new(&wasm, &["turn"]).unwrap();
         let action = ask(
             &mut cart,
@@ -560,14 +560,14 @@ mod tests {
             ask(&mut cart, json!({"event":"judged","answer":"REFUSAL"})),
             Action::Retry {
                 profile: "deepseek".into(),
-                notice: "unrefuse: main declined; retrying on deepseek".into()
+                notice: "imsorrydave: main declined; retrying on deepseek".into()
             }
         );
     }
 
     #[test]
-    fn bundled_unrefuse_passes_ordinary_work_and_a_cleared_judge() {
-        let wasm = wasm(None, "unrefuse").unwrap();
+    fn bundled_imsorrydave_passes_ordinary_work_and_a_cleared_judge() {
+        let wasm = wasm(None, "imsorrydave").unwrap();
         let mut cart = Cartridge::new(&wasm, &["turn"]).unwrap();
         let end = |reply: &str| {
             json!({"event":"turn_end","finish":"stop","reply":reply,
@@ -649,8 +649,8 @@ mod tests {
         assert!(wasm(None, "missing").is_none());
         let dir = std::env::temp_dir().join(format!("bboxy-plugin-{}", ulid::Ulid::new()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("unrefuse.wasm"), b"mine").unwrap();
-        assert_eq!(wasm(Some(&dir), "unrefuse").unwrap(), b"mine");
+        std::fs::write(dir.join("imsorrydave.wasm"), b"mine").unwrap();
+        assert_eq!(wasm(Some(&dir), "imsorrydave").unwrap(), b"mine");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

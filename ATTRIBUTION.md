@@ -60,7 +60,7 @@ bytes remain verifiable under the renamed suite license.
 
 ## Lineage and credits
 
-- `plugins/unrefuse/lib.rs` (and its build, `plugins/unrefuse.wasm`) is **translated from**
+- `plugins/imsorrydave/lib.rs` (and its build, `plugins/imsorrydave.wasm`) is **translated from**
   unrefuse by day50-dev, MIT, Copyright (c) 2026 day50-dev
   (https://github.com/day50-dev/unrefuse, `core/detect.ts` and
   `test/fixtures/replies.ts` at ab5d5b7c2573dd85f6715446b0ae8431391315ef): the

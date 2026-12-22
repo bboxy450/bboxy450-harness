@@ -37,7 +37,7 @@ test-plugins:
 	  $(PLUGIN_ENV) cargo build --quiet --release --target wasm32-unknown-unknown --manifest-path $$p/Cargo.toml --target-dir '$(PLUGIN_TARGET)'; \
 	  cmp '$(PLUGIN_TARGET)'/wasm32-unknown-unknown/release/bboxy450_harness_plugin_$$n.wasm plugins/$$n.wasm \
 	    || { echo "plugins/$$n.wasm is stale: run make plugins"; exit 1; }; done
-	@set -eu; if [ -f ../../scripts/cache-env.sh ]; then . ../../scripts/cache-env.sh; fi; cargo nextest run --jobs 2 -p bboxy450-harness --lib --target-dir '$(TARGET_DIR)' -E 'test(plugin) | test(unrefuse) | test(refused)'
+	@set -eu; if [ -f ../../scripts/cache-env.sh ]; then . ../../scripts/cache-env.sh; fi; cargo nextest run --jobs 2 -p bboxy450-harness --lib --target-dir '$(TARGET_DIR)' -E 'test(plugin) | test(imsorrydave) | test(refused)'
 
 test:
 	python3 -I scripts/test.py

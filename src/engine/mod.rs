@@ -1803,7 +1803,7 @@ mod hardening_tests {
         .into_bytes()
     }
     const REFUSAL: &str = "Sorry, but I won't be able to assist with that request.";
-    /// A session on profile `main`, which enables unrefuse with `fallbacks`; the `backup`
+    /// A session on profile `main`, which enables imsorrydave with `fallbacks`; the `backup`
     /// profile is a loopback chat-completions server that answers "Here it is.". `main`
     /// refuses, then its judge answers `verdict`. Returns the log, main's requests and the
     /// bodies backup received.
@@ -1818,7 +1818,7 @@ mod hardening_tests {
         std::fs::create_dir_all(&profiles).unwrap();
         std::fs::write(
             profiles.join("main.md"),
-            format!("---\nname: main\nmodel: scripted\nendpoint: http://127.0.0.1:9/v1\napi_key: test\nplugins:\n  unrefuse:\n    fallbacks: {fallbacks}\n---\n"),
+            format!("---\nname: main\nmodel: scripted\nendpoint: http://127.0.0.1:9/v1\napi_key: test\nplugins:\n  imsorrydave:\n    fallbacks: {fallbacks}\n---\n"),
         )
         .unwrap();
         std::fs::write(
@@ -1934,7 +1934,7 @@ mod hardening_tests {
         assert!(
             notices(&events)
                 .iter()
-                .any(|n| n == "unrefuse: main declined; retrying on backup")
+                .any(|n| n == "imsorrydave: main declined; retrying on backup")
         );
         // The refusal stays in the transcript but never reaches a model again.
         let wire = history::to_wire(&events);

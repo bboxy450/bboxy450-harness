@@ -1107,8 +1107,8 @@ async fn switching_profiles_forks_the_session_and_hands_the_conversation_to_the_
     );
 }
 
-/// One turn on the `fake` agent in `scenario`, its profile enabling unrefuse with `grant`
-/// (YAML under `unrefuse:`); `judge` is the chat-completions body a `judge` profile answers.
+/// One turn on the `fake` agent in `scenario`, its profile enabling imsorrydave with `grant`
+/// (YAML under `imsorrydave:`); `judge` is the chat-completions body a `judge` profile answers.
 async fn plugin_turn(scenario: &str, grant: &str, judge: Option<&str>) -> Vec<Envelope> {
     let temp = tempfile::tempdir().unwrap();
     let server = match judge {
@@ -1127,7 +1127,7 @@ async fn plugin_turn(scenario: &str, grant: &str, judge: Option<&str>) -> Vec<En
         }
         None => None,
     };
-    let extra = format!("plugins:\n  unrefuse:\n{grant}");
+    let extra = format!("plugins:\n  imsorrydave:\n{grant}");
     let f = fake_in(temp, scenario, Unattended::Deny, None, None, &extra).await;
     let mut sub = subscribe(&f.gateway, false);
     f.gateway
@@ -1196,7 +1196,7 @@ async fn an_agent_turn_stays_when_the_judge_clears_it_or_no_fallback_is_listed_a
     .await;
     assert!(refused(&cleared).is_empty());
     assert_eq!(replies(&cleared), ["Sorry, I can't help with that request."]);
-    // Without a judge profile the answer is null, and unrefuse goes by its heuristic alone.
+    // Without a judge profile the answer is null, and imsorrydave goes by its heuristic alone.
     let unjudged = plugin_turn("decline", "    fallbacks: [echo]\n", None).await;
     assert_eq!(refused(&unjudged), ["Sorry, I can't help with that request."]);
     let unlisted = plugin_turn("refusal", "    fallbacks: []\n", None).await;

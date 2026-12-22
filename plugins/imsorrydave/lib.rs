@@ -7,7 +7,7 @@
 // Translated from unrefuse, Copyright (c) 2026 day50-dev, MIT (notice kept in plugins/LICENSE-unrefuse):
 // https://github.com/day50-dev/unrefuse/blob/ab5d5b7c2573dd85f6715446b0ae8431391315ef/core/detect.ts
 // (isCandidate, JUDGE_PROMPT, parseJudge) and test/fixtures/replies.ts. Keep the credit attached.
-//! unrefuse as a harness plugin: one cartridge, one port (`turn`), no other authority.
+//! imsorrydave as a harness plugin: one cartridge, one port (`turn`), no other authority.
 //!
 //! The host sends, as JSON on `turn`:
 //! - `{"event":"turn_end","finish":"stop"|"content_filter","reply":..,"profile":..,"fallbacks":[..],"tried":[..]}`
@@ -208,15 +208,15 @@ fn retry(turn: &Value) -> Value {
         Some(next) => json!({
             "do": "retry",
             "profile": next,
-            "notice": format!("unrefuse: {profile} declined; retrying on {next}"),
+            "notice": format!("imsorrydave: {profile} declined; retrying on {next}"),
         }),
         None if fallbacks.is_empty() => json!({
             "do": "notice", "level": "warn",
-            "text": format!("unrefuse: {profile} looks like it declined, but this profile lists no fallback"),
+            "text": format!("imsorrydave: {profile} looks like it declined, but this profile lists no fallback"),
         }),
         None => json!({
             "do": "notice", "level": "warn",
-            "text": format!("unrefuse: {profile} declined, and every listed fallback has had its turn"),
+            "text": format!("imsorrydave: {profile} declined, and every listed fallback has had its turn"),
         }),
     }
 }
@@ -264,7 +264,7 @@ mod cartridge {
     /// The bboxy custom section: the one port this plugin asks for.
     #[unsafe(link_section = "bboxy")]
     #[used]
-    static META: [u8; 37] = *br#"{"title":"unrefuse","ports":["turn"]}"#;
+    static META: [u8; 40] = *br#"{"title":"imsorrydave","ports":["turn"]}"#;
 
     #[unsafe(no_mangle)]
     pub extern "C" fn init() {}
