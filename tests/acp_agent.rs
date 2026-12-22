@@ -1107,6 +1107,238 @@ async fn switching_profiles_forks_the_session_and_hands_the_conversation_to_the_
     );
 }
 
+/// What one conversion of a stored session costs, in milliseconds.
+#[derive(Debug, serde::Serialize)]
+struct Conversion {
+    log: String,
+    bytes: u64,
+    events: usize,
+    /// Reopen the session from its log.
+    open_ms: u128,
+    /// `Host::switch`: fork the log at its head onto the `echo` agent profile.
+    switch_ms: u128,
+    /// From the switch returning to the new agent's first finished turn.
+    first_turn_ms: u128,
+}
+/// Copy the session log at `log` (and its blobs) into a private root, reopen it, switch it
+/// onto the `echo` agent and run one turn there.
+async fn convert(log: &std::path::Path) -> Result<Conversion, String> {
+    let f = fake("text", Unattended::Deny).await;
+    let name = log.file_stem().unwrap().to_string_lossy().into_owned();
+    let session: SessionId =
+        serde_json::from_value(serde_json::json!(name)).map_err(|e| e.to_string())?;
+    let sessions = f.temp.path().join("sessions");
+    let mut bytes = std::fs::read(log).map_err(|e| e.to_string())?;
+    // A closed session cannot continue: drop the closing line, as a crash before it would.
+    if let Some(start) = bytes[..bytes.len().saturating_sub(1)]
+        .iter()
+        .rposition(|b| *b == b'\n')
+        && bytes[start..].windows(16).any(|w| w == b"\"session_closed\"")
+    {
+        bytes.truncate(start + 1);
+    }
+    let events = bytes.iter().filter(|b| **b == b'\n').count();
+    std::fs::write(sessions.join(format!("{name}.jsonl")), &bytes).map_err(|e| e.to_string())?;
+    let (from, to) = (log.with_extension(""), sessions.join(&name));
+    std::fs::create_dir_all(to.join("blobs")).unwrap();
+    if let Ok(epoch) = std::fs::read(from.join("epoch")) {
+        std::fs::write(to.join("epoch"), epoch).unwrap();
+    }
+    for blob in std::fs::read_dir(from.join("blobs")).into_iter().flatten().flatten() {
+        std::fs::copy(blob.path(), to.join("blobs").join(blob.file_name())).unwrap();
+    }
+    let clock = std::time::Instant::now();
+    let old = f.host.open(session).await.map_err(|e| format!("open: {e:?}"))?;
+    let open_ms = clock.elapsed().as_millis();
+    let clock = std::time::Instant::now();
+    let next = f
+        .host
+        .switch(&old, "echo".into())
+        .await
+        .map_err(|e| format!("switch: {e:?}; {}", why_no_fork(&bytes)))?;
+    let switch_ms = clock.elapsed().as_millis();
+    let clock = std::time::Instant::now();
+    let hello = next.hello();
+    let mut sub = next
+        .subscribe(Subscribe {
+            session: hello.meta.session,
+            after: Some((hello.epoch, hello.head)),
+            ephemeral: true,
+            tail: None,
+            before: None,
+        })
+        .unwrap();
+    next.send(support::prompt(&next, "ping")).unwrap();
+    loop {
+        let e = tokio::time::timeout(Duration::from_secs(600), sub.recv())
+            .await
+            .map_err(|_| "the new agent's turn timed out")?
+            .ok_or("stream closed")?;
+        if matches!(e.event, Event::TurnEnded { .. }) {
+            break;
+        }
+    }
+    let first_turn_ms = clock.elapsed().as_millis();
+    f.host.close_all().await;
+    Ok(Conversion {
+        log: name,
+        bytes: bytes.len() as u64,
+        events,
+        open_ms,
+        switch_ms,
+        first_turn_ms,
+    })
+}
+/// Why the fork of a log was refused, as far as its bytes can say.
+fn why_no_fork(bytes: &[u8]) -> String {
+    let mut events = vec![];
+    for (i, line) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
+        match serde_json::from_slice::<Envelope>(line) {
+            Ok(e) => events.push(e),
+            Err(error) => return format!("line {} does not parse: {error}", i + 1),
+        }
+    }
+    match bboxy450_harness::protocol::laws::check_transcript(&events) {
+        Ok(()) => "the transcript laws hold, so a blob is missing or changed".into(),
+        Err(law) => format!("transcript law: {law:?}"),
+    }
+}
+/// A stored session of `turns` turns in `dir`, shaped like a long working session: one real
+/// turn of the fake agent repeated under fresh ids, each reply padded to `pad` bytes, and
+/// every 25th turn started by the harness itself (`origin: automatic`, never queued).
+async fn generated_log(dir: &std::path::Path, turns: usize, pad: usize) -> std::path::PathBuf {
+    use serde_json::{Value, json};
+    let f = fake("text", Unattended::Deny).await;
+    let mut sub = subscribe(&f.gateway, false);
+    f.gateway
+        .send(support::prompt(&f.gateway, "one turn to repeat"))
+        .unwrap();
+    until_end(&mut sub).await;
+    drop(sub);
+    f.gateway.send(support::op(&f.gateway, Op::Close)).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), f.host.join())
+        .await
+        .unwrap()
+        .unwrap();
+    let old = f.session.to_string();
+    let sessions = f.temp.path().join("sessions");
+    let lines: Vec<Value> = std::fs::read_to_string(sessions.join(format!("{old}.jsonl")))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let kind = |v: &Value| v["event"]["type"].as_str().unwrap_or_default().to_owned();
+    let first = lines.iter().position(|v| kind(v) == "turn_queued").unwrap();
+    let last = lines.iter().position(|v| kind(v) == "turn_ended").unwrap();
+    let session = SessionId::new().to_string();
+    let fresh = || SessionId::new().to_string();
+    let is_id = |s: &str| s.len() == 26 && s.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+    fn rewrite(v: &mut Value, map: &std::collections::HashMap<String, String>) {
+        match v {
+            Value::String(s) => {
+                if let Some(to) = map.get(s.as_str()) {
+                    *s = to.clone();
+                }
+            }
+            Value::Array(a) => a.iter_mut().for_each(|v| rewrite(v, map)),
+            Value::Object(o) => o.values_mut().for_each(|v| rewrite(v, map)),
+            _ => {}
+        }
+    }
+    fn ids(v: &Value, is_id: &dyn Fn(&str) -> bool, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) if is_id(s) => out.push(s.clone()),
+            Value::Array(a) => a.iter().for_each(|v| ids(v, is_id, out)),
+            Value::Object(o) => o.values().for_each(|v| ids(v, is_id, out)),
+            _ => {}
+        }
+    }
+    let mut out = String::new();
+    let mut seq = 0u64;
+    let mut put = |mut v: Value, map: &std::collections::HashMap<String, String>| {
+        rewrite(&mut v, map);
+        seq += 1;
+        v["seq"] = json!(seq);
+        v["at"] = json!(seq);
+        out.push_str(&v.to_string());
+        out.push('\n');
+    };
+    let base: std::collections::HashMap<String, String> = [(old.clone(), session.clone())].into();
+    for v in &lines[..first] {
+        put(v.clone(), &base);
+    }
+    let padding = "x".repeat(pad);
+    for turn in 0..turns {
+        let mut found = vec![];
+        lines[first..=last].iter().for_each(|v| ids(v, &is_id, &mut found));
+        let mut map = base.clone();
+        for id in found {
+            map.entry(id).or_insert_with(fresh);
+        }
+        for v in &lines[first..=last] {
+            let mut v = v.clone();
+            let automatic = turn % 25 == 24;
+            match kind(&v).as_str() {
+                "turn_queued" if automatic => continue,
+                "turn_started" if automatic => v["event"]["origin"] = json!({"kind": "automatic"}),
+                "item_completed" if v["event"]["body"]["type"] == "agent_message" => {
+                    v["event"]["body"]["markdown"] = json!(padding)
+                }
+                _ => {}
+            }
+            put(v, &map);
+        }
+    }
+    std::fs::create_dir_all(dir.join(&session)).unwrap();
+    if let Ok(epoch) = std::fs::read(sessions.join(&old).join("epoch")) {
+        std::fs::write(dir.join(&session).join("epoch"), epoch).unwrap();
+    }
+    let path = dir.join(format!("{session}.jsonl"));
+    std::fs::write(&path, out).unwrap();
+    path
+}
+/// The conversion budget CI holds: a generated session of 32,000 events must reopen, fork onto another
+/// agent profile and finish a turn there in time. A release build converts real logs at
+/// about 18 ms per MB (the benchmark below); the budget leaves room for a debug build on
+/// a busy machine, and catches a change that makes conversion grow faster than the log.
+#[tokio::test]
+async fn a_large_session_converts_to_another_profile_within_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = generated_log(dir.path(), 2000, 8 * 1024).await;
+    let events: Vec<Envelope> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    // Automatic turns are part of a lawful history.
+    bboxy450_harness::protocol::laws::check_transcript(&events).unwrap();
+    let c = convert(&log).await.unwrap();
+    println!("CONVERSION {}", serde_json::to_string(&c).unwrap());
+    assert!(c.events > 30_000 && c.bytes > 8 << 20, "the generated log is large: {c:?}");
+    let total = c.open_ms + c.switch_ms + c.first_turn_ms;
+    let budget = if cfg!(debug_assertions) { 10_000 } else { 2_000 };
+    assert!(total < budget, "conversion took {total} ms, budget {budget} ms: {c:?}");
+}
+/// Conversion benchmark over real session logs, which stay outside Git:
+/// `BBOXY_FORK_BENCH=<log.jsonl>[:<log.jsonl>…] cargo test … -- --ignored --nocapture`.
+/// One JSON line per log on stdout.
+#[tokio::test]
+#[ignore = "reads the session logs named in BBOXY_FORK_BENCH"]
+async fn bench_converting_stored_session_logs() {
+    let Ok(list) = std::env::var("BBOXY_FORK_BENCH") else {
+        return;
+    };
+    for log in list.split(':').filter(|l| !l.is_empty()) {
+        match convert(std::path::Path::new(log)).await {
+            Ok(c) => println!("CONVERSION {}", serde_json::to_string(&c).unwrap()),
+            Err(error) => println!(
+                "CONVERSION {}",
+                serde_json::json!({"log": log, "error": error})
+            ),
+        }
+    }
+}
+
 /// One turn on the `fake` agent in `scenario`, its profile enabling imsorrydave with `grant`
 /// (YAML under `imsorrydave:`); `judge` is the chat-completions body a `judge` profile answers.
 async fn plugin_turn(scenario: &str, grant: &str, judge: Option<&str>) -> Vec<Envelope> {

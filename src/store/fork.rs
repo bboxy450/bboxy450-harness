@@ -116,11 +116,29 @@ pub(super) enum Frontier {
     TrialQueuedTest(std::sync::Arc<super::TrialOpenBoundary>),
 }
 fn validate_frontier(prefix: &[Envelope], mode: Frontier) -> io::Result<bool> {
-    if matches!(mode, Frontier::Quiescent) {
-        crate::protocol::laws::check_transcript(prefix).map_err(|_| invalid())?;
-        return Ok(false);
-    }
     use std::collections::BTreeSet;
+    if matches!(mode, Frontier::Quiescent) {
+        // A fork copies history as it is. Real agents write histories the authoring laws
+        // reject (Codex reuses a call id after an interrupt), and refusing those strands a
+        // session on its backend. A fork needs only a quiet head: no turn left open.
+        let mut open = BTreeSet::new();
+        for e in prefix {
+            match &e.event {
+                Event::TurnQueued { turn } | Event::TurnStarted { turn, .. } => {
+                    open.insert(*turn);
+                }
+                Event::TurnEnded { turn, .. } => {
+                    open.remove(turn);
+                }
+                _ => {}
+            }
+        }
+        return if open.is_empty() {
+            Ok(false)
+        } else {
+            Err(invalid())
+        };
+    }
     let mut pending = BTreeSet::new();
     let mut started = BTreeSet::new();
     for e in prefix {

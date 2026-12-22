@@ -91,9 +91,10 @@ pub fn check_transcript(events: &[Envelope]) -> Result<(), LawViolation> {
                 }
             }
             Event::TurnStarted { turn, origin, .. } => {
-                // Agent turns have no UserTurn admission (and no TurnQueued).
-                // Include them in the same accepted-turn/end accounting.
-                if origin.as_ref() == Some(&TurnOrigin::Agent) {
+                // Agent turns, and the automatic turn a finished background run starts,
+                // have no UserTurn admission (and no TurnQueued). Include them in the
+                // same accepted-turn/end accounting.
+                if matches!(origin, Some(TurnOrigin::Agent | TurnOrigin::Automatic)) {
                     queued.insert(*turn);
                 }
                 if !queued.contains(turn) || ended.contains(turn) || !started.insert(*turn) {
