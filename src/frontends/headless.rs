@@ -88,6 +88,7 @@ async fn run_cli(
     let mut sessions = None;
     let mut scripts = vec![];
     let mut resume = None;
+    let mut fork_from: Option<String> = None;
     let mut yolo = false;
     let mut dream_owner = crate::dream::c1::DreamOwner::Legacy;
     let mut max_rounds = 50;
@@ -171,6 +172,9 @@ async fn run_cli(
             "--scripted" => scripts.push(PathBuf::from(args.next().ok_or("missing SSE path")?)),
             "--socket" => socket_path = Some(args.next().ok_or("missing socket path")?.into()),
             "--resume" => resume = Some(args.next().ok_or("missing session")?),
+            // Start as a fork of SESSION: its history up to its last quiet point, on this
+            // launch's profile. The session forked from is not touched.
+            "--fork" => fork_from = Some(args.next().ok_or("missing session to fork")?),
             "--replay" => replay = Some(PathBuf::from(args.next().ok_or("missing replay path")?)),
             "--yolo" => yolo = true,
             "--dream-owner" => {
@@ -268,7 +272,7 @@ async fn run_cli(
             }
             "--help" | "-h" => {
                 println!(
-                    "bboxy450-harness -p PROMPT --json [--profile NAME] [--cwd DIR]\nbboxy450-harness --json --resume CLOSED_SESSION\nbboxy450-harness seat [--profile NAME] [--socket PATH] [--resume SESSION] [--cwd DIR]   (in a seat: /profiles, /profile NAME) [--append-system-prompt TEXT] [--mcp-config PATH]\nbboxy450-harness seat --replay LOG.jsonl   (render a stored log through the seat face)\n--scripted SSE (repeat for rounds) --sessions DIR --yolo\nbboxy450-harness usage [--json] PATH…"
+                    "bboxy450-harness -p PROMPT --json [--profile NAME] [--cwd DIR]\nbboxy450-harness --json --resume CLOSED_SESSION\nbboxy450-harness seat [--profile NAME] [--socket PATH] [--resume SESSION | --fork SESSION] [--cwd DIR]   (in a seat: /profiles, /profile NAME) [--append-system-prompt TEXT] [--mcp-config PATH]\nbboxy450-harness seat --replay LOG.jsonl   (render a stored log through the seat face)\n--scripted SSE (repeat for rounds) --sessions DIR --yolo\nbboxy450-harness usage [--json] PATH…"
                 );
                 return Ok(0);
             }
@@ -505,6 +509,17 @@ async fn run_cli(
             Ok(())
         }).await?;
     }
+    // A restarted seat resumes its own session; the fork happened on its first start.
+    let fork = match &fork_from {
+        _ if resume.is_some() => None,
+        Some(raw) => {
+            let parent = SessionId(raw.parse().map_err(|_| "invalid session to fork")?);
+            let at = crate::store::quiet_head(&sessions, parent)
+                .map_err(|_| "that session has no finished turn to fork from")?;
+            Some((parent, at))
+        }
+        None => None,
+    };
     let config = Config {
         meta: SessionMeta {
             vcs: None,
@@ -519,7 +534,7 @@ async fn run_cli(
             } else {
                 Some(profile)
             },
-            fork: None,
+            fork,
             protocol: PROTOCOL,
             harness: env!("CARGO_PKG_VERSION").into(),
             created_ms: crate::store::now_ms(),
@@ -771,13 +786,15 @@ async fn run_cli(
               Event::TurnStarted{..} => {running=true;pending_interrupt=None;}
               Event::TurnEnded{turn,reason,..} => {
                   running=false;
+                  // A turn inherited from the session this one forks is history, not this run's turn.
+                  let own=gateway.hello().meta.fork.is_none_or(|(_, cut)| event.at > cut);
                   if let StopReason::Error { interrupt: Some(Interrupt { deadline_ms, .. }), .. } = reason
-                      && gateway.hello().meta.fork.is_none_or(|(_, cut)| event.at > cut)
+                      && own
                   {
                       pending_interrupt=Some((*turn, *deadline_ms));
                   }
-                  failed|=matches!(reason,StopReason::Error{..});
-                  if !seat&&!stopping{let _=gateway.for_face("headless.turn_ended").send(op(session,Op::Close));stopping=true;}
+                  failed|=own&&matches!(reason,StopReason::Error{..});
+                  if own&&!seat&&!stopping{let _=gateway.for_face("headless.turn_ended").send(op(session,Op::Close));stopping=true;}
               }
               Event::OpRejected { op, .. } if terminal_close == Some(*op) => {
                   terminal_close = None;

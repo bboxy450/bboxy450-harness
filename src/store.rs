@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 mod fork;
 pub mod intake;
 pub(crate) use fork::publish as publish_no_replace;
+pub use fork::quiet_head;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{File, OpenOptions},

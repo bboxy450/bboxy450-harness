@@ -190,6 +190,49 @@ fn validate_frontier(prefix: &[Envelope], mode: Frontier) -> io::Result<bool> {
     crate::protocol::laws::check_transcript(&view).map_err(|_| invalid())?;
     Ok(!pending.is_empty())
 }
+/// The latest seq of `parent`'s log at which no turn is open: where a fork may start while
+/// that session is busy, or after it closed.
+pub fn quiet_head(root: &Path, parent: SessionId) -> io::Result<Seq> {
+    #[derive(serde::Deserialize)]
+    struct Line {
+        event: Kind,
+    }
+    #[derive(serde::Deserialize)]
+    struct Kind {
+        r#type: String,
+        #[serde(default)]
+        turn: Option<TurnId>,
+    }
+    let bytes = std::fs::read(log_path(root, parent))?;
+    let mut open = std::collections::BTreeSet::new();
+    let (mut lines, mut quiet) = (0u64, 0u64);
+    for line in bytes.split_inclusive(|b| *b == b'\n') {
+        if !line.ends_with(b"\n") {
+            break;
+        }
+        let line: Line = serde_json::from_slice(line).map_err(|_| invalid())?;
+        if line.event.r#type == "session_closed" {
+            break;
+        }
+        lines += 1;
+        match (line.event.r#type.as_str(), line.event.turn) {
+            ("turn_queued" | "turn_started", Some(turn)) => {
+                open.insert(turn);
+            }
+            ("turn_ended", Some(turn)) => {
+                open.remove(&turn);
+            }
+            _ => {}
+        }
+        if open.is_empty() {
+            quiet = lines;
+        }
+    }
+    if quiet < 2 {
+        return Err(invalid());
+    }
+    Ok(Seq(quiet))
+}
 pub(super) fn materialize(
     root: &Path,
     path: &Path,
@@ -326,5 +369,29 @@ mod controls {
         assert!(std::panic::catch_unwind(|| assert_eq!(broken, line.as_bytes())).is_err());
         assert_eq!(copy_with_control(&lines, false), line.as_bytes());
         println!("broken reserializing fork: byte-identity assertion rejected");
+    }
+
+    #[test]
+    fn quiet_head_is_the_last_seq_with_no_turn_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = SessionId::new();
+        let (a, b) = (TurnId::new(), TurnId::new());
+        let line = |event: serde_json::Value| format!("{}\n", serde_json::json!({"event": event}));
+        let mut log = String::new();
+        log += &line(serde_json::json!({"type": "session_started"}));
+        log += &line(serde_json::json!({"type": "turn_queued", "turn": a}));
+        log += &line(serde_json::json!({"type": "turn_started", "turn": a}));
+        log += &line(serde_json::json!({"type": "turn_ended", "turn": a}));
+        log += &line(serde_json::json!({"type": "notice"}));
+        // An automatic turn is never queued, and this one is still running.
+        log += &line(serde_json::json!({"type": "turn_started", "turn": b}));
+        log += &line(serde_json::json!({"type": "item_started"}));
+        std::fs::write(log_path(dir.path(), session), &log).unwrap();
+        assert_eq!(quiet_head(dir.path(), session).unwrap(), Seq(5));
+        // Once that turn ends the head is quiet; a closing line is never part of a fork.
+        log += &line(serde_json::json!({"type": "turn_ended", "turn": b}));
+        log += &line(serde_json::json!({"type": "session_closed"}));
+        std::fs::write(log_path(dir.path(), session), &log).unwrap();
+        assert_eq!(quiet_head(dir.path(), session).unwrap(), Seq(8));
     }
 }
