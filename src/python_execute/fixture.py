@@ -17,7 +17,8 @@ root = Path(sys.argv[2])
 names = ["echo", "fail", "write", "crash", "change", "change_silent"]
 names += [f"tool_{i:03}" for i in range(180)]
 if tag == "native":
-    names = ["python_execution_context", "artifact_store", "artifact_update", "attention_get", "attention_set"]
+    names = ["python_execution_context", "artifact_store", "artifact_update", "attention_get", "attention_set",
+             "orient", "plugin_call"]
 generation = 0
 aba_phase = None
 for line in sys.stdin:
@@ -128,6 +129,23 @@ for line in sys.stdin:
                 else:
                     said[channel] = structured["reminder"]["brief"]
                     ledger.write_text(json.dumps(said))
+            result = {"content": [{"type": "text", "text": json.dumps(structured)}],
+                      "structuredContent": structured, "isError": False}
+            print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+            continue
+        if name in ("orient", "plugin_call"):
+            # Plugins as bbt-mux shapes them: objects in orient, one call door.
+            text = {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}
+            query = {"type": "object", "properties": {"query": {"type": "string"}, "params": {"type": "array"}},
+                     "required": ["query"]}
+            if name == "orient":
+                structured = {"plugins": [{"name": "my-logs", "methods": [
+                    {"name": "echo", "description": "Echo the arguments", "inputSchema": text, "read": False},
+                    {"name": "sql", "description": "Query the log", "inputSchema": query, "read": True}]}]}
+            elif args["method"] == "sql":
+                structured = {"result": {"rows": [{"plugin": args["plugin"], **args["arguments"]}]}}
+            else:
+                structured = {"result": {"method": args["method"], "args": args["arguments"]}}
             result = {"content": [{"type": "text", "text": json.dumps(structured)}],
                       "structuredContent": structured, "isError": False}
             print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)

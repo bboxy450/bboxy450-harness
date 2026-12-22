@@ -659,6 +659,49 @@ emit({'echoed': echoed.arguments, 'same': same.arguments.op_id, 'failed': failed
     rig.close().await;
 }
 
+// keeps: a plugin is one Python object whose methods are what it registered;
+// `sql` is a method by convention and returns rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugins_are_objects_with_methods_and_sql_by_convention() {
+    let rig = Rig::start_managed(true).await;
+    let value = rig
+        .run(
+            r#"
+found = Plugins("native")
+logs = found.my_logs
+rows = logs.sql("select 1 where kind = ?", "tool_call")
+echoed = logs.echo(text="hi")
+try:
+    logs.absent()
+except AttributeError as error:
+    absent = str(error)
+try:
+    found.nowhere
+except AttributeError as error:
+    nowhere = str(error)
+emit({"names": dir(found), "same": found["my-logs"] is logs, "methods": dir(logs),
+      "rows": rows, "first": rows[0].query, "echoed": echoed, "absent": absent,
+      "nowhere": nowhere, "doc": logs.sql.__doc__})
+"#,
+        )
+        .await;
+    assert_eq!(value["status"], "completed", "{value}");
+    let out = &value["emitted"][0];
+    assert_eq!(out["names"], json!(["my_logs"]));
+    assert_eq!(out["same"], true);
+    assert_eq!(out["methods"], json!(["echo", "sql"]));
+    assert_eq!(
+        out["rows"],
+        json!([{"plugin":"my-logs","query":"select 1 where kind = ?","params":["tool_call"]}])
+    );
+    assert_eq!(out["first"], "select 1 where kind = ?");
+    assert_eq!(out["echoed"], json!({"method":"echo","args":{"text":"hi"}}));
+    assert!(out["absent"].as_str().unwrap().contains("it has: echo, sql"));
+    assert!(out["nowhere"].as_str().unwrap().contains("enabled: my-logs"));
+    assert!(out["doc"].as_str().unwrap().starts_with("sql(query: str"));
+    rig.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lost_outer_output_duplicate_and_restart_never_replay_successful_write() {
     let rig = Rig::start().await;

@@ -2724,8 +2724,101 @@ class Servitor:
         }))
 
 
+class Plugin:
+    """One plugin as an object. Its methods are the functions it registered.
+
+        plugins.gitkb.create_next(family="tasks", title="Fix wakes")
+        plugins.logs.sql("select kind, count(*) from events where at > ?", since)
+
+    `dir(plugin)` names the methods and `help(plugin.method)` gives a signature.
+    `sql` is a convention, not a host feature: a plugin has it when it has
+    something to query. The text reaches the plugin unchanged and what it means
+    is the plugin's own business; rows come back as objects.
+    """
+    def __init__(self, entry, server):
+        self._name, self._server = entry["name"], server
+        self._methods = {method["name"]: method for method in entry.get("methods") or []}
+
+    def __repr__(self):
+        return f"<plugin {self._name}: {', '.join(sorted(self._methods)) or 'no methods'}>"
+
+    def __dir__(self):
+        return sorted(self._methods)
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        if name not in self._methods:
+            raise AttributeError(f"plugin {self._name} has no method {name!r}; "
+                                 f"it has: {', '.join(sorted(self._methods)) or 'none'}")
+        method = self._methods[name]
+
+        def function(*arguments, _op_id=None, _timeout_ms=None, **fields):
+            if name == "sql" and arguments and isinstance(arguments[0], str):
+                fields = {"query": arguments[0], **({"params": list(arguments[1:])} if arguments[1:] else {}),
+                          **fields}
+            elif len(arguments) == 1 and isinstance(arguments[0], dict) and not fields:
+                fields = arguments[0]
+            elif arguments:
+                raise TypeError(f"{self._name}.{name} takes keywords or one dict of arguments")
+            data = mcp._call_sync(self._server, "plugin_call",
+                                  {"plugin": self._name, "method": name, "arguments": fields},
+                                  _op_id, _timeout_ms).data
+            result = data.get("result") if isinstance(data, dict) and "result" in data else data
+            if name == "sql":
+                rows = result.get("rows") if isinstance(result, dict) and "rows" in result else result
+                return Rows(_objects(rows if isinstance(rows, list) else [rows]))
+            return _ready(result)
+        function.__name__ = function.__qualname__ = name
+        function.__doc__ = (_signature({"name": name, "inputSchema": method.get("inputSchema")})
+                            + "\n\n" + method.get("description", ""))
+        return function
+
+
+class Plugins:
+    """Every enabled plugin of this seat as an object: `plugins.<name>.<method>(...)`.
+
+    `dir(plugins)` names them. A name with a dash is also `plugins["my-name"]`.
+    Plugins add nothing to the MCP tool catalogue; this is where they live.
+    """
+    def __init__(self, server="bboxy"):
+        self._server, self._found = server, None
+
+    def _all(self):
+        """The plugins `orient` lists for this seat, read once per run."""
+        if self._found is None:
+            data = mcp._call_sync(self._server, "orient", {}).data
+            listed = data.get("plugins") if isinstance(data, dict) else None
+            self._found = {entry["name"]: Plugin(entry, self._server) for entry in listed or []}
+        return self._found
+
+    def __repr__(self):
+        return f"<plugins: {', '.join(sorted(self._all())) or 'none enabled'}>"
+
+    def __dir__(self):
+        return sorted(name.replace("-", "_") for name in self._all())
+
+    def __iter__(self):
+        return iter(sorted(self._all()))
+
+    def __getitem__(self, name):
+        found = self._all()
+        if name not in found:
+            raise KeyError(f"no enabled plugin {name!r}; enabled: {', '.join(sorted(found)) or 'none'}")
+        return found[name]
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        for known, plugin in self._all().items():
+            if name in (known, known.replace("-", "_")):
+                return plugin
+        raise AttributeError(f"no enabled plugin {name!r}; enabled: {', '.join(sorted(self._all())) or 'none'}")
+
+
 mcp = MCP()
 tools = mcp
+plugins = Plugins()
 # The host's own tools are plain functions: `await bboxy.orient()`.
 bboxy = Server("bboxy")
 commands = Commands()
