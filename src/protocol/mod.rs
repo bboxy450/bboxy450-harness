@@ -334,8 +334,20 @@ pub enum Op {
         #[serde(default)]
         on: bool,
     },
+    /// Continue this session on `profile`. A host that forks (`Host::fork`) starts a new
+    /// session there from this one's history; the engine alone changes its model in place
+    /// and ignores the rest.
     SetProfile {
         profile: String,
+        /// Fork after this seq instead of at the head.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<Seq>,
+        /// A turn to start on the new session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<Vec<InputBlock>>,
+        /// Leave this session open: a fork beside it, not a move.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep: bool,
     },
     /// A selection from a specific negotiated child and complete option revision.
     SetAgentConfig {

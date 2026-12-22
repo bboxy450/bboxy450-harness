@@ -22,6 +22,44 @@ struct State {
     loaded: Option<Loaded>,
     failed_open: bool,
 }
+/// Where a session continues (`Host::fork`), as `Op::SetProfile` carries it.
+#[derive(Clone, Debug)]
+pub struct Fork {
+    pub profile: String,
+    /// Fork after this seq; the head when None.
+    pub at: Option<crate::protocol::Seq>,
+    /// A turn to start on the new session.
+    pub prompt: Option<Vec<crate::protocol::InputBlock>>,
+    /// Leave the old session open.
+    pub keep: bool,
+}
+impl Fork {
+    /// A plain move to `profile` at the head.
+    pub fn to(profile: String) -> Self {
+        Fork {
+            profile,
+            at: None,
+            prompt: None,
+            keep: false,
+        }
+    }
+    pub fn from_op(op: Op) -> Option<Self> {
+        match op {
+            Op::SetProfile {
+                profile,
+                at,
+                prompt,
+                keep,
+            } => Some(Fork {
+                profile,
+                at,
+                prompt,
+                keep,
+            }),
+            _ => None,
+        }
+    }
+}
 pub struct Host {
     config: Config,
     sessions: std::sync::Mutex<std::collections::BTreeMap<SessionId, Arc<Mutex<State>>>>,
@@ -235,6 +273,13 @@ impl Host {
     /// agent process stops). The new session's log starts with the whole conversation;
     /// a fresh ACP agent receives it as a handoff with its first prompt.
     pub async fn switch(&self, from: &InProc, profile: String) -> Result<InProc, Refused> {
+        self.fork(from, Fork::to(profile)).await
+    }
+    /// Fork `from` into a new session on another profile: its history up to `at` (the
+    /// head when None), then `prompt` as that session's next turn. Unless `keep`, the old
+    /// session closes. A profile switch, a plugin's rerun on another backend and "fork
+    /// this session" are all this call.
+    pub async fn fork(&self, from: &InProc, fork: Fork) -> Result<InProc, Refused> {
         let hello = from.hello();
         let session = SessionId::new();
         let (gateway, _) = self
@@ -244,17 +289,30 @@ impl Host {
                 op_id: OpId::new(),
                 op: Op::StartSession {
                     cwd: hello.meta.cwd.clone(),
-                    profile: Some(profile),
-                    fork: Some((hello.meta.session, hello.head)),
+                    profile: Some(fork.profile),
+                    fork: Some((hello.meta.session, fork.at.unwrap_or(hello.head))),
                 },
             })
             .await?;
-        let _ = from.for_face("host.profile_switch").send(OpEnvelope {
-            v: PROTOCOL,
-            session: hello.meta.session,
-            op_id: OpId::new(),
-            op: Op::Close,
-        });
+        if !fork.keep {
+            let _ = from.for_face("host.profile_switch").send(OpEnvelope {
+                v: PROTOCOL,
+                session: hello.meta.session,
+                op_id: OpId::new(),
+                op: Op::Close,
+            });
+        }
+        if let Some(blocks) = fork.prompt {
+            gateway.send(OpEnvelope {
+                v: PROTOCOL,
+                session,
+                op_id: OpId::new(),
+                op: Op::UserTurn {
+                    blocks,
+                    mode: crate::protocol::TurnMode::Queue,
+                },
+            })?;
+        }
         Ok(gateway)
     }
     /// A live, read-only session over another harness's native log (Claude Code, Codex),

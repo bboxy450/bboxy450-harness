@@ -23,7 +23,9 @@
 //!
 //! Both seat kinds ask through [`consult`]. A model seat reruns the round on the fallback's
 //! model; an ACP agent seat replaces its agent with the fallback's, handing it the
-//! conversation, and resends the turn. An ACP seat has no one-shot channel to its agent, so
+//! conversation, and resends the turn. When an agent seat's fallback is a model profile,
+//! which is another backend, the turn ends and the seat asks its host to fork the session
+//! from before that turn onto the profile and run the prompt there (`Host::fork`). An ACP seat has no one-shot channel to its agent, so
 //! its judge is the plain model profile the grant names (`judge: <profile>`); without one a
 //! judge request is answered null, and imsorrydave then goes by its phrase heuristic alone.
 //!
@@ -171,13 +173,10 @@ impl Turn {
             .map_err(|e| e.message)?;
         Ok((provider, profile.model))
     }
-    /// An ACP agent profile, for an agent seat to move to.
-    pub async fn agent(&self, name: &str) -> Result<crate::provider::profile::Profile, String> {
-        let profile = read_profile(&self.profiles, name).await?;
-        if !profile.is_acp_agent() {
-            return Err(format!("profile {name} is a model, not an ACP agent"));
-        }
-        Ok(profile)
+    /// A fallback profile, for an agent seat to move to: another agent takes over in
+    /// place, a model profile is another backend and takes the session as a fork.
+    pub async fn fallback(&self, name: &str) -> Result<crate::provider::profile::Profile, String> {
+        read_profile(&self.profiles, name).await
     }
 }
 

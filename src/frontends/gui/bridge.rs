@@ -691,7 +691,7 @@ impl Bridge {
     pub fn switch_profile(&self, profile: String) -> Result<(), &'static str> {
         if matches!(self.state.gateway, Some(ViewGateway::Unix(_))) {
             return self
-                .send(Op::SetProfile { profile })
+                .send(Op::SetProfile { profile, at: None, prompt: None, keep: false })
                 .map(|_| ())
                 .map_err(|_| "profile switch not admitted");
         }
@@ -811,15 +811,15 @@ impl Bridge {
                     loop {
                         tokio::select! {
                             _ = consume(Source::InProc(gateway.clone()), None, mailbox.clone(), detach.clone()) => break,
-                            Some(profile) = async {
+                            Some(fork) = async {
                                 tokio::select! {
-                                    profile = switches.recv() => profile,
+                                    profile = switches.recv() => profile.map(crate::gateway::Fork::to),
                                     request = remote_switches.recv() => request.and_then(|request| {
                                         if request.env.session != gateway.session() { return None; }
-                                        match request.env.op { Op::SetProfile { profile } => Some(profile), _ => None }
+                                        crate::gateway::Fork::from_op(request.env.op)
                                     }),
                                 }
-                            } => match host.switch(&gateway, profile.clone()).await {
+                            } => match host.fork(&gateway, fork.clone()).await {
                                 Ok(next) => {
                                     let next = next.with_profile_switch(remote_tx.clone());
                                     match crate::frontends::seat::bind_session(&root, next.clone(), false).await {
@@ -837,7 +837,7 @@ impl Bridge {
                                     gateway = next;
                                 }
                                 Err(error) => mailbox.publish(FrameState {
-                                    error: Some(format!("Could not switch to {profile}: {}", refusal_text(&error))),
+                                    error: Some(format!("Could not switch to {}: {}", fork.profile, refusal_text(&error))),
                                     ..Default::default()
                                 }),
                             },
@@ -2476,7 +2476,7 @@ mod gui_polish_tests {
         let control = tokio::spawn(async move {
             let request = requests.recv().await.unwrap();
             assert_eq!(request.env.session, gateway.session());
-            let Op::SetProfile { profile } = request.env.op else {
+            let Op::SetProfile { profile, .. } = request.env.op else {
                 panic!("admitted switch")
             };
             assert_eq!(profile, "beta");

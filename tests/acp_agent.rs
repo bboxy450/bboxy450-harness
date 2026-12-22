@@ -1107,6 +1107,85 @@ async fn switching_profiles_forks_the_session_and_hands_the_conversation_to_the_
     );
 }
 
+/// The fallback chain crosses backends: the first agent declines, the second agent (taken
+/// over in place) declines too, and the third fallback is a model profile, so the host forks
+/// the session from before the turn onto it and the same prompt runs there.
+#[tokio::test]
+async fn a_refusal_falls_back_from_agent_to_agent_to_a_model_profile_by_forking() {
+    let temp = tempfile::tempdir().unwrap();
+    let delta = serde_json::json!({"choices":[{"index":0,"delta":{"content":"A limerick from the backup model."},"finish_reason":null}]});
+    let body = format!("data: {delta}\n\ndata: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n");
+    let server = sse_server::Server::start(vec![sse_server::ok(body.into_bytes())]).await;
+    let profiles = temp.path().join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/acp-agent/fake_agent.py");
+    std::fs::write(
+        profiles.join("second.md"),
+        format!("---\nname: second\nprovider: acp-agent\nagent:\n  command: [python3, -I, {}, decline]\n---\n", script.display()),
+    )
+    .unwrap();
+    std::fs::write(
+        profiles.join("backup.md"),
+        format!("---\nname: backup\nmodel: backup-model\nendpoint: {}\napi_key: test\nretry_deadline: 5\n---\n", server.endpoint),
+    )
+    .unwrap();
+    let extra = "plugins:\n  imsorrydave:\n    fallbacks: [second, backup]\n";
+    let f = fake_in(temp, "decline", Unattended::Deny, None, None, extra).await;
+    // The test is the host's front: it owns the session's forks, as a seat or the GUI does.
+    let (gateway, mut forks) = f.gateway.clone().owning_forks();
+    let mut sub = subscribe(&gateway, false);
+    gateway
+        .send(support::prompt(&gateway, "write the limerick"))
+        .unwrap();
+    until_end(&mut sub).await;
+    drop(sub);
+    let fork = tokio::time::timeout(Duration::from_secs(10), forks.recv())
+        .await
+        .expect("the seat asks its host to fork")
+        .unwrap();
+    assert_eq!(fork.profile, "backup");
+    assert!(fork.at.is_some() && fork.prompt.is_some() && !fork.keep);
+    let forked = f.host.fork(&gateway, fork).await.unwrap();
+    let mut sub = subscribe(&forked, false);
+    loop {
+        let e = next(&mut sub).await;
+        if matches!(&e.event, Event::ItemCompleted { body: Item::AgentMessage { markdown }, .. } if markdown.contains("from the backup model"))
+        {
+            break;
+        }
+    }
+    until_end(&mut sub).await;
+    let child = forked.session();
+    forked.send(support::op(&forked, Op::Close)).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), f.host.join())
+        .await
+        .unwrap()
+        .unwrap();
+    let read = |s: SessionId| -> Vec<Envelope> {
+        std::fs::read_to_string(f.temp.path().join("sessions").join(format!("{s}.jsonl")))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    };
+    let (old, new) = (read(f.session), read(child));
+    // The parent: both agents declined, each marked refused; one ending; then it closed.
+    assert_eq!(refused(&old).len(), 2, "{:?}", completed(&old));
+    assert!(old.iter().any(
+        |e| matches!(&e.event, Event::ProfileChanged { profile, .. } if profile == "second")
+    ));
+    assert_eq!(ended(&old).len(), 1);
+    assert!(matches!(old.last().map(|e| &e.event), Some(Event::SessionClosed)));
+    // The child: on the model profile, forked from before the turn, with the turn rerun.
+    assert!(matches!(&new[0].event, Event::SessionStarted { meta } if meta.profile.as_deref() == Some("backup") && meta.fork.is_some()));
+    assert!(refused(&new).is_empty(), "no declined reply reaches the fork");
+    let items = completed(&new);
+    assert!(items.iter().any(|(_, b)| matches!(b, Item::UserMessage { blocks } if matches!(&blocks[..], [InputBlock::Text { text }] if text == "write the limerick"))));
+    assert!(items.iter().any(|(_, b)| matches!(b, Item::AgentMessage { markdown } if markdown == "A limerick from the backup model.")));
+    assert_eq!(ended(&new).len(), 1);
+}
+
 /// What one conversion of a stored session costs, in milliseconds.
 #[derive(Debug, serde::Serialize)]
 struct Conversion {

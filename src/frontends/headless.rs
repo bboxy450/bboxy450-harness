@@ -676,8 +676,9 @@ async fn run_cli(
             // Admission was fenced against the gateway that received the op.
             // Never retarget a queued old-session request after a fork.
             if request.env.session != session { continue; }
-            let Op::SetProfile { profile: name } = request.env.op else { continue; };
-            match host.switch(&gateway, name.clone()).await {
+            let Some(fork) = crate::gateway::Fork::from_op(request.env.op) else { continue; };
+            let name = fork.profile.clone();
+            match host.fork(&gateway, fork).await {
                 Ok(next) => {
                     socket.retire().await.map_err(|_| "socket retirement failed")?;
                     if let Some(old) = alias.take() { old.retire().await.map_err(|_| "seat socket retirement failed")?; }
@@ -747,7 +748,7 @@ async fn run_cli(
                     if running {
                         "finish or /interrupt the turn before switching\n".to_owned()
                     } else {
-                        match gateway.send(op(session, Op::SetProfile { profile: name.to_owned() })) {
+                        match gateway.send(op(session, Op::SetProfile { profile: name.to_owned(), at: None, prompt: None, keep: false })) {
                             Ok(_) => continue,
                             Err(error) => format!("could not switch to {name}: {error:?}\n"),
                         }

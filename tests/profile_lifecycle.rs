@@ -17,8 +17,7 @@ async fn close_cancels_and_joins_idle_profile_key_command() {
     let change = support::op(
         &s.gateway,
         Op::SetProfile {
-            profile: "slow".into(),
-        },
+            profile: "slow".into(), at: None, prompt: None, keep: false },
     );
     s.gateway.send(change.clone()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -82,8 +81,7 @@ async fn profile_resolution_applies_once_and_never_fetches_a_model() {
     let op = support::op(
         &s.gateway,
         Op::SetProfile {
-            profile: "next".into(),
-        },
+            profile: "next".into(), at: None, prompt: None, keep: false },
     );
     s.gateway.send(op.clone()).unwrap();
     loop {

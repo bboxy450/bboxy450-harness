@@ -908,7 +908,7 @@ impl SessionActor {
                     }
                 }
             }
-            Op::SetProfile { profile } => self.set_profile(profile, id).await?,
+            Op::SetProfile { profile, .. } => self.set_profile(profile, id).await?,
             Op::Compact => self.queue.push_back(Queued::Compact(id)),
             _ => {
                 self.reject(
@@ -2440,8 +2440,7 @@ mod trial_launch_tests {
             .unwrap();
         for op in [
             Op::SetProfile {
-                profile: "operator".into(),
-            },
+                profile: "operator".into(), at: None, prompt: None, keep: false },
             Op::Compact,
             Op::UserTurn {
                 blocks: vec![InputBlock::Text {

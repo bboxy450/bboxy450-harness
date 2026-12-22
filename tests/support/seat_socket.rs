@@ -579,8 +579,7 @@ fn lifecycle(gui: bool) {
                 session: first.meta.session,
                 op_id: OpId::new(),
                 op: Op::SetProfile {
-                    profile: "other".into(),
-                },
+                    profile: "other".into(), at: None, prompt: None, keep: false },
             }))
             .unwrap();
     }

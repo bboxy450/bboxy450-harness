@@ -1349,9 +1349,21 @@
      }
     },
     "set_profile": {
+     "at": {
+      "required": false,
+      "type": "uint64|null"
+     },
+     "keep": {
+      "required": false,
+      "type": "boolean"
+     },
      "profile": {
       "required": true,
       "type": "string"
+     },
+     "prompt": {
+      "required": false,
+      "type": "[InputBlock]|null"
      }
     },
     "start_session": {

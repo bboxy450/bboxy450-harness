@@ -19,7 +19,7 @@ use std::{
 use tokio::sync::{Notify, mpsc};
 pub mod host;
 pub mod unix;
-pub use host::Host;
+pub use host::{Fork, Host};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Ack {
     pub op_id: OpId,
@@ -282,6 +282,9 @@ pub(crate) struct Hub {
     subs: ArcSwap<Vec<Weak<Subscriber>>>,
     pub redactor: Set,
     pending: std::sync::Mutex<BTreeMap<ItemId, (Instant, Vec<Delta>)>>,
+    /// The host lane that forks this session, once a host owns it: the session's own
+    /// actor asks through it too (a plugin's rerun on another backend).
+    forks: std::sync::Mutex<Option<mpsc::Sender<Admitted>>>,
 }
 impl Hub {
     pub fn new(meta: SessionMeta, epoch: Epoch, events: &[Envelope], redactor: Set) -> Self {
@@ -306,6 +309,7 @@ impl Hub {
             subs: ArcSwap::from_pointee(vec![]),
             redactor,
             pending: std::sync::Mutex::new(BTreeMap::new()),
+            forks: Default::default(),
         }
     }
     fn reduce(p: &mut Projection, e: &Envelope) {
@@ -471,6 +475,17 @@ pub struct InProc {
     notices: Option<mpsc::Sender<crate::engine::Internal>>,
     profile_switch: Option<mpsc::Sender<Admitted>>,
 }
+/// The fork requests of a session whose forks a front owns (`InProc::owning_forks`).
+pub struct ForkRequests(mpsc::Receiver<Admitted>);
+impl ForkRequests {
+    pub async fn recv(&mut self) -> Option<Fork> {
+        loop {
+            if let Some(fork) = Fork::from_op(self.0.recv().await?.env.op) {
+                return Some(fork);
+            }
+        }
+    }
+}
 impl InProc {
     /// Replay-only fixture publisher, without an actor or filesystem. Production
     /// admission always uses Host; this source exists only in unattended tests.
@@ -484,9 +499,42 @@ impl InProc {
     }
     /// Seat hosts own profile forks. Keep the normal admission deduplication and
     /// bounded lane, while handing the admitted operation to that owner.
+    /// Own this session's forks: every request, from a client's `SetProfile` or from the
+    /// session's own actor, arrives on the returned stream, to be answered with `Host::fork`.
+    pub fn owning_forks(self) -> (Self, ForkRequests) {
+        let (tx, rx) = mpsc::channel(64);
+        (self.with_profile_switch(tx), ForkRequests(rx))
+    }
     pub(crate) fn with_profile_switch(mut self, tx: mpsc::Sender<Admitted>) -> Self {
+        *self.hub.forks.lock().unwrap() = Some(tx.clone());
         self.profile_switch = Some(tx);
         self
+    }
+    /// Whether a host owns this session's forks.
+    pub(crate) fn can_fork(&self) -> bool {
+        self.hub.forks.lock().unwrap().is_some()
+    }
+    /// Ask the host that owns this session to fork it. False when no host forks here
+    /// (a bare session, a full lane): the caller says so instead of waiting.
+    pub(crate) fn ask_fork(&self, fork: Fork) -> bool {
+        let Some(lane) = self.hub.forks.lock().unwrap().clone() else {
+            return false;
+        };
+        lane.try_send(Admitted {
+            env: OpEnvelope {
+                v: PROTOCOL,
+                session: self.session(),
+                op_id: OpId::new(),
+                op: Op::SetProfile {
+                    profile: fork.profile,
+                    at: fork.at,
+                    prompt: fork.prompt,
+                    keep: fork.keep,
+                },
+            },
+            face: self.face,
+        })
+        .is_ok()
     }
     pub(crate) fn profile_switch_sender(&self) -> Option<mpsc::Sender<Admitted>> {
         self.profile_switch.clone()

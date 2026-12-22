@@ -696,8 +696,7 @@ async fn idle_profile_switch_dispatches_anthropic() {
         .send(support::op(
             &session.gateway,
             Op::SetProfile {
-                profile: "native".into(),
-            },
+                profile: "native".into(), at: None, prompt: None, keep: false },
         ))
         .unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {

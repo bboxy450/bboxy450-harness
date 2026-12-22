@@ -303,6 +303,8 @@ pub struct AcpAgentActor {
     last_request: String,
     /// The profile's plugins (`crate::plugin`), asked when a turn ends in text.
     plugins: Option<Arc<crate::plugin::Turn>>,
+    /// A plugin's rerun on another backend, asked of the host once the turn has ended.
+    fork_after: Option<crate::gateway::Fork>,
     /// The profile this seat's agent comes from: a plugin rerun moves it to a fallback.
     profile: String,
     /// Profiles this turn has run on, the first being where it started.
@@ -440,6 +442,7 @@ impl AcpAgentActor {
         let mut actor = Self {
             profile: config.meta.profile.clone().unwrap_or_default(),
             plugins,
+            fork_after: None,
             tried: Vec::new(),
             launch_context: config.redactor.scrub(&launch.append_system_prompt),
             mcp_servers,
@@ -1785,7 +1788,15 @@ impl AcpAgentActor {
             self.handoff = handoff(&self.store.events);
         }
         self.publish(Event::Status { phase: Phase::Idle }, None)
-            .await
+            .await?;
+        if let Some(fork) = self.fork_after.take() {
+            let profile = fork.profile.clone();
+            if !self.gateway.ask_fork(fork) {
+                let text = format!("Could not ask the host to continue on {profile}");
+                self.notice(Level::Warn, text).await?;
+            }
+        }
+        Ok(())
     }
     /// Ask the profile's plugins about a turn the agent ended in text (`hard`: with ACP
     /// `stopReason: refusal`). On a retry the host admits, the reply is marked refused, the
@@ -1829,8 +1840,15 @@ impl AcpAgentActor {
         let Some((profile, notice)) = verdict.retry else {
             return Ok(false);
         };
-        let next = match plugins.agent(&profile).await {
-            Ok(next) => next,
+        let next = match plugins.fallback(&profile).await {
+            Ok(next) if next.is_acp_agent() || self.gateway.can_fork() => next,
+            Ok(_) => {
+                let text = format!(
+                    "Fallback {profile} is a model profile, and nothing here can fork this agent session onto it"
+                );
+                self.notice(Level::Warn, text).await?;
+                return Ok(false);
+            }
             Err(error) => {
                 let text = format!("Fallback {profile} unavailable: {error}");
                 self.notice(Level::Warn, text).await?;
@@ -1857,14 +1875,29 @@ impl AcpAgentActor {
         }
         self.notice(Level::Info, notice).await?;
         self.tried.push(profile.clone());
-        // The new agent starts empty: hand it what came before this turn, then the turn.
-        self.kill();
         let started = self
             .store
             .events
             .iter()
-            .rposition(|e| matches!(e.event, Event::TurnStarted { turn: t, .. } if t == turn))
+            .position(|e| {
+                matches!(e.event, Event::TurnQueued { turn: t } | Event::TurnStarted { turn: t, .. } if t == turn)
+            })
             .unwrap_or(self.store.events.len());
+        if !next.is_acp_agent() {
+            // Another backend: this turn ends here, and the host forks the session from
+            // before it onto the fallback, where the same prompt runs again.
+            let at = self.store.events[..started].last().and_then(|e| e.seq);
+            let prompt = self.running.as_ref().map(|r| r.blocks.clone());
+            self.fork_after = Some(crate::gateway::Fork {
+                profile,
+                at,
+                prompt,
+                keep: false,
+            });
+            return Ok(false);
+        }
+        // The new agent starts empty: hand it what came before this turn, then the turn.
+        self.kill();
         self.handoff = handoff(&self.store.events[..started]);
         self.spec = next.agent.clone().unwrap_or_default();
         self.model = Some(next.model.clone()).filter(|m| !m.is_empty());

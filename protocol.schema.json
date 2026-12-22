@@ -2454,9 +2454,33 @@
           "type": "object"
         },
         {
+          "description": "Continue this session on `profile`. A host that forks (`Host::fork`) starts a new\nsession there from this one's history; the engine alone changes its model in place\nand ignores the rest.",
           "properties": {
+            "at": {
+              "description": "Fork after this seq instead of at the head.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "keep": {
+              "description": "Leave this session open: a fork beside it, not a move.",
+              "type": "boolean"
+            },
             "profile": {
               "type": "string"
+            },
+            "prompt": {
+              "description": "A turn to start on the new session.",
+              "items": {
+                "$ref": "#/$defs/InputBlock"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
             },
             "type": {
               "const": "set_profile",
