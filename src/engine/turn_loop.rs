@@ -914,7 +914,6 @@ impl TurnRunner {
     /// the host admits (a listed, untried fallback), the reply is marked refused, so history
     /// drops it, and the next round runs on that profile. `Ok(true)` means it started.
     async fn rerun_elsewhere(&mut self, finish: &Finish) -> Result<bool, String> {
-        use crate::plugin::{Action, Cartridge, MAX_EXCHANGES};
         let Some(plugins) = self.ctx.plugins.clone() else {
             return Ok(false);
         };
@@ -930,120 +929,49 @@ impl TurnRunner {
         } else {
             "stop"
         };
-        for (name, grant) in &plugins.grants {
-            let started = crate::plugin::wasm(plugins.root.as_deref(), name)
-                .ok_or_else(|| format!("plugin {name} not found"))
-                .and_then(|wasm| Cartridge::new(&wasm, &["turn"]));
-            let mut cart = match started {
-                Ok(cart) => cart,
-                Err(error) => {
-                    self.notice(Level::Warn, format!("Plugin {name} skipped: {error}"))
-                        .await;
-                    continue;
-                }
-            };
-            let mut message = json!({
-                "event": "turn_end", "finish": finish, "reply": reply,
-                "profile": self.tried.last(), "fallbacks": grant.fallbacks, "tried": self.tried,
-            });
-            for _ in 0..MAX_EXCHANGES {
-                let action = match cart.exchange("turn", message.to_string().as_bytes()) {
-                    Ok(out) => out.last().map_or(Action::Pass, |b| Action::parse(b)),
-                    Err(error) => {
-                        self.notice(Level::Warn, format!("Plugin {name} stopped: {error}"))
-                            .await;
-                        break;
-                    }
-                };
-                match action {
-                    Action::Pass => break,
-                    Action::Notice { warn, text } => {
-                        let level = if warn { Level::Warn } else { Level::Info };
-                        self.notice(level, text).await;
-                        break;
-                    }
-                    Action::Judge(prompt) => {
-                        let answer = self.judge(prompt).await;
-                        message = json!({"event": "judged", "answer": answer});
-                    }
-                    Action::Retry { profile, notice } => {
-                        if !crate::plugin::admit(&profile, grant, &self.tried) {
-                            self.notice(
-                                Level::Warn,
-                                format!("Plugin {name} asked to rerun on {profile}, which is not a listed, untried fallback; refused"),
-                            )
-                            .await;
-                            break;
-                        }
-                        self.tried.push(profile.clone());
-                        let (provider, model) = match (plugins.fallback)(profile.clone()).await {
-                            Ok(found) => found,
-                            Err(error) => {
-                                self.notice(
-                                    Level::Warn,
-                                    format!(
-                                        "Plugin {name}: fallback {profile} unavailable: {error}"
-                                    ),
-                                )
-                                .await;
-                                break;
-                            }
-                        };
-                        let refused = ItemStatus::Failed {
-                            reason: format!(
-                                "{} declined; rerun on {profile}",
-                                self.tried[self.tried.len() - 2]
-                            ),
-                            code: Some(crate::plugin::REFUSED.into()),
-                        };
-                        for id in [self.text.take(), self.reasoning.take()]
-                            .into_iter()
-                            .flatten()
-                        {
-                            self.completed(id, refused.clone()).await;
-                        }
-                        self.notice(Level::Info, notice).await;
-                        self.ctx.provider = provider;
-                        self.ctx.model = model;
-                        self.group.reap().await;
-                        self.next_round().await?;
-                        return Ok(true);
-                    }
-                }
-            }
-        }
-        Ok(false)
-    }
-    /// One tool-less request to the serving model with `prompt` alone. None if it failed.
-    async fn judge(&self, prompt: String) -> Option<String> {
-        let req = ModelRequest {
-            model: self.ctx.model.clone(),
-            messages: vec![json!({"role": "user", "content": prompt})],
-            tools: vec![],
-            tool_choice: ToolChoice::None,
-            max_tokens: Some(1024),
-            stable_prefix: 0,
-        };
+        let (provider, model) = (self.ctx.provider.clone(), self.ctx.model.clone());
         let cancel = self.group.cancel.child_token();
-        let mut stream = self.ctx.provider.stream(req, cancel.clone());
-        let read = async {
-            let mut text = String::new();
-            while let Some(event) = stream.next().await {
-                match event {
-                    ModelEvent::Text(t) => text.push_str(&t),
-                    ModelEvent::Finish(_) => return Some(text),
-                    ModelEvent::Failed(_) => return None,
-                    _ => {}
-                }
+        let judge = move |_: Option<String>, prompt: String| {
+            let (provider, model, cancel) = (provider.clone(), model.clone(), cancel.clone());
+            Box::pin(crate::plugin::judge(provider, model, prompt, cancel))
+                as std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>
+        };
+        let verdict = crate::plugin::consult(&plugins, finish, &reply, &self.tried, &judge).await;
+        for (warn, text) in verdict.notices {
+            self.notice(if warn { Level::Warn } else { Level::Info }, text)
+                .await;
+        }
+        let Some((profile, notice)) = verdict.retry else {
+            return Ok(false);
+        };
+        let (provider, model) = match plugins.model(&profile).await {
+            Ok(found) => found,
+            Err(error) => {
+                self.notice(
+                    Level::Warn,
+                    format!("Fallback {profile} unavailable: {error}"),
+                )
+                .await;
+                return Ok(false);
             }
-            None
         };
-        let answer = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => None,
-            answer = tokio::time::timeout(std::time::Duration::from_secs(60), read) => answer.ok().flatten(),
+        let refused = ItemStatus::Failed {
+            reason: format!("{} declined; rerun on {profile}", self.tried[self.tried.len() - 1]),
+            code: Some(crate::plugin::REFUSED.into()),
         };
-        answer
+        self.tried.push(profile);
+        for id in [self.text.take(), self.reasoning.take()]
+            .into_iter()
+            .flatten()
+        {
+            self.completed(id, refused.clone()).await;
+        }
+        self.notice(Level::Info, notice).await;
+        self.ctx.provider = provider;
+        self.ctx.model = model;
+        self.group.reap().await;
+        self.next_round().await?;
+        Ok(true)
     }
     async fn notice(&mut self, level: Level, text: String) {
         let item = self.started(Item::Notice { level, text }, None, None).await;

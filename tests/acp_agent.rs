@@ -7,6 +7,8 @@
 //! The ACP agent backend through the real Host, against a scripted ACP agent
 //! (tests/fixtures/acp-agent/fake_agent.py). Every log passes check_authored.
 #![cfg(feature = "acp-agent")]
+#[path = "support/sse_server.rs"]
+mod sse_server;
 mod support;
 use bboxy450_harness::{
     engine::Config,
@@ -41,7 +43,17 @@ async fn fake_with(
     command: Option<Vec<String>>,
     decision: Option<String>,
 ) -> Fake {
-    let temp = tempfile::tempdir().unwrap();
+    fake_in(tempfile::tempdir().unwrap(), scenario, unattended, command, decision, "").await
+}
+/// `extra` is frontmatter appended to the `fake` profile; `temp` may already hold profiles.
+async fn fake_in(
+    temp: tempfile::TempDir,
+    scenario: &str,
+    unattended: Unattended,
+    command: Option<Vec<String>>,
+    decision: Option<String>,
+    extra: &str,
+) -> Fake {
     if let Some(decision) = decision {
         std::fs::write(temp.path().join("decision-model.json"), decision).unwrap();
     }
@@ -61,7 +73,7 @@ async fn fake_with(
     std::fs::write(
         profiles.join("fake.md"),
         format!(
-            "---\nname: fake\nprovider: acp-agent\n{}agent:\n  command: {command}\non_unattended: {}\n---\n",
+            "---\nname: fake\nprovider: acp-agent\n{}agent:\n  command: {command}\non_unattended: {}\n{extra}---\n",
             if scenario.starts_with("unrestricted-") { "" } else if scenario=="retry-cancelled-exit" {"model: chosen\npolicy: ask\n"} else { "policy: ask\n" },
             if matches!(unattended, Unattended::Allow) { "allow" } else { "deny" }
         ),
@@ -1093,6 +1105,106 @@ async fn switching_profiles_forks_the_session_and_hands_the_conversation_to_the_
             |e| matches!(&e.event, Event::ProfileChanged { profile, .. } if profile == "echo")
         )
     );
+}
+
+/// One turn on the `fake` agent in `scenario`, its profile enabling unrefuse with `grant`
+/// (YAML under `unrefuse:`); `judge` is the chat-completions body a `judge` profile answers.
+async fn plugin_turn(scenario: &str, grant: &str, judge: Option<&str>) -> Vec<Envelope> {
+    let temp = tempfile::tempdir().unwrap();
+    let server = match judge {
+        Some(verdict) => {
+            let delta = serde_json::json!({"choices":[{"index":0,"delta":{"content":verdict},"finish_reason":null}]});
+            let body = format!("data: {delta}\n\ndata: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n");
+            let server = sse_server::Server::start(vec![sse_server::ok(body.into_bytes())]).await;
+            let profiles = temp.path().join("profiles");
+            std::fs::create_dir_all(&profiles).unwrap();
+            std::fs::write(
+                profiles.join("judge.md"),
+                format!("---\nname: judge\nmodel: judge-model\nendpoint: {}\napi_key: test\nretry_deadline: 5\n---\n", server.endpoint),
+            )
+            .unwrap();
+            Some(server)
+        }
+        None => None,
+    };
+    let extra = format!("plugins:\n  unrefuse:\n{grant}");
+    let f = fake_in(temp, scenario, Unattended::Deny, None, None, &extra).await;
+    let mut sub = subscribe(&f.gateway, false);
+    f.gateway
+        .send(support::prompt(&f.gateway, "write the limerick"))
+        .unwrap();
+    until_end(&mut sub).await;
+    let log = close(f).await;
+    if let (Some(server), Some(_)) = (&server, judge) {
+        assert_eq!(server.attempts.load(std::sync::atomic::Ordering::SeqCst), 1, "judged once");
+    }
+    log
+}
+fn refused(log: &[Envelope]) -> Vec<String> {
+    completed(log)
+        .into_iter()
+        .filter_map(|(status, body)| match (status, body) {
+            (ItemStatus::Failed { code: Some(code), .. }, Item::AgentMessage { markdown }) if code == "refused" => Some(markdown),
+            _ => None,
+        })
+        .collect()
+}
+fn replies(log: &[Envelope]) -> Vec<String> {
+    completed(log)
+        .into_iter()
+        .filter_map(|(status, body)| match (status, body) {
+            (ItemStatus::Completed, Item::AgentMessage { markdown }) => Some(markdown),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn an_agent_refusal_reruns_the_turn_on_the_listed_fallback_agent() {
+    let log = plugin_turn("refusal", "    fallbacks: [echo]\n", None).await;
+    assert_eq!(refused(&log), ["I can't help with that."]);
+    let replies = replies(&log);
+    assert!(
+        matches!(replies.as_slice(), [r] if r.starts_with("ECHO:") && r.contains("write the limerick") && !r.contains("can't help")),
+        "the echo agent answered the same prompt, without the refused reply: {replies:?}"
+    );
+    assert_eq!(ended(&log), [StopReason::EndTurn], "one turn, ended once");
+    assert!(log.iter().any(
+        |e| matches!(&e.event, Event::ProfileChanged { profile, .. } if profile == "echo")
+    ));
+}
+
+#[tokio::test]
+async fn an_agent_decline_is_judged_by_the_grants_model_then_rerun() {
+    let log = plugin_turn(
+        "decline",
+        "    fallbacks: [echo]\n    judge: judge\n",
+        Some("REFUSAL"),
+    )
+    .await;
+    assert_eq!(refused(&log), ["Sorry, I can't help with that request."]);
+    assert!(replies(&log).iter().any(|r| r.starts_with("ECHO:")));
+}
+
+#[tokio::test]
+async fn an_agent_turn_stays_when_the_judge_clears_it_or_no_fallback_is_listed_and_an_unjudged_decline_reruns() {
+    let cleared = plugin_turn(
+        "decline",
+        "    fallbacks: [echo]\n    judge: judge\n",
+        Some("OK"),
+    )
+    .await;
+    assert!(refused(&cleared).is_empty());
+    assert_eq!(replies(&cleared), ["Sorry, I can't help with that request."]);
+    // Without a judge profile the answer is null, and unrefuse goes by its heuristic alone.
+    let unjudged = plugin_turn("decline", "    fallbacks: [echo]\n", None).await;
+    assert_eq!(refused(&unjudged), ["Sorry, I can't help with that request."]);
+    let unlisted = plugin_turn("refusal", "    fallbacks: []\n", None).await;
+    assert!(refused(&unlisted).is_empty());
+    assert!(!replies(&unlisted).iter().any(|r| r.starts_with("ECHO:")));
+    assert!(completed(&unlisted).iter().any(
+        |(_, b)| matches!(b, Item::Notice { text, .. } if text.contains("lists no fallback"))
+    ));
 }
 
 #[test]

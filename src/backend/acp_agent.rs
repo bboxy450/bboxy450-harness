@@ -301,6 +301,12 @@ pub struct AcpAgentActor {
     decided: mpsc::Sender<Internal>,
     /// The operator's latest request, the decision model's only context.
     last_request: String,
+    /// The profile's plugins (`crate::plugin`), asked when a turn ends in text.
+    plugins: Option<Arc<crate::plugin::Turn>>,
+    /// The profile this seat's agent comes from: a plugin rerun moves it to a fallback.
+    profile: String,
+    /// Profiles this turn has run on, the first being where it started.
+    tried: Vec<String>,
 }
 
 impl AcpAgentActor {
@@ -425,7 +431,16 @@ impl AcpAgentActor {
         .await?;
         let relay = crate::mcp::relay::Relay::shared(manager, &mut services).await?;
         let mcp_servers = relay.servers.clone();
+        let plugins = crate::plugin::Turn::load(
+            &config.profiles,
+            config.meta.profile.as_deref(),
+            config.redactor.clone(),
+        )
+        .await;
         let mut actor = Self {
+            profile: config.meta.profile.clone().unwrap_or_default(),
+            plugins,
+            tried: Vec::new(),
             launch_context: config.redactor.scrub(&launch.append_system_prompt),
             mcp_servers,
             services,
@@ -1137,6 +1152,7 @@ impl AcpAgentActor {
         origin: TurnOrigin,
     ) -> std::io::Result<()> {
         self.recovery.take(None);
+        self.tried.clear();
         self.publish(
             Event::TurnStarted {
                 turn,
@@ -1770,6 +1786,107 @@ impl AcpAgentActor {
         }
         self.publish(Event::Status { phase: Phase::Idle }, None)
             .await
+    }
+    /// Ask the profile's plugins about a turn the agent ended in text (`hard`: with ACP
+    /// `stopReason: refusal`). On a retry the host admits, the reply is marked refused, the
+    /// agent is replaced by the fallback profile's, handed the conversation before this turn,
+    /// and the turn's prompt is sent again. `Ok(true)` means the turn goes on there.
+    async fn rerun_elsewhere(&mut self, hard: bool) -> std::io::Result<bool> {
+        use crate::plugin::{REFUSED, consult};
+        let Some(plugins) = self.plugins.clone() else {
+            return Ok(false);
+        };
+        let Some(r) = self.running.as_ref() else {
+            return Ok(false);
+        };
+        // A turn still holding tools, permissions or questions is not a plain reply.
+        if r.failure.is_some()
+            || !r.tools.is_empty()
+            || !r.permissions.is_empty()
+            || !r.questions.is_empty()
+        {
+            return Ok(false);
+        }
+        let reply = r.message.as_ref().map(|(_, t)| t.clone()).unwrap_or_default();
+        if self.tried.is_empty() {
+            self.tried.push(self.profile.clone());
+        }
+        let models = plugins.clone();
+        let judge = move |name: Option<String>, prompt: String| {
+            let models = models.clone();
+            Box::pin(async move {
+                let (provider, model) = models.model(&name?).await.ok()?;
+                let cancel = tokio_util::sync::CancellationToken::new();
+                crate::plugin::judge(provider, model, prompt, cancel).await
+            }) as std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>
+        };
+        let finish = if hard { "content_filter" } else { "stop" };
+        let verdict = consult(&plugins, finish, &reply, &self.tried, &judge).await;
+        for (warn, text) in verdict.notices {
+            self.notice(if warn { Level::Warn } else { Level::Info }, text)
+                .await?;
+        }
+        let Some((profile, notice)) = verdict.retry else {
+            return Ok(false);
+        };
+        let next = match plugins.agent(&profile).await {
+            Ok(next) => next,
+            Err(error) => {
+                let text = format!("Fallback {profile} unavailable: {error}");
+                self.notice(Level::Warn, text).await?;
+                return Ok(false);
+            }
+        };
+        let refused = ItemStatus::Failed {
+            reason: format!("{} declined; rerun on {profile}", self.profile),
+            code: Some(REFUSED.into()),
+        };
+        let r = self.running.as_mut().expect("running turn");
+        let (turn, thought, message) = (r.turn, r.thought.take(), r.message.take());
+        if let Some((item, summary)) = thought {
+            let body = Item::Reasoning {
+                summary,
+                raw: None,
+                provider_opaque: None,
+            };
+            self.complete(item, refused.clone(), body).await?;
+        }
+        if let Some((item, markdown)) = message {
+            self.complete(item, refused, Item::AgentMessage { markdown })
+                .await?;
+        }
+        self.notice(Level::Info, notice).await?;
+        self.tried.push(profile.clone());
+        // The new agent starts empty: hand it what came before this turn, then the turn.
+        self.kill();
+        let started = self
+            .store
+            .events
+            .iter()
+            .rposition(|e| matches!(e.event, Event::TurnStarted { turn: t, .. } if t == turn))
+            .unwrap_or(self.store.events.len());
+        self.handoff = handoff(&self.store.events[..started]);
+        self.spec = next.agent.clone().unwrap_or_default();
+        self.model = Some(next.model.clone()).filter(|m| !m.is_empty());
+        self.profile = profile.clone();
+        let model = match &self.model {
+            Some(m) => format!("{} · {m}", agent_label(&self.spec)),
+            None => agent_label(&self.spec),
+        };
+        self.publish(Event::ProfileChanged { profile, model }, None)
+            .await?;
+        let r = self.running.as_mut().expect("running turn");
+        r.prompt_sent = false;
+        r.cancel_at = None;
+        r.quiet_at = None;
+        r.last_wire_at = Instant::now();
+        r.finished.clear();
+        if let Err(error) = self.spawn().await {
+            let message = format!("ACP agent could not start: {error}");
+            self.fail("agent.config", ErrorClass::Config, message)
+                .await?;
+        }
+        Ok(true)
     }
     async fn flush_text(&mut self) -> std::io::Result<()> {
         let Some(r) = self.running.as_mut() else {
@@ -2477,6 +2594,12 @@ impl AcpAgentActor {
                         interrupt: None,
                     },
                 };
+                if !interrupted
+                    && matches!(stop, "end_turn" | "refusal")
+                    && self.rerun_elsewhere(stop == "refusal").await?
+                {
+                    return Ok(());
+                }
                 let open = if interrupted {
                     ItemStatus::Interrupted
                 } else {
@@ -3519,7 +3642,11 @@ pub fn handoff(events: &[Envelope]) -> Option<String> {
     const BUDGET: usize = 24 * 1024;
     let mut lines: Vec<String> = vec![];
     for e in events {
-        if let Event::ItemCompleted { body, .. } = &e.event {
+        if let Event::ItemCompleted { body, status, .. } = &e.event {
+            if matches!(status, ItemStatus::Failed { code: Some(code), .. } if code == crate::plugin::REFUSED)
+            {
+                continue;
+            }
             match body {
                 Item::UserMessage { blocks } => {
                     let text: Vec<&str> = blocks

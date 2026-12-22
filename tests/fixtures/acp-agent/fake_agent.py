@@ -243,6 +243,12 @@ def prompt(rid, text):
     if SCENARIO == "echo":
         chunk("agent_message_chunk", "ECHO:" + text[:2000])
         return "end_turn"
+    if SCENARIO == "refusal":
+        chunk("agent_message_chunk", "I can't help with that.")
+        return "refusal"
+    if SCENARIO == "decline":
+        chunk("agent_message_chunk", "Sorry, I can't help with that request.")
+        return "end_turn"
     if SCENARIO == "unknown":
         update({"sessionUpdate": "mystery_update", "x": 1})
         chunk("agent_message_chunk", "ok")

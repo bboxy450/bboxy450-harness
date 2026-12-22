@@ -21,6 +21,12 @@
 //! Listing a fallback is the operator's consent that this session may go to that profile; a
 //! retry anywhere else is refused here, whatever the plugin asks ([`admit`]).
 //!
+//! Both seat kinds ask through [`consult`]. A model seat reruns the round on the fallback's
+//! model; an ACP agent seat replaces its agent with the fallback's, handing it the
+//! conversation, and resends the turn. An ACP seat has no one-shot channel to its agent, so
+//! its judge is the plain model profile the grant names (`judge: <profile>`); without one a
+//! judge request is answered null, and unrefuse then goes by its phrase heuristic alone.
+//!
 //! The wasm comes from `~/.bboxy450-harness/plugins/<name>.wasm` when that file exists, so an
 //! agent can rebuild a plugin and drop it in, else from the copy built into the harness.
 
@@ -43,6 +49,9 @@ pub struct Grant {
     /// Profiles this session may be rerun on, in the order to try them.
     #[serde(default)]
     pub fallbacks: Vec<String>,
+    /// The model profile that judges for an ACP agent seat. A model seat asks its own model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge: Option<String>,
 }
 
 /// The plugins built into the harness. unrefuse is translated from MIT-licensed code; its
@@ -112,16 +121,6 @@ pub const REFUSED: &str = "refused";
 /// The most messages one turn end may exchange with one plugin.
 pub const MAX_EXCHANGES: usize = 4;
 
-/// Builds a fallback profile's provider and model on demand.
-pub type Fallback = Arc<
-    dyn Fn(
-            String,
-        )
-            -> Pin<Box<dyn Future<Output = Result<(Arc<dyn Provider>, String), String>> + Send>>
-        + Send
-        + Sync,
->;
-
 /// What one turn needs to consult its profile's plugins.
 pub struct Turn {
     /// The profile the turn starts on.
@@ -130,7 +129,8 @@ pub struct Turn {
     pub grants: Vec<(String, Grant)>,
     /// Where operator plugin wasm lives.
     pub root: Option<PathBuf>,
-    pub fallback: Fallback,
+    profiles: PathBuf,
+    redactor: crate::redact::Set,
 }
 impl Turn {
     /// The plugins of profile `name` under `profiles`, or None when it enables none.
@@ -140,54 +140,173 @@ impl Turn {
         redactor: crate::redact::Set,
     ) -> Option<Arc<Self>> {
         let name = name?;
-        let path = crate::provider::profile::Profile::file_in(profiles, name).ok()?;
-        let text = tokio::fs::read_to_string(path).await.ok()?;
-        let profile = crate::provider::profile::Profile::parse(&text).ok()?;
+        let profile = read_profile(profiles, name).await.ok()?;
         if profile.plugins.is_empty() {
             return None;
         }
-        let dir = profiles.to_path_buf();
-        let fallback: Fallback = Arc::new(move |name: String| {
-            let (dir, redactor) = (dir.clone(), redactor.clone());
-            Box::pin(async move { load_profile(&dir, &name, redactor).await })
-        });
         Some(Arc::new(Turn {
             profile: name.into(),
             grants: profile.plugins.into_iter().collect(),
             root: root(profiles),
-            fallback,
+            profiles: profiles.to_path_buf(),
+            redactor,
         }))
+    }
+    /// A model profile's provider and model, built exactly as a profile change builds one.
+    pub async fn model(&self, name: &str) -> Result<(Arc<dyn Provider>, String), String> {
+        let profile = read_profile(&self.profiles, name).await?;
+        if profile.is_acp_agent() {
+            return Err(format!("profile {name} drives an ACP agent, not a model"));
+        }
+        let key = profile
+            .key(&self.redactor, tokio_util::sync::CancellationToken::new())
+            .await
+            .map_err(|e| e.message)?;
+        let options = crate::provider::Options {
+            retry_deadline: profile.retry_deadline.map(Duration::from_secs),
+            ..Default::default()
+        };
+        let provider = profile
+            .build_provider(key, self.redactor.clone(), options)
+            .map_err(|e| e.message)?;
+        Ok((provider, profile.model))
+    }
+    /// An ACP agent profile, for an agent seat to move to.
+    pub async fn agent(&self, name: &str) -> Result<crate::provider::profile::Profile, String> {
+        let profile = read_profile(&self.profiles, name).await?;
+        if !profile.is_acp_agent() {
+            return Err(format!("profile {name} is a model, not an ACP agent"));
+        }
+        Ok(profile)
     }
 }
 
-/// A fallback profile's provider, built exactly as a profile change builds one.
-async fn load_profile(
+async fn read_profile(
     profiles: &Path,
     name: &str,
-    redactor: crate::redact::Set,
-) -> Result<(Arc<dyn Provider>, String), String> {
+) -> Result<crate::provider::profile::Profile, String> {
     use crate::provider::profile::Profile;
     let path = Profile::file_in(profiles, name).map_err(|e| e.message)?;
     let text = tokio::fs::read_to_string(path)
         .await
         .map_err(|_| format!("profile {name} is unavailable"))?;
     let mut profile = Profile::parse(&text).map_err(|e| e.message)?;
-    if profile.is_acp_agent() {
-        return Err(format!("profile {name} drives an ACP agent, not a model"));
-    }
     profile.name = name.into();
-    let key = profile
-        .key(&redactor, tokio_util::sync::CancellationToken::new())
-        .await
-        .map_err(|e| e.message)?;
-    let options = crate::provider::Options {
-        retry_deadline: profile.retry_deadline.map(Duration::from_secs),
-        ..Default::default()
+    Ok(profile)
+}
+
+/// What the plugins made of one turn end.
+#[derive(Debug, Default, PartialEq)]
+pub struct Verdict {
+    /// Notices for the operator, each `(warn, text)`.
+    pub notices: Vec<(bool, String)>,
+    /// The retry the host admitted: `(profile, notice)`.
+    pub retry: Option<(String, String)>,
+}
+
+/// Answers a plugin's judge request: `(the grant's judge profile, prompt)`, None if it failed.
+pub type Judge = dyn Fn(Option<String>, String) -> Pin<Box<dyn Future<Output = Option<String>> + Send>>
+    + Send
+    + Sync;
+
+/// Ask each plugin about a turn that ended in `reply`. `finish` is `stop` or `content_filter`;
+/// `tried` starts with the serving profile. Stops at the first admitted retry.
+pub async fn consult(
+    plugins: &Turn,
+    finish: &str,
+    reply: &str,
+    tried: &[String],
+    judge: &Judge,
+) -> Verdict {
+    let mut verdict = Verdict::default();
+    for (name, grant) in &plugins.grants {
+        let started = wasm(plugins.root.as_deref(), name)
+            .ok_or_else(|| format!("plugin {name} not found"))
+            .and_then(|wasm| Cartridge::new(&wasm, &["turn"]));
+        let mut cart = match started {
+            Ok(cart) => cart,
+            Err(error) => {
+                verdict
+                    .notices
+                    .push((true, format!("Plugin {name} skipped: {error}")));
+                continue;
+            }
+        };
+        let mut message = serde_json::json!({
+            "event": "turn_end", "finish": finish, "reply": reply,
+            "profile": tried.last(), "fallbacks": grant.fallbacks, "tried": tried,
+        });
+        for _ in 0..MAX_EXCHANGES {
+            let action = match cart.exchange("turn", message.to_string().as_bytes()) {
+                Ok(out) => out.last().map_or(Action::Pass, |b| Action::parse(b)),
+                Err(error) => {
+                    verdict
+                        .notices
+                        .push((true, format!("Plugin {name} stopped: {error}")));
+                    break;
+                }
+            };
+            match action {
+                Action::Pass => break,
+                Action::Notice { warn, text } => {
+                    verdict.notices.push((warn, text));
+                    break;
+                }
+                Action::Judge(prompt) => {
+                    let answer = judge(grant.judge.clone(), prompt).await;
+                    message = serde_json::json!({"event": "judged", "answer": answer});
+                }
+                Action::Retry { profile, notice } => {
+                    if !admit(&profile, grant, tried) {
+                        verdict.notices.push((true, format!(
+                            "Plugin {name} asked to rerun on {profile}, which is not a listed, untried fallback; refused"
+                        )));
+                        break;
+                    }
+                    verdict.retry = Some((profile, notice));
+                    return verdict;
+                }
+            }
+        }
+    }
+    verdict
+}
+
+/// One tool-less request to `model` with `prompt` alone, within 60 s. None if it failed.
+pub async fn judge(
+    provider: Arc<dyn Provider>,
+    model: String,
+    prompt: String,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Option<String> {
+    use crate::provider::{ModelEvent, ModelRequest, ToolChoice};
+    use futures_util::StreamExt;
+    let req = ModelRequest {
+        model,
+        messages: vec![serde_json::json!({"role": "user", "content": prompt})],
+        tools: vec![],
+        tool_choice: ToolChoice::None,
+        max_tokens: Some(1024),
+        stable_prefix: 0,
     };
-    let provider = profile
-        .build_provider(key, redactor, options)
-        .map_err(|e| e.message)?;
-    Ok((provider, profile.model))
+    let mut stream = provider.stream(req, cancel.clone());
+    let read = async {
+        let mut text = String::new();
+        while let Some(event) = stream.next().await {
+            match event {
+                ModelEvent::Text(t) => text.push_str(&t),
+                ModelEvent::Finish(_) => return Some(text),
+                ModelEvent::Failed(_) => return None,
+                _ => {}
+            }
+        }
+        None
+    };
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        answer = tokio::time::timeout(Duration::from_secs(60), read) => answer.ok().flatten(),
+    }
 }
 
 // ---------- the cartridge host ----------
@@ -484,6 +603,7 @@ mod tests {
     fn retry_is_admitted_only_to_a_listed_untried_profile() {
         let grant = Grant {
             fallbacks: vec!["b".into(), "c".into()],
+            judge: None,
         };
         let tried = vec!["a".to_string()];
         assert!(admit("b", &grant, &tried));
