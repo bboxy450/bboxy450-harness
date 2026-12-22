@@ -373,9 +373,14 @@ class CommandResult(Object):
         return base64.b64decode(self["stderr_base64"])
 
     def json(self):
+        data = self.stdout_bytes
         if self.get("stdout_truncated"):
-            raise ValueError("command stdout exceeded the retained budget; stdout_resource contains only the retained prefix. Narrow the read or explicitly write an output file; do not replay mutating scripts")
-        return json.loads(self.stdout_bytes)
+            raise ValueError(
+                f"command stdout truncated (retained {len(data)} of {self.stdout_total_bytes} bytes). "
+                "stdout_resource contains only the prefix. Narrow the output or redirect it "
+                "to a file in the original command. Do not replay mutating commands."
+            )
+        return json.loads(data)
 
 
 class Commands:
@@ -416,27 +421,8 @@ class Commands:
         return command
 
 
-class Shell(Object, _Ready):
-    """What `sh` returns: `.out`, `.err`, `.code`, `.ok`, `.json()`."""
-    @property
-    def out(self):
-        return base64.b64decode(self["stdout_base64"]).decode(errors="replace")
-
-    @property
-    def err(self):
-        return base64.b64decode(self["stderr_base64"]).decode(errors="replace")
-
-    @property
-    def code(self):
-        return self["exit_code"]
-
-    @property
-    def ok(self):
-        return self["exit_code"] == 0
-
-    def json(self):
-        return json.loads(self.out)
-
+class Shell(CommandResult, _Ready):
+    """A completed shell command that can also be awaited."""
     def __str__(self):
         return self.out
 

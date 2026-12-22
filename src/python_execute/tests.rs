@@ -311,6 +311,50 @@ except TypeError:
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shell_json_requires_complete_stdout() {
+    let rig = Rig::start().await;
+    let value = rig
+        .run(
+            r#"
+import pathlib, shlex
+calls = pathlib.Path("json-calls")
+def capture(extra, stream="stdout", code=0):
+    script = f"""
+import sys
+with open('json-calls', 'a') as log:
+    log.write('x')
+sys.stdout.write('42')
+sys.{stream}.write(' ' * {extra})
+sys.exit({code})
+"""
+    return sh("python3 -c " + shlex.quote(script))
+
+small = capture(0, code=7)
+assert small.code == 7 and small.json() == 42
+limit = small.retained_limit_bytes
+exact = capture(limit - 2)
+assert exact.ok and exact.json() == 42
+cut = capture(limit - 1)
+assert cut.ok and cut.stdout_truncated and cut.out.strip() == '42'
+try:
+    cut.json()
+except ValueError as e:
+    assert f"retained {limit} of {limit + 1} bytes" in str(e) and "file" in str(e)
+else:
+    raise AssertionError("accepted a truncated JSON prefix")
+noisy = capture(limit + 1, "stderr")
+assert noisy.stderr_truncated and noisy.json() == 42
+assert calls.read_text() == 'xxxx'
+emit("checked")
+"#,
+        )
+        .await;
+    assert_eq!(value["status"], "completed", "{value}");
+    assert_eq!(value["emitted"][0], "checked");
+    rig.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_mcp_servers_preserve_domain_op_ids_schemas_errors_and_media() {
     let rig = Rig::start().await;
     let value = rig
@@ -1826,6 +1870,8 @@ async fn sql_reads_session_logs_in_place_and_refuses_writes() {
             json!({"source":r#"
 import sqlite3, threading
 from concurrent.futures import ThreadPoolExecutor
+# Keep the no-mux control independent of the host account event database.
+os.environ.pop("BBOXY_RUN_DIR", None)
 sessions = os.path.dirname(os.path.dirname(os.path.dirname(_launch["state"])))
 def line(session, seq, event):
     return json.dumps({"v": {"major": 1, "minor": 3}, "session": session, "epoch": 1, "seq": seq,
