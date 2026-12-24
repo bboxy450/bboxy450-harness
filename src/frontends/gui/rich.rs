@@ -969,6 +969,14 @@ fn transcript_type(
             }
         }
         c::Element::ScrollView(s) => {
+            // Markdown already laid out table rows at the full transcript width.
+            // A column near the prose measure must not receive the extra width again.
+            let delta = if matches!(&*s.content, c::Element::Named { name, .. } if name.ends_with("/rows"))
+            {
+                0.
+            } else {
+                delta
+            };
             widen(&mut s.viewport[0], delta);
             transcript_type(&mut s.content, delta, false, reasoning, ctx);
         }
@@ -1155,6 +1163,38 @@ fn chips_and_bullets(
 #[cfg(test)]
 mod tests {
     use super::tool_markdown;
+
+    #[tokio::test]
+    async fn transcript_table_columns_fit_after_prose_widens() {
+        use bbt_ui::components::{Layout, LayoutKind};
+
+        fn cell<'a>(node: &'a Layout, suffix: &str) -> Option<&'a Layout> {
+            if matches!(&node.kind, LayoutKind::Named(name) if name.ends_with(suffix)) {
+                return Some(node);
+            }
+            node.children.iter().find_map(|child| cell(child, suffix))
+        }
+
+        crate::runtime::blocking(|| {
+            let metrics = super::super::view::Metrics::default();
+            let mut docs = super::Documents::default();
+            let id = crate::protocol::ItemId::new();
+            let text = "| Players experience | Players experience |\n| --- | --- |\n| Building a roller coaster | Building a roller coaster |\n";
+            // Equal columns land inside the range widened for nested prose.
+            let wide = 2. * (super::MEASURE - 60.) + 2.;
+            for width in [360., wide, 1600., wide] {
+                docs.begin_row();
+                let body = docs.prepare(id, text, true, width, 1., &metrics).unwrap();
+                let left = cell(&body.blocks[0], "/row1/cell0").unwrap().rect;
+                let right = cell(&body.blocks[0], "/row1/cell1").unwrap().rect;
+                assert!((left.w - right.w).abs() < 1., "{width}: {left:?} {right:?}");
+                assert!(right.w > width * 0.45);
+                assert!(right.right() <= width + 0.01, "{width}: {right:?}");
+                let _ = docs.finish_row(true);
+            }
+        })
+        .await;
+    }
 
     #[tokio::test]
     async fn image_preparation_replaces_the_layout_for_unchanged_text() {
