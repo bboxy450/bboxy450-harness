@@ -1,5 +1,7 @@
 # Respectful Slopping — Source Attribution and Reuse
 
+Reactive Python watches originate here in `src/python_execute/watch.rs` and `worker.py`. Please keep the source headers with extracts.
+
 Project: **bboxy450-harness**, a GUI-first coding-agent harness for the bboxy450-term suite.
 Canonical source: https://github.com/bboxy450/bboxy450-harness
 Copyright 2026 Boxy (bboxy450) and contributors, for their respective contributions.

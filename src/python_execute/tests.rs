@@ -28,7 +28,7 @@ impl Rig {
         dir: tempfile::TempDir,
         session: SessionId,
         managed: bool,
-        completion: Option<mpsc::Sender<Completion>>,
+        completion: Option<mpsc::Sender<Wake>>,
     ) -> Self {
         let cwd = dir.path().join("source");
         tokio::fs::create_dir(&cwd).await.unwrap();
@@ -4068,5 +4068,87 @@ async fn a_host_runs_the_same_program_on_that_machine_over_ssh() {
         )
         .await;
     assert_eq!(refused["error"]["code"], "invalid_arguments", "{refused}");
+    rig.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn watched_store_tracks_revisions_and_fences_old_handles() {
+    let rig = Rig::start().await;
+    let first = rig
+        .run(
+            r#"
+store["ci"] = {"a": 1, "b": 2}
+w = watch(store, "ci", wake=False)
+store["ci"] = {"b": 2, "a": 1}
+assert await w.wait(.05) is None
+store["ci"] = "B"
+store["ci"] = {"a": 1, "b": 2}
+assert await w.wait(1) == 2
+assert w.value["a"] == 1
+"#,
+        )
+        .await;
+    assert_eq!(first["status"], "completed", "{first}");
+    let next = rig
+        .run(
+            r#"
+w = watch["ci"]
+assert w.revision == 2
+del store["ci"]
+assert await w.wait(1) == 3
+assert w.stop()
+other = watch(store, "ci", wake=False)
+assert not w.stop() and await w.wait(1) is None
+store["ci"] = None
+store.clear()
+assert await other.wait(1) == 2
+assert other.stop() and not watch.list()
+samples = iter(["pending", "pending", "done"])
+assert watch.sample("ci", lambda: next(samples), every=.1, until=lambda x: x == "done", wake=False) == "done"
+assert watch["ci"].revision == 2
+assert watch.stop("ci")
+"#,
+        )
+        .await;
+    assert_eq!(next["status"], "completed", "{next}");
+    rig.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn store_change_uses_idle_wake_and_stop_retires_queued_work() {
+    let (tx, mut inbox) = mpsc::channel(2);
+    let rig = Rig::start_with_completion(
+        tempfile::tempdir().unwrap(),
+        SessionId::new(),
+        true,
+        Some(tx),
+    )
+    .await;
+    let first = rig
+        .run("watch(store, 'build')\nstore['build']='running'")
+        .await;
+    assert_eq!(first["status"], "completed", "{first}");
+    let event = tokio::time::timeout(Duration::from_secs(5), inbox.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let admitted = event.admit(&[]).await.unwrap();
+    let [crate::protocol::InputBlock::Text { text }] = admitted.blocks.as_slice() else {
+        panic!()
+    };
+    assert!(
+        text.contains("Python store changed") && text.contains("build"),
+        "{text}"
+    );
+    admitted.settled.send(true).unwrap();
+    let second = rig.run("store['build']='done'").await;
+    assert_eq!(second["status"], "completed", "{second}");
+    let event = tokio::time::timeout(Duration::from_secs(5), inbox.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let stop = rig.run("assert watch.stop('build')").await;
+    assert_eq!(stop["status"], "completed", "{stop}");
+    assert!(event.admit(&[]).await.is_none());
     rig.close().await;
 }

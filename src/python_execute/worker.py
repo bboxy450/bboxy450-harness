@@ -504,6 +504,7 @@ class Store:
 
     def __init__(self, directory):
         self._directory = directory
+        self._watching = os.path.join(directory, ".watching")
 
     def path(self, key):
         """The file that holds `key`, to hand to a command."""
@@ -513,8 +514,14 @@ class Store:
         name = key if self._KEY.fullmatch(key) else urllib.parse.quote(key, safe="")
         return os.path.join(self._directory, name + ".json")
 
+    def _subscription(self, key):
+        # One hint per session. The host owns all subscription state.
+        if not _remote and os.path.isdir(self._watching):
+            return _rpc_sync("watch", dict(op="get", key=key))
+
     def __setitem__(self, key, value):
         path = self.path(key)
+        sub = self._subscription(key)
         data = json.dumps(value, ensure_ascii=False).encode()
         if len(data) > self._LIMIT:
             raise ValueError(f"store[{key!r}] is {len(data)} bytes as JSON; one value holds at most "
@@ -526,6 +533,13 @@ class Store:
             # lock from accounting through publication so writers cannot both
             # spend the same remaining bytes.
             fcntl.flock(directory, fcntl.LOCK_EX)
+            changed = False
+            if sub:
+                try:
+                    previous = self[key]
+                    changed = json.dumps(previous, sort_keys=True) != json.dumps(json.loads(data), sort_keys=True)
+                except (KeyError, ValueError, UnicodeError):
+                    changed = True
             name = os.path.basename(path)
             total = len(data)
             with os.scandir(directory) as entries:
@@ -552,7 +566,8 @@ class Store:
                 raise
         finally:
             os.close(directory)
-        _rpc_sync("stored", {"key": key, "bytes": len(data)})
+        _rpc_sync("stored", {"key": key, "bytes": len(data), "changed": changed,
+                             "watch_id": sub and sub["id"]})
 
     def __getitem__(self, key):
         try:
@@ -571,11 +586,18 @@ class Store:
         return os.path.isfile(self.path(key))
 
     def __delitem__(self, key):
+        sub = self._subscription(key)
         try:
-            os.remove(self.path(key))
+            directory = os.open(self._directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                fcntl.flock(directory, fcntl.LOCK_EX)
+                os.remove(self.path(key))
+            finally:
+                os.close(directory)
         except FileNotFoundError:
             raise KeyError(key) from None
-        _rpc_sync("stored", {"key": key, "bytes": None})
+        _rpc_sync("stored", {"key": key, "bytes": None, "changed": bool(sub),
+                             "watch_id": sub and sub["id"]})
 
     def keys(self):
         try:
@@ -618,13 +640,73 @@ class Store:
     def clear(self):
         for key in self.keys():
             try:
-                os.remove(self.path(key))
-            except FileNotFoundError:
+                del self[key]
+            except KeyError:
                 pass
         _rpc_sync("stored", {"key": None})
 
     def __repr__(self):
         return f"<store {self.keys()}>"
+
+
+class Watched:
+    """A subscription cursor. Values always come from the original store."""
+    def __init__(self, info):
+        self.key, self.id, self.revision = info["key"], info["id"], info["revision"]
+
+    @property
+    def value(self):
+        return store[self.key]
+
+    def stop(self):
+        return watch.stop(self.key, self.id)
+
+    async def wait(self, timeout=30):
+        """Return the next revision, or None on timeout or stop."""
+        if not 0 <= timeout <= 300:
+            raise ValueError("timeout must be 0..300 seconds")
+        revision = await _rpc("watch", dict(op="wait", key=self.key, id=self.id,
+                                            after=self.revision, ms=int(timeout*1000)))
+        if revision is not None:
+            self.revision = max(self.revision, revision)
+        return revision
+
+
+class Watches:
+    """One subscription per session key. Repeating a registration keeps its cursor."""
+    def __call__(self, source, key, *, wake=True):
+        if source is not store or _remote:
+            raise ValueError("watch the local session store")
+        store.path(key)
+        os.makedirs(store._watching, mode=0o700, exist_ok=True)
+        return Watched(_rpc_sync("watch", dict(op="start", key=key, wake=bool(wake))))
+
+    def list(self):
+        return _rpc_sync("watch", dict(op="list"))
+
+    def __getitem__(self, key):
+        info = _rpc_sync("watch", dict(op="get", key=key))
+        if info is None:
+            raise KeyError(key)
+        return Watched(info)
+
+    def stop(self, key, identity=None):
+        return bool(_rpc_sync("watch", dict(op="stop", key=key, id=identity)))
+
+    def sample(self, key, read, *, every=30, until=None, wake=True):
+        """Run a resource reader in this execution. Stop from another run with watch.stop."""
+        if not 0.1 <= every <= 300:
+            raise ValueError("every must be 0.1..300 seconds")
+        sub = self(store, key, wake=wake)
+        while True:
+            value = read()
+            if not _rpc_sync("watch", dict(op="get", key=key, id=sub.id)):
+                return
+            store[key] = value
+            if until is not None and until(value):
+                return value
+            if not _rpc_sync("watch", dict(op="delay", key=key, id=sub.id, ms=int(every*1000))):
+                return
 
 
 class Den:
@@ -2828,6 +2910,7 @@ den = Den()
 sql = Sql(os.path.dirname(os.path.dirname(os.path.dirname(_launch["state"]))), _launch["context"],
           os.path.basename(os.path.dirname(os.path.dirname(_launch["state"]))))
 attention = Attention()
+watch = Watches()
 focus = Focus()
 swarm = Swarm()
 ios = Ios()

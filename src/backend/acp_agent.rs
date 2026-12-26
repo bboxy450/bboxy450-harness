@@ -253,7 +253,7 @@ pub struct AcpAgentActor {
     store: Store,
     gateway: InProc,
     work: mpsc::Receiver<Admitted>,
-    python_completion: mpsc::Receiver<crate::python_execute::Completion>,
+    python_wakes: mpsc::Receiver<crate::python_execute::Wake>,
     control: mpsc::Receiver<Admitted>,
     config: Config,
     spec: AgentSpec,
@@ -419,7 +419,7 @@ impl AcpAgentActor {
             &mut services,
             Some(config.meta.cwd.clone()),
         );
-        let (completion, python_completion) = mpsc::channel(4);
+        let (completion, python_wakes) = mpsc::channel(4);
         crate::python_execute::Service::start(
             endpoint,
             config.sessions.clone(),
@@ -459,7 +459,7 @@ impl AcpAgentActor {
             store,
             gateway: gateway.clone(),
             work,
-            python_completion,
+            python_wakes,
             control,
             config,
             spec,
@@ -629,7 +629,7 @@ impl AcpAgentActor {
                 tokio::select! {biased;
                     Some(op) = self.control.recv() => { if self.op(op).await? { break; } }
                     Some(op) = self.work.recv() => { if self.op(op).await? { break; } }
-                    Some(completion) = self.python_completion.recv(), if self.running.is_none() => {
+                    Some(completion) = self.python_wakes.recv(), if self.running.is_none() => {
                         if let Some(completion) = completion.admit(&self.store.events).await {
                             self.start(completion.turn, completion.blocks, OpId(completion.turn.0), TurnOrigin::Automatic).await?;
                             let _ = completion.settled.send(true);

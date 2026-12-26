@@ -2732,3 +2732,13 @@ frontend = "project"
 name = "BrokenHarnessEvalRetry"
 expected = "safety"
 frontend = "project"
+
+[[model]]
+name = "HarnessPythonWatch"
+expected = "pass"
+frontend = "project"
+
+[[model]]
+name = "BrokenHarnessPythonWatchStale"
+expected = "safety"
+frontend = "project"

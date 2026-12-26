@@ -14,7 +14,8 @@ mod process;
 mod remote;
 mod server;
 mod wake;
-pub(crate) use wake::Completion;
+mod watch;
+pub(crate) use wake::Wake;
 #[cfg(test)]
 mod tests;
 
@@ -223,8 +224,9 @@ struct Inner {
     callbacks: Arc<Semaphore>,
     connections: Arc<Semaphore>,
     executions: Mutex<Vec<tokio::task::JoinHandle<()>>>,
-    completion: Option<mpsc::Sender<Completion>>,
+    completion: Option<mpsc::Sender<Wake>>,
     cron: Mutex<Vec<cron::Job>>,
+    watches: Mutex<BTreeMap<String, watch::Subscription>>,
 }
 impl Run {
     fn capture(&self) -> Capture {
@@ -373,7 +375,7 @@ impl Service {
         mcp: Manager,
         redactor: Set,
         services: &mut TaskGroup,
-        completion: Option<mpsc::Sender<Completion>>,
+        completion: Option<mpsc::Sender<Wake>>,
     ) -> io::Result<Self> {
         let root = sessions.join(session.to_string()).join("python");
         tokio::fs::create_dir_all(&root).await?;
@@ -397,6 +399,7 @@ impl Service {
             executions: Mutex::new(vec![]),
             completion,
             cron,
+            watches: Mutex::new(BTreeMap::new()),
         }));
         if service.0.completion.is_some() {
             let service = service.clone();
@@ -1199,6 +1202,7 @@ impl Service {
             "bindings":{
                 "tools as functions":["bboxy.<tool>(key=value, ...)  # the host's tools; returns the tool's data, raises ToolError","tools.<server>.<tool>(...)  # any MCP server","tools.search('words')  # find a tool: [{server, name, signature, description}]","bboxy.tools() / bboxy.describe('knowledge_write')  # signatures and the exact input schema","_timeout_ms= and _op_id= bound and name one call; every other keyword reaches the tool","await is optional on all of the above"],
                 "result":["a final bare expression is the result","emit(value)  # more results; a value too large to return is spilled to a file as {spilled, bytes, head}","print(...) is kept as output","what comes back: {execution_id, status, result, output, error, stored, duration_ms, calls, steps, edits}; steps is [line, status] per call (the first 24), edits is {path, line, removed, added} per fs.replace: the card shows them, so return only what you need to read; result is the one emitted value, or the list when there are several; python_execution_get(detail=true) has the full record (context, receipts, pid, output chunks)"],
+                "reactive":["watch(store, 'build')  # future changes wake this seat until stop or runtime shutdown", "watch.list()  # key, id, revision and wake mode", "w = watch(store, 'ci', wake=False)  # subscribe without waking", "await w.wait(timeout=30)  # next revision or None", "watch.stop('build')  # cancel even a queued wake", "watch.sample('ci', read_status, every=30, until=lambda s: s == 'done')  # run in a background execution"],
                 "state between calls":["store['rows'] = value  # session scratch, one JSON file per key, up to 64 MiB per value and 256 MiB total; excess writes are refused","store['rows'], 'rows' in store, del store['rows'], store.keys(), store.clear()","store.path('rows')  # the file, to hand to a command","the result lists `stored: [{key, bytes}]` for what this run wrote",format!("Session startup removes stale temporary writes and reaps inactive sessions' scratch once both the session log and scratch have gone {} days without a change.", crate::store::PYTHON_STORE_RETENTION_DAYS)],
                 "search code":["tools.bboxy_code.search(patterns=['fn run', 'Seat::'], paths=['src'], before=2, context=5, ignore_case=False, all=False)  # rg -n -B -A -i --hidden --no-ignore, structured hits with their enclosing item","tools.bboxy_code.read(requests=[{'path': p, 'around': line}])  # the whole fn around a line; instead of sed -n","tools.bboxy_code.symbol(names=['Seat'], refs=True) / .files(glob='*.rs') / .outline(paths=[p])"],
                 "shell and files":["sh('git status --porcelain').out  # .out .err .code .ok .json(); check=True raises","fs.replace(path, old, new, count=1)  # refuses and says what it found unless old occurs exactly count times","fs.lines(path, start, end)  # numbered lines","commands.run([executable, *args], input=None, json_input=value, cwd=None, check=False)  # exact argv, async"],

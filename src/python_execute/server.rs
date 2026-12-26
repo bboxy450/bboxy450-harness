@@ -304,6 +304,12 @@ impl Service {
                     .map_err(|_| fault("execution_storage", "cannot persist the reminder"))?;
                 Ok(Value::Null)
             }
+            Some("watch") => {
+                // A suspended reader must leave room for the writer and stop.
+                drop(_callback);
+                drop(_execution_callback);
+                self.watch_request(&run, args).await
+            }
             Some("stored") => {
                 let mut record = run.record.lock().await;
                 if record.status != "running" {
@@ -311,6 +317,9 @@ impl Service {
                         "execution_retired",
                         "Terminal executions do not list stored keys",
                     ));
+                }
+                if args["changed"] == true {
+                    self.store_changed(&record.context, args).await;
                 }
                 match args["key"].as_str() {
                     // `store.clear()`: nothing this run wrote remains.

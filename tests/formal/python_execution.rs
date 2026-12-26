@@ -738,3 +738,51 @@ pub(super) fn completion_wake(broken: bool) -> Model {
     safe(&mut m, "ClosedSeatCannotStartWake", eq(7, 0));
     m
 }
+
+pub(super) fn watch(broken: bool) -> Model {
+    let mut m = base::<5>(
+        if broken {
+            "PythonWatchStale"
+        } else {
+            "PythonWatch"
+        },
+        broken,
+        &[
+            ("generation", 2, 0),
+            ("revision", 2, 0),
+            ("pending", 1, 0),
+            ("stale", 1, 0),
+            ("admitted", 1, 0),
+        ],
+    );
+    // The first generation observes A -> B -> A. A replacement has its own cursor.
+    act(
+        &mut m,
+        "Change",
+        all([eq(0, 0), eq(1, 0)]),
+        &[(1, Int(1)), (2, Int(1))],
+    );
+    act(
+        &mut m,
+        "Return",
+        all([eq(0, 0), eq(1, 1)]),
+        &[(1, Int(2)), (2, Int(1))],
+    );
+    act(&mut m, "Stop", eq(0, 0), &[(0, Int(1))]);
+    act(&mut m, "Replace", eq(0, 1), &[(0, Int(2))]);
+    let settle = m.actions.len();
+    let allow = if broken { Bool(true) } else { eq(0, 0) };
+    act(
+        &mut m,
+        "Settle",
+        eq(2, 1),
+        &[
+            (2, Int(0)),
+            (3, allow.clone().and(eq(0, 0).negate()).ite(Int(1), Int(0))),
+            (4, allow.ite(Int(1), Int(0))),
+        ],
+    );
+    safe(&mut m, "NoRetiredWake", eq(3, 0));
+    progress(&mut m, "ChangeSettles", eq(2, 1), eq(2, 0), vec![settle]);
+    m
+}

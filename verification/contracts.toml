@@ -1338,3 +1338,15 @@ implementation_tests = ["scripts/test-eval-ledger.py", "tests/eval_full.rs"]
 assumptions = "One fixed model and task, attempts one through three. Each response atomically retries, terminates unserved, or scores. No fairness for safety. Each process must return for progress. Real deadlines, paired row identity and quota checks remain implementation tests."
 property = "OnlyTerminalTrialsScore. A retry that scores its provisional failure violates safety."
 checks = ["make test-formal", "make test"]
+
+[[contract]]
+name = "HarnessPythonWatch"
+title = "A retired store subscription cannot admit a pending wake"
+models = ["HarnessPythonWatch", "BrokenHarnessPythonWatchStale"]
+controls = [{name="BrokenHarnessPythonWatchStale", expected="safety"}]
+sources = ["src/python_execute/watch.rs", "src/python_execute/wake.rs", "src/python_execute/server.rs", "src/python_execute/worker.py", "tests/formal/python_execution.rs"]
+implementation_tests = ["src/python_execute/tests.rs"]
+assumptions = "One local key, two changes including return to A, stop and one replacement. Callback admission is atomic. A fair idle receiver eventually settles pending work. JSON comparison, worker failure before callback, storage, scheduling, sampled resources and actual reminders are implementation-only. Subscriptions end at runtime shutdown."
+property = "The current generation may admit changes. Stopping or replacing a watch fences its queued notice. Removing the generation check admits a stale wake."
+checks = ["make test-formal", "make test"]
+additional_checks = ["make test-python-execute"]

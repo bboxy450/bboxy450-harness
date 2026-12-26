@@ -21,15 +21,16 @@ pub(super) struct CommandOutcome {
     pub stderr_tail: String,
 }
 
-pub(crate) struct Completion {
+pub(crate) struct Wake {
     pub turn: TurnId,
     pub blocks: Vec<InputBlock>,
     pub settled: oneshot::Sender<bool>,
     service: Service,
     expected: Value,
+    stop: CancellationToken,
 }
 
-impl Completion {
+impl Wake {
     /// The actor takes a queued completion only at an idle boundary. Validate
     /// here so a close or authority change while it was queued fences the wake,
     /// and stamp the seat's reminder here, as the model is about to read it: a
@@ -52,6 +53,9 @@ impl Completion {
                     .find(|b| matches!(b, InputBlock::Text { .. }))
                 {
                     *text = stamp(text, reminder);
+                }
+                if self.stop.is_cancelled() || self.settled.is_closed() {
+                    return None;
                 }
                 return Some(self);
             }
@@ -209,24 +213,36 @@ impl Service {
 
     /// Every wake resumes work, so every wake carries the seat's `reminder`:
     /// its focus and what is due, read from the seat when the actor admits the
-    /// wake (`Completion::admit`), never from a worker that a cancel or crash may
+    /// wake (`Wake::admit`), never from a worker that a cancel or crash may
     /// have killed first (operator, 2026-12-17). It goes first, as words
     /// (`stamp`), not inside the process data (operator, 2026-12-18).
     pub(super) async fn publish_wake(&self, turn: TurnId, context: &Value, text: String) -> bool {
+        self.publish_until(turn, context, text, &self.0.cancel)
+            .await
+    }
+
+    pub(super) async fn publish_until(
+        &self,
+        turn: TurnId,
+        context: &Value,
+        text: String,
+        stop: &CancellationToken,
+    ) -> bool {
         let Some(completion) = &self.0.completion else {
             return false;
         };
         loop {
             let (settled, receipt) = oneshot::channel();
-            let delivery = Completion {
+            let delivery = Wake {
                 turn,
                 blocks: vec![InputBlock::Text { text: text.clone() }],
                 settled,
                 service: self.clone(),
                 expected: context.clone(),
+                stop: stop.clone(),
             };
             tokio::select! { biased;
-                _ = self.0.cancel.cancelled() => return false,
+                _ = stop.cancelled() => return false,
                 result = completion.send(delivery) => if result.is_err() { return false; },
             }
             tokio::select! { biased;
@@ -235,10 +251,10 @@ impl Service {
                     Ok(false) => {},
                     Err(_) => return false,
                 },
-                _ = self.0.cancel.cancelled() => return false,
+                _ = stop.cancelled() => return false,
             }
             tokio::select! {
-                _ = self.0.cancel.cancelled() => return false,
+                _ = stop.cancelled() => return false,
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
         }
