@@ -3875,7 +3875,7 @@ async fn cron_prompts_arrive_as_wakes_without_stacking_and_persist() {
 /// written. Its ssh config names it `bboxy450-remote`.
 struct Sshd {
     dir: tempfile::TempDir,
-    pid: u32,
+    child: std::process::Child,
 }
 impl Sshd {
     fn start() -> Self {
@@ -3900,7 +3900,7 @@ impl Sshd {
         std::fs::write(
             p.join("sshd_config"),
             format!(
-                "Port {port}\nListenAddress 127.0.0.1\nHostKey {d}/host\nAuthorizedKeysFile {d}/authorized_keys\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\nPidFile {d}/sshd.pid\nAllowStreamLocalForwarding yes\nSetEnv HOME={d}/home\n"
+                "Port {port}\nListenAddress 127.0.0.1\nHostKey {d}/host\nAuthorizedKeysFile {d}/authorized_keys\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\nPidFile none\nAllowStreamLocalForwarding yes\nSetEnv HOME={d}/home\n"
             ),
         )
         .unwrap();
@@ -3912,27 +3912,29 @@ impl Sshd {
             ),
         )
         .unwrap();
-        let started = std::process::Command::new("/usr/sbin/sshd")
+        // Own the foreground child before probing readiness. The listener can
+        // accept a connection before a daemon writes its PID file.
+        let child = std::process::Command::new("/usr/sbin/sshd")
+            .arg("-D")
             .arg("-f")
             .arg(p.join("sshd_config"))
             .arg("-E")
             .arg(p.join("sshd.log"))
-            .status()
+            .spawn()
             .unwrap();
-        assert!(started.success(), "private sshd did not start");
+        let mut server = Self { dir, child };
         let until = std::time::Instant::now() + Duration::from_secs(10);
         while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(
+                server.child.try_wait().unwrap().is_none(),
+                "private sshd exited"
+            );
             assert!(std::time::Instant::now() < until, "sshd never listened");
             std::thread::sleep(Duration::from_millis(50));
         }
-        let pid = std::fs::read_to_string(p.join("sshd.pid"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
         // SAFETY: nextest runs each test in its own process; nothing else reads it.
-        unsafe { std::env::set_var("BBOXY450_SSH_CONFIG", p.join("ssh_config")) };
-        Self { dir, pid }
+        unsafe { std::env::set_var("BBOXY450_SSH_CONFIG", server.dir.path().join("ssh_config")) };
+        server
     }
     fn home(&self) -> std::path::PathBuf {
         self.dir.path().join("home")
@@ -3951,9 +3953,8 @@ impl Drop for Sshd {
                 "bboxy450-remote",
             ])
             .output();
-        let _ = std::process::Command::new("kill")
-            .arg(self.pid.to_string())
-            .status();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
