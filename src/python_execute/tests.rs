@@ -1524,7 +1524,11 @@ view = attention.wakes()
     assert_eq!(out["rules"], json!(["channels/builds"]));
     assert_eq!(out["tasks"], json!(["tasks/a"]));
     assert_eq!(out["cron"], json!([[id, "@daily", "check the build"]]));
-    assert_eq!(out["watches"], json!(["ci"]), "a watch that cannot wake is not a wake source");
+    assert_eq!(
+        out["watches"],
+        json!(["ci"]),
+        "a watch that cannot wake is not a wake source"
+    );
     assert_eq!(out["runs"], json!([]));
     assert_eq!(out["muted"], false);
     assert_eq!(out["mail"], true);
@@ -1570,7 +1574,17 @@ worker = Fake(spawn=False); refused = swarm.spawn("tasks/a", server=worker)
     let out = &value["emitted"][0];
     assert_eq!(
         out["done"],
-        json!([true, "E", "W", ["workspace_prepare", "workspace_ready", "seat_spawn", "task_delegate"]])
+        json!([
+            true,
+            "E",
+            "W",
+            [
+                "workspace_prepare",
+                "workspace_ready",
+                "seat_spawn",
+                "task_delegate"
+            ]
+        ])
     );
     assert_eq!(
         out["calls"],
@@ -1583,8 +1597,19 @@ worker = Fake(spawn=False); refused = swarm.spawn("tasks/a", server=worker)
     );
     assert_eq!(
         out["failed"],
-        json!([false, null, [["workspace_prepare", true, "preparing"],
-            ["workspace_ready", false, "workspace is failed, not ready: git_failed"]], ["prepare"]])
+        json!([
+            false,
+            null,
+            [
+                ["workspace_prepare", true, "preparing"],
+                [
+                    "workspace_ready",
+                    false,
+                    "workspace is failed, not ready: git_failed"
+                ]
+            ],
+            ["prepare"]
+        ])
     );
     assert_eq!(
         out["refused"],
