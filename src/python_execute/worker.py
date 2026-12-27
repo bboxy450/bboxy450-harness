@@ -709,6 +709,157 @@ class Watches:
                 return
 
 
+class Shared:
+    """Definitions kept for every session on this machine, by explicit request.
+
+    A plain `def` lives for one run. Put `@shared` in front of a top-level
+    function with a docstring and it becomes a global name in every later run,
+    in this session and in every other one:
+
+        @shared
+        def open_titles():
+            "Titles of the open tasks."
+            return [t.title for t in bboxy.task_list(status="open")["items"]]
+
+    The function's source is what is kept, so it must stand alone: it may use the
+    worker's names (sh, store, bboxy, other shared functions) and must import
+    what else it needs inside its body. `shared["limits"] = {...}` keeps a JSON
+    value the same way. `shared.list()` says what exists, with each signature and
+    docstring, plus this session's watched store keys; `shared.source(name)` is
+    the code; `del shared[name]` removes it. Defining a name again replaces it.
+    """
+    _KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
+    _LIMIT = 1024 * 1024
+
+    def __init__(self, directory, author):
+        self._directory = directory
+        self._author = author
+        self._reserved = frozenset()
+        # name -> why a kept definition did not load; one bad definition never stops a run.
+        self.broken = {}
+
+    def _path(self, name):
+        if not isinstance(name, str) or not self._KEY.fullmatch(name):
+            raise ValueError(f"a shared name is a Python identifier of at most 64 characters, got {name!r}")
+        if name in self._reserved:
+            raise ValueError(f"{name!r} is a built-in python_execute name; share it under another name")
+        return os.path.join(self._directory, name + ".json")
+
+    def _write(self, name, record):
+        path = self._path(name)
+        data = json.dumps({**record, **self._author, "name": name, "at": int(time.time())},
+                          ensure_ascii=False).encode()
+        if len(data) > self._LIMIT:
+            raise ValueError(f"shared {name!r} is {len(data)} bytes; one definition holds at most {self._LIMIT} (1 MiB)")
+        os.makedirs(self._directory, mode=0o700, exist_ok=True)
+        handle, temporary = tempfile.mkstemp(dir=self._directory, suffix=".tmp")
+        try:
+            with os.fdopen(handle, "wb") as output:
+                output.write(data)
+            os.replace(temporary, path)
+        except BaseException:
+            os.unlink(temporary)
+            raise
+
+    def _read(self, name):
+        try:
+            with open(self._path(name), encoding="utf-8") as source:
+                return json.load(source)
+        except FileNotFoundError:
+            raise KeyError(name) from None
+
+    def _names(self):
+        try:
+            names = os.listdir(self._directory)
+        except FileNotFoundError:
+            return []
+        return sorted(name[:-5] for name in names if name.endswith(".json"))
+
+    def __call__(self, function):
+        """The marker: `@shared` in front of a top-level function."""
+        if not inspect.isfunction(function) or function.__name__ != function.__qualname__:
+            raise TypeError("@shared marks a top-level function (def or async def), not a lambda, method or nested function")
+        if not inspect.getdoc(function):
+            raise ValueError(f"shared function {function.__name__!r} needs a docstring: it is how other sessions find it")
+        lines = inspect.cleandoc("\n" + inspect.getsource(function)).splitlines()
+        source = "\n".join(line for line in lines if line.strip() != "@shared") + "\n"
+        body = ast.parse(source).body
+        if len(body) != 1 or not isinstance(body[0], (ast.FunctionDef, ast.AsyncFunctionDef)):
+            raise TypeError("@shared goes on its own line directly above one function")
+        self._write(function.__name__, {"kind": "function", "source": source, "doc": inspect.getdoc(function),
+                                        "signature": function.__name__ + str(inspect.signature(function))})
+        self.broken.pop(function.__name__, None)
+        return function
+
+    def __setitem__(self, name, value):
+        self._write(name, {"kind": "variable", "value": value})
+
+    def __getitem__(self, name):
+        record = self._read(name)
+        if record.get("kind") == "function":
+            return globals()[name]
+        return _objects(record.get("value"))
+
+    def __contains__(self, name):
+        return isinstance(name, str) and bool(self._KEY.fullmatch(name)) and os.path.isfile(self._path(name))
+
+    def __delitem__(self, name):
+        record = self._read(name)
+        os.remove(self._path(name))
+        self.broken.pop(name, None)
+        if record.get("kind") == "function":
+            globals().pop(name, None)
+
+    def source(self, name):
+        """The kept source of a shared function."""
+        record = self._read(name)
+        if record.get("kind") != "function":
+            raise KeyError(f"{name!r} is a shared variable, not a function")
+        return Text(record["source"])
+
+    def list(self):
+        """What is shared: [{name, kind, signature, doc, seat, session, at}] for
+        functions, {name, kind, bytes, ...} for variables, then this session's
+        watched store keys as kind "watched"."""
+        rows = []
+        for name in self._names():
+            try:
+                record = self._read(name)
+            except (KeyError, ValueError):
+                continue
+            row = {key: record.get(key) for key in ("name", "kind", "signature", "doc", "seat", "session", "at")
+                   if record.get(key) is not None}
+            if record.get("kind") == "variable":
+                row["bytes"] = os.path.getsize(self._path(name))
+            if name in self.broken:
+                row["broken"] = self.broken[name]
+            rows.append(row)
+        try:
+            watched = [] if _remote else watch.list()
+        except BaseException:
+            watched = []
+        for item in watched or []:
+            rows.append({**item, "name": item.get("key"), "kind": "watched"})
+        return Rows(_objects(rows))
+
+    def _load(self, reserved):
+        """Define every kept function as a global before the run's own source."""
+        self._reserved = frozenset(reserved)
+        for name in self._names():
+            try:
+                record = self._read(name)
+                if record.get("kind") != "function":
+                    continue
+                source, file = record["source"], f"<shared {name}>"
+                linecache.cache[file] = (len(source), None, source.splitlines(True), file)
+                exec(compile(source, file, "exec"), globals())
+            except BaseException as error:
+                self.broken[name] = f"{type(error).__name__}: {error}"
+
+    def __repr__(self):
+        return f"<shared {self._names()}>"
+
+
 class Den:
     """The formal loop as functions over the `bboxy450-den` checker. Each returns
     data and prints nothing; a verdict (unsound, does not conform) is a value,
@@ -2922,6 +3073,10 @@ execution = _objects({**_launch["context"], "execution_id": _execution})
 workspace = execution.get("workspace")
 # Regular imports from the actual source checkout work just as local scripts do.
 sys.path.insert(0, os.getcwd())
+shared = Shared(os.path.expanduser(_launch["shared"]),
+                {"seat": _launch["context"].get("seat_id"),
+                 "session": os.path.basename(os.path.dirname(os.path.dirname(_launch["state"])))})
+shared._load(globals())
 
 _NAME = "<python_execute>"
 

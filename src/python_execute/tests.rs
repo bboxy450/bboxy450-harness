@@ -4152,3 +4152,140 @@ async fn store_change_uses_idle_wake_and_stop_retires_queued_work() {
     assert!(event.admit(&[]).await.is_none());
     rig.close().await;
 }
+
+// A plain def lasts one run. `@shared` keeps a function, by its source, for
+// every later run of this session and of any other session beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_definitions_are_explicit_and_reach_another_session() {
+    let rig = Rig::start().await;
+    let first = rig
+        .run(
+            r#"
+def local_only():
+    return 1
+
+@shared
+def double(n: int = 2):
+    """Twice n, summed with a module the body imports."""
+    import math
+    return int(math.fsum([n, n]))
+
+shared["limits"] = {"jobs": 2}
+
+def raised(kind, action):
+    try:
+        action()
+    except kind as error:
+        return str(error)
+
+def undocumented():
+    return 1
+
+def outer():
+    def inner():
+        """Nested."""
+    return inner
+
+{
+    "now": double(4),
+    "no_doc": raised(ValueError, lambda: shared(undocumented)),
+    "nested": raised(TypeError, lambda: shared(outer())),
+    "reserved": raised(ValueError, lambda: shared.__setitem__("store", 1)),
+}
+"#,
+        )
+        .await;
+    assert_eq!(first["status"], "completed", "{first}");
+    let out = &first["emitted"][0];
+    assert_eq!(out["now"], 8);
+    assert!(out["no_doc"].as_str().unwrap().contains("docstring"), "{out}");
+    assert!(out["nested"].as_str().unwrap().contains("top-level"), "{out}");
+    assert!(out["reserved"].as_str().unwrap().contains("built-in"), "{out}");
+    let shared = rig._dir.path().join("python-shared");
+    assert!(shared.join("double.json").is_file(), "kept beside the sessions");
+    // One definition that cannot compile must not stop any run.
+    tokio::fs::write(
+        shared.join("bad.json"),
+        br#"{"kind":"function","name":"bad","source":"def bad(:\n"}"#,
+    )
+    .await
+    .unwrap();
+    let second = rig
+        .run(
+            r#"
+watch(store, "ci", wake=False)
+rows = shared.list()
+{
+    "local": "local_only" in globals(),
+    "value": double(5),
+    "doc": double.__doc__.strip(),
+    "limits": shared["limits"],
+    "source": shared.source("double"),
+    "double": next(row for row in rows if row.name == "double"),
+    "kinds": sorted([row.name, row.kind] for row in rows),
+    "broken": sorted(shared.broken),
+    "bad": "broken" in next(row for row in rows if row.name == "bad"),
+}
+"#,
+        )
+        .await;
+    assert_eq!(second["status"], "completed", "{second}");
+    let out = &second["emitted"][0];
+    assert_eq!(out["local"], false, "an unmarked def stays in its run");
+    assert_eq!(out["value"], 10);
+    assert_eq!(out["doc"], "Twice n, summed with a module the body imports.");
+    assert_eq!(out["limits"], json!({"jobs":2}));
+    let source = out["source"].as_str().unwrap();
+    assert!(
+        source.starts_with("def double(n: int = 2):") && !source.contains("@shared"),
+        "{source}"
+    );
+    assert_eq!(out["double"]["kind"], "function");
+    assert_eq!(out["double"]["signature"], "double(n: int = 2)");
+    assert_eq!(out["double"]["doc"], out["doc"]);
+    assert_eq!(
+        out["kinds"],
+        json!([["bad","function"],["ci","watched"],["double","function"],["limits","variable"]])
+    );
+    assert_eq!(out["broken"], json!(["bad"]));
+    assert_eq!(out["bad"], true);
+
+    // Another session: a new id and store over the same harness home.
+    let Rig {
+        _dir: dir,
+        mut services,
+        ..
+    } = rig;
+    services.cancel_and_join().await.unwrap();
+    tokio::fs::remove_dir_all(dir.path().join("source"))
+        .await
+        .unwrap();
+    let other = Rig::start_in(dir, SessionId::new(), false).await;
+    let third = other
+        .run(
+            r#"
+before = double(6)
+@shared
+def double(n):
+    """Now three times n."""
+    return n * 3
+[before, store.keys(), [row.name for row in shared.list()]]
+"#,
+        )
+        .await;
+    assert_eq!(third["status"], "completed", "{third}");
+    assert_eq!(
+        third["emitted"][0],
+        json!([12, [], ["bad", "double", "limits"]]),
+        "the function crossed sessions; the store and its watches did not"
+    );
+    let fourth = other
+        .run("value = double(2)\ndel shared['double']\ndel shared['bad']\n[value, 'double' in globals(), 'double' in shared]")
+        .await;
+    assert_eq!(fourth["emitted"][0], json!([6, false, false]), "{fourth}");
+    let fifth = other
+        .run("['double' in globals(), shared.broken, [row.name for row in shared.list()]]")
+        .await;
+    assert_eq!(fifth["emitted"][0], json!([false, {}, ["limits"]]), "{fifth}");
+    other.close().await;
+}
