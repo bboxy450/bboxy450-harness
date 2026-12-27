@@ -204,7 +204,7 @@ impl Service {
         tokio::fs::rename(temporary, self.cron_path()).await
     }
 
-    fn listing(jobs: &[Job]) -> Value {
+    pub(super) fn listing(jobs: &[Job]) -> Value {
         let now = now_seconds();
         json!({"jobs":jobs.iter().map(|job| json!({
             "id":job.id,

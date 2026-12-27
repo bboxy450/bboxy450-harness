@@ -1486,6 +1486,114 @@ assert focus.set("  fix latency ") == "fix latency"
     rig.close().await;
 }
 
+// G5 of research/event-driven-swarm-review: one call names every wake source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wakes_view_lists_rules_cron_and_waking_watches_in_one_call() {
+    let (wake, _inbox) = mpsc::channel(4);
+    let dir = tempfile::tempdir().unwrap();
+    let rig = Rig::start_with_completion(dir, SessionId::new(), true, Some(wake)).await;
+    let added = rig
+        .call(
+            "cron",
+            json!({"schedule":"@daily","prompt":"check the build"}),
+        )
+        .await;
+    let id = added["id"].as_str().expect("job id").to_owned();
+    let value = rig
+        .run(
+            r#"
+from unittest.mock import Mock
+bboxy = Mock()
+bboxy.attention_get.return_value = {
+    "always_wake": ["operator_conversation"], "defaults": {"event": "inbox"}, "muted": False,
+    "policy": {"rules": [{"destination": "channels/builds", "class": "event", "mode": "wake"}]},
+    "tasks": [{"path": "tasks/a"}]}
+watch(store, "ci")
+watch(store, "quiet", wake=False)
+view = attention.wakes()
+{"always": view.always, "event": view.defaults.event, "rules": [r.destination for r in view.rules],
+ "tasks": [t.path for t in view.tasks], "cron": [(j.id, j.schedule, j.prompt) for j in view.cron],
+ "watches": [w.key for w in view.watches], "runs": view.runs, "muted": view.muted, "mail": "mail_wait" in view.mail}
+"#,
+        )
+        .await;
+    assert_eq!(value["status"], "completed", "{value}");
+    let out = &value["emitted"][0];
+    assert_eq!(out["always"], json!(["operator_conversation"]));
+    assert_eq!(out["event"], "inbox");
+    assert_eq!(out["rules"], json!(["channels/builds"]));
+    assert_eq!(out["tasks"], json!(["tasks/a"]));
+    assert_eq!(out["cron"], json!([[id, "@daily", "check the build"]]));
+    assert_eq!(out["watches"], json!(["ci"]), "a watch that cannot wake is not a wake source");
+    assert_eq!(out["runs"], json!([]));
+    assert_eq!(out["muted"], false);
+    assert_eq!(out["mail"], true);
+    rig.close().await;
+}
+
+// G4: one worker in one call, and the refusing step is named with nothing after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn swarm_spawn_prepares_launches_and_delegates_and_names_the_refusing_step() {
+    let rig = Rig::start().await;
+    let value = rig
+        .run(
+            r#"
+class Fake:
+    """The mux's tools, scripted: a workspace that becomes ready on the second read."""
+    def __init__(self, final="ready", spawn=True):
+        self.final, self.spawn, self.calls, self.reads = final, spawn, [], 0
+    def workspace_prepare(self, **asked):
+        self.calls.append(("prepare", asked))
+        return {"workspace": {"workspace_id": "W", "revision": 1, "state": "preparing"}}
+    def workspace_get(self, workspace_id):
+        self.reads += 1
+        state = "preparing" if self.reads < 2 else self.final
+        return {"workspace": {"workspace_id": "W", "revision": 2, "state": state, "error": None if state == "ready" else "git_failed"}}
+    def python_execution_context(self):
+        return {"swarm_id": "S"}
+    def seat_spawn(self, **asked):
+        self.calls.append(("spawn", asked))
+        if not self.spawn: raise RuntimeError("rejected: tool requires oracle-class authority\n  hint")
+        return {"status": "applied", "seat_id": "E"}
+    def task_delegate(self, task_path, seat_id):
+        self.calls.append(("delegate", task_path, seat_id)); return {"task_status": "claimed"}
+good = Fake(); done = swarm.spawn("tasks/a", name="a", base="abc", server=good)
+bad = Fake(final="failed"); failed = swarm.spawn("tasks/a", server=bad)
+worker = Fake(spawn=False); refused = swarm.spawn("tasks/a", server=worker)
+{"done": [done.spawned, done.seat_id, done.workspace_id, [s.step for s in done.steps]], "calls": good.calls,
+ "failed": [failed.spawned, failed.seat_id, [(s.step, s.ok, s.detail) for s in failed.steps], [c[0] for c in bad.calls]],
+ "refused": [refused.spawned, refused.steps[-1], [c[0] for c in worker.calls]]}
+"#,
+        )
+        .await;
+    assert_eq!(value["status"], "completed", "{value}");
+    let out = &value["emitted"][0];
+    assert_eq!(
+        out["done"],
+        json!([true, "E", "W", ["workspace_prepare", "workspace_ready", "seat_spawn", "task_delegate"]])
+    );
+    assert_eq!(
+        out["calls"],
+        json!([
+            ["prepare", {"task_path": "tasks/a", "base": "abc"}],
+            ["spawn", {"swarm_id": "S", "workspace": {"id": "W", "expected_revision": 2},
+                "approved_profile": "bboxy450-harness", "harness_profile": "codex", "role": "executor", "name": "a"}],
+            ["delegate", "tasks/a", "E"]
+        ])
+    );
+    assert_eq!(
+        out["failed"],
+        json!([false, null, [["workspace_prepare", true, "preparing"],
+            ["workspace_ready", false, "workspace is failed, not ready: git_failed"]], ["prepare"]])
+    );
+    assert_eq!(
+        out["refused"],
+        json!([false, {"step": "seat_spawn", "ok": false, "detail": "rejected: tool requires oracle-class authority"},
+            ["prepare", "spawn"]])
+    );
+    rig.close().await;
+}
+
 // The goal stays in view: a run's result carries `focus` at most every two
 // minutes, never on the runs in between, and again once the time has passed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

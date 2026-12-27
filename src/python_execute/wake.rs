@@ -187,6 +187,24 @@ impl Service {
             )
     }
 
+    /// What this session holds that can start a turn in the caller's seat: cron
+    /// jobs, store watches and runs armed with a completion wake. A read of
+    /// state that already exists; the seat's message rules stay in the mux.
+    pub(super) async fn wakes(&self, run: &Run) -> Result<Value, Value> {
+        let context = run.record.lock().await.context.clone();
+        let cron = Self::listing(&self.0.cron.lock().await)["jobs"].take();
+        let watches = self.watch_request(run, &json!({"op":"list"})).await?;
+        let runs: Vec<_> = self.0.runs.lock().await.values().cloned().collect();
+        let mut armed = Vec::new();
+        for other in runs {
+            let record = other.record.lock().await;
+            if record.wake_pending && running(&record.status) && record.context == context {
+                armed.push(json!({"execution_id":record.execution_id,"status":record.status}));
+            }
+        }
+        Ok(json!({"cron":cron,"watches":watches,"runs":armed}))
+    }
+
     pub(super) async fn progress_wakes(&self, run: &Run, period: Duration) {
         let start = tokio::time::Instant::now();
         let mut ticks = tokio::time::interval_at(start + period, period);

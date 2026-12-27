@@ -1563,6 +1563,27 @@ class Attention:
         """Remove just this override and inherit the receiver defaults."""
         return self.set(destination, "default", kind=kind)
 
+    def wakes(self):
+        """Everything that can start a turn in this seat, in one call. Messages:
+        `always` (kinds no rule can turn down), `defaults` per class, your `rules`
+        and `muted`. Work: your live `tasks`. This session: `cron` jobs, store
+        `watches` that wake, and `runs` armed with a completion wake. `mail` says
+        how mail reaches you. An empty view means only a direct message wakes you."""
+        seat = bboxy.attention_get()
+        held = _rpc_sync("wakes", {})
+        return _objects({
+            "always": seat.get("always_wake") or [],
+            "defaults": seat.get("defaults") or {},
+            "rules": (seat.get("policy") or {}).get("rules") or [],
+            "muted": bool(seat.get("muted")),
+            "tasks": seat.get("tasks") or [],
+            "cron": held["cron"],
+            "watches": [w for w in held["watches"] if w.get("wake")],
+            "runs": held["runs"],
+            "mail": "no mail rule exists: mail wakes this seat only when a background run "
+                    "that waits on bboxy.mail_wait(...) returns; such a run is listed under runs",
+        })
+
 
 class Focus:
     """One current goal per Python session. Does not change delivery or task ownership."""
@@ -1768,6 +1789,61 @@ class Swarm:
                          workspace_id=entry.get("workspace_id"),
                          expected_revision=entry.get("revision")).get("workspace") or {}).get("state"))
         return _objects({"banished": all(s["ok"] for s in steps), "steps": steps})
+
+    def spawn(self, task, *, swarm_id=None, name=None, profile="codex", role="executor",
+              base=None, wait=120, server=None):
+        """Start one worker on a task in one call: prepare its workspace, wait until
+        it is ready, launch a bboxy450-harness seat in it and delegate the task.
+        Returns `{spawned, seat_id, workspace_id, steps}`; each step is `{step, ok,
+        detail}` and a refusal is a step, so the blocker is named and nothing after
+        it runs. Fan out with a loop: `[swarm.spawn(t) for t in task_paths]`.
+        A spawned seat is ended by `swarm.banish(task)`."""
+        t = self._tools(server)
+        steps, found = [], {}
+
+        def step(label, action):
+            try:
+                steps.append({"step": label, "ok": True, "detail": action()})
+                return True
+            except Exception as error:  # a tool refusal is the finding
+                steps.append({"step": label, "ok": False, "detail": str(error).strip().splitlines()[0]})
+                return False
+
+        def done():
+            return _objects({"spawned": bool(steps) and all(s["ok"] for s in steps),
+                             "seat_id": found.get("seat"), "workspace_id": found.get("id"), "steps": steps})
+
+        def prepare():
+            asked = {"task_path": task, **({"base": base} if base else {})}
+            found.update(t.workspace_prepare(**asked).get("workspace") or {})
+            found["id"] = found.get("workspace_id")
+            return found.get("state")
+
+        def ready():
+            deadline = time.monotonic() + wait
+            while found.get("state") == "preparing" and time.monotonic() < deadline:
+                time.sleep(0.5)
+                found.update(t.workspace_get(workspace_id=found["id"]).get("workspace") or {})
+            if found.get("state") != "ready":
+                raise RuntimeError(f"workspace is {found.get('state')}, not ready"
+                                   + (f": {found.get('error')}" if found.get("error") else ""))
+            return "ready"
+
+        def launch():
+            context = {} if swarm_id else t.python_execution_context()
+            swarm = swarm_id or context.get("swarm_id") or (context.get("context") or {}).get("swarm_id")
+            asked = {"swarm_id": swarm, "workspace": {"id": found["id"], "expected_revision": found.get("revision")},
+                     "approved_profile": "bboxy450-harness", "harness_profile": profile, "role": role,
+                     **({"name": name} if name else {})}
+            found["seat"] = t.seat_spawn(**asked).get("seat_id")
+            if not found["seat"]:
+                raise RuntimeError("seat_spawn returned no seat_id")
+            return found["seat"]
+
+        if (step("workspace_prepare", prepare) and step("workspace_ready", ready)
+                and step("seat_spawn", launch)):
+            step("task_delegate", lambda: t.task_delegate(task_path=task, seat_id=found["seat"]).get("task_status"))
+        return done()
 
 
 class Ios:

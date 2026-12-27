@@ -304,6 +304,7 @@ impl Service {
                     .map_err(|_| fault("execution_storage", "cannot persist the reminder"))?;
                 Ok(Value::Null)
             }
+            Some("wakes") => self.wakes(&run).await,
             Some("watch") => {
                 // A suspended reader must leave room for the writer and stop.
                 drop(_callback);
