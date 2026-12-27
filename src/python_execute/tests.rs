@@ -2395,6 +2395,49 @@ early = swarm.banish("tasks/a", server=Fake(status="claimed"))
     );
 }
 
+// A seat is refused the operator's unassigned inventory: the audit then reads
+// the swarm's assigned tasks instead of failing. Broken control: a server that
+// refuses every task_list still raises.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn swarm_audit_from_a_seat_reads_assigned_tasks_when_unassigned_is_refused() {
+    let rig = Rig::start().await;
+    let value = rig
+        .call(
+            "python_execute",
+            json!({"source":r#"
+class Seat:
+    def __init__(self, refuse_all=False):
+        self.refuse_all, self.calls = refuse_all, []
+    def seat_list(self, **kw):
+        return {"items": [{"record": {"id": "O", "name": "Solo", "role": {"name": "solo", "class": "oracle"},
+                                      "lifecycle": "open", "generation": 1, "tasks": ["t1"]},
+                           "adapter": {"state": "active"}, "process": {"state": "running", "code": 0}}]}
+    def task_list(self, **kw):
+        self.calls.append(sorted(kw))
+        if kw.get("include_unassigned") or self.refuse_all:
+            raise RuntimeError("rejected: unassigned task inventory requires the account operator")
+        return {"items": [{"path": "tasks/a", "metadata": {"status": "claimed", "assignee": "seat:O"}}]}
+    def workspace_audit(self):
+        return {"workspaces": [], "unmanaged_worktrees": []}
+seat = Seat(); report = swarm.audit(server=seat, free_gib=44)
+try:
+    swarm.audit(server=Seat(refuse_all=True), free_gib=44); control = "no error"
+except RuntimeError as e:
+    control = str(e)
+{"sound": report.sound, "calls": seat.calls, "control": control}
+"#}),
+        )
+        .await;
+    assert_eq!(value["status"], "completed", "{value}");
+    let out = &value["result"];
+    assert_eq!(out["sound"], true, "{out}");
+    assert_eq!(out["calls"], json!([["include_unassigned"], []]));
+    assert_eq!(
+        out["control"],
+        "rejected: unassigned task inventory requires the account operator"
+    );
+}
+
 // The formal loop returns data: a verdict is a value, a crash or a missing
 // checker raises. A scripted `bboxy450-den` on PATH stands in for the checker.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

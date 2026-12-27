@@ -1637,7 +1637,12 @@ class Swarm:
         if seats is None:
             seats = self._pages(t.seat_list)
         if tasks is None:
-            tasks = self._pages(t.task_list, include_unassigned=True)
+            # Unassigned tasks are the operator's inventory; a seat is refused
+            # and audits the tasks its swarm's seats hold.
+            try:
+                tasks = self._pages(t.task_list, include_unassigned=True)
+            except Exception:
+                tasks = self._pages(t.task_list)
         if workspaces is None:
             workspaces = t.workspace_audit()
         if free_gib is None:
