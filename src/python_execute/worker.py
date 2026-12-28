@@ -1797,9 +1797,22 @@ class Swarm:
         Returns `{spawned, seat_id, workspace_id, steps}`; each step is `{step, ok,
         detail}` and a refusal is a step, so the blocker is named and nothing after
         it runs. Fan out with a loop: `[swarm.spawn(t) for t in task_paths]`.
-        A spawned seat is ended by `swarm.banish(task)`."""
+        A spawned seat is ended by `swarm.banish(task)`.
+        Safe to repeat after a lost reply: a task that already has an owner starts
+        nothing and returns `{spawned: False, already: True, seat_id}`."""
         t = self._tools(server)
         steps, found = [], {}
+        try:
+            item = t.task_status(task_path=task)
+            meta = (item.get("item") or item).get("metadata") or {}
+        except Exception:  # no status to read: spawn as asked
+            meta = {}
+        if meta.get("assignee") and meta.get("status") not in (None, "open"):
+            owner = str(meta["assignee"]).removeprefix("seat:")
+            steps.append({"step": "task_status", "ok": True,
+                          "detail": f"already {meta.get('status')}, owned by {owner}"})
+            return _objects({"spawned": False, "already": True, "seat_id": owner,
+                             "workspace_id": None, "steps": steps})
 
         def step(label, action):
             try:
@@ -1810,7 +1823,7 @@ class Swarm:
                 return False
 
         def done():
-            return _objects({"spawned": bool(steps) and all(s["ok"] for s in steps),
+            return _objects({"spawned": bool(steps) and all(s["ok"] for s in steps), "already": False,
                              "seat_id": found.get("seat"), "workspace_id": found.get("id"), "steps": steps})
 
         def prepare():
@@ -1844,6 +1857,24 @@ class Swarm:
                 and step("seat_spawn", launch)):
             step("task_delegate", lambda: t.task_delegate(task_path=task, seat_id=found["seat"]).get("task_status"))
         return done()
+
+    SETTLED = ("reported", "accepted", "done")
+
+    def wait(self, task, *, timeout=600, every=5, server=None):
+        """Wait until a task is reported, accepted or done, or `timeout` seconds pass.
+        Returns `{task, status, settled, waited}`; a timeout is `settled: False`, not
+        an exception. A wait that outlasts the call keeps running and wakes you with
+        this result, so start it and end the turn instead of polling by hand."""
+        t = self._tools(server)
+        start = time.monotonic()
+        while True:
+            item = t.task_status(task_path=task)
+            state = ((item.get("item") or item).get("metadata") or {}).get("status")
+            waited = time.monotonic() - start
+            if state in self.SETTLED or waited >= timeout:
+                return _objects({"task": task, "status": state, "settled": state in self.SETTLED,
+                                 "waited": round(waited, 1)})
+            time.sleep(max(0.0, min(every, timeout - waited)))
 
 
 class Ios:

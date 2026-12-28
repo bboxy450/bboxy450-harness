@@ -509,7 +509,10 @@ impl App {
                         .chars()
                         .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
                         .collect();
-                    if !text.is_empty() {
+                    if text.len() >= super::attachments::PASTE_ATTACH_BYTES {
+                        self.view
+                            .intake(super::attachments::Intake::Text(text), &self.bridge);
+                    } else if !text.is_empty() {
                         self.edit(Edit::Insert(text));
                     }
                 }

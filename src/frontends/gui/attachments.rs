@@ -28,6 +28,8 @@ pub enum Intake {
         bytes: Vec<u8>,
         png: fn(&[u8]) -> Result<Vec<u8>, String>,
     },
+    /// A pasted text of `PASTE_ATTACH_BYTES` or more: an attachment, not draft text.
+    Text(String),
 }
 #[derive(Debug)]
 pub struct Attachment {
@@ -251,6 +253,50 @@ pub fn linked(path: &Path, bytes: u64) -> Attachment {
         marker: None,
     }
 }
+/// A paste this large becomes an attachment instead of filling the draft.
+pub const PASTE_ATTACH_BYTES: usize = 32 * 1024;
+/// A large pasted text. Up to `MAX_FILE_BYTES` it is its own inlined block; a
+/// longer one is kept as a private file under `saved` and linked by path, so
+/// the draft and the transcript stay readable either way.
+pub fn pasted_saving(text: String, saved: &Path) -> Result<Attachment, String> {
+    let label = format!("Pasted text · {} KiB", text.len().div_ceil(1024));
+    if text.len() <= MAX_FILE_BYTES {
+        return Ok(Attachment {
+            id: OpId::new().to_string(),
+            label,
+            block: InputBlock::Text {
+                text: format!("Pasted text:\n{text}"),
+            },
+            preview: None,
+            custody: None,
+            marker: None,
+        });
+    }
+    if text.len() as u64 > MAX_SAVED_BYTES {
+        return Err("Pasted text exceeds the 1 GiB limit".into());
+    }
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let folder = saved.join(OpId::new().to_string());
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&folder)
+        .map_err(|_| "Attachment folder unavailable")?;
+    let copy = folder.join("pasted.txt");
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&copy)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, text.as_bytes()));
+    if written.is_err() {
+        let _ = std::fs::remove_dir_all(&folder);
+        return Err("Could not save the pasted text".into());
+    }
+    let mut attachment = linked(&copy, text.len() as u64);
+    attachment.label = label;
+    Ok(attachment)
+}
 pub fn read_file(root: &Path, path: &Path) -> Result<Attachment, String> {
     read_file_saving(root, path, &saved_dir())
 }
@@ -408,4 +454,48 @@ pub fn image(bytes: Vec<u8>, label: String) -> Result<Attachment, String> {
         custody: Some(custody),
         marker: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A large paste never lands in the draft: it is one inlined block up to the
+    // inline limit, and beyond it a private file the message names by path.
+    #[test]
+    fn a_large_paste_is_inlined_as_a_block_or_saved_and_linked() {
+        let saved = std::env::temp_dir().join(format!("bboxy-paste-{}", OpId::new()));
+        let small = "a".repeat(PASTE_ATTACH_BYTES);
+        let inline = pasted_saving(small.clone(), &saved).unwrap();
+        assert_eq!(inline.label, "Pasted text · 32 KiB");
+        let InputBlock::Text { text } = &inline.block else {
+            panic!("a pasted text is a text block")
+        };
+        assert_eq!(text, &format!("Pasted text:\n{small}"));
+        assert!(!saved.exists(), "an inlined paste writes nothing");
+
+        let large = "línea\n".repeat(MAX_FILE_BYTES / 4);
+        assert!(large.len() > MAX_FILE_BYTES);
+        let linked = pasted_saving(large.clone(), &saved).unwrap();
+        let InputBlock::Text { text } = &linked.block else {
+            panic!("a linked paste is a text block")
+        };
+        let path = text
+            .lines()
+            .next()
+            .and_then(|l| l.strip_prefix("Attached file: "))
+            .expect("the block names the saved path");
+        assert!(Path::new(path).starts_with(&saved) && path.ends_with("pasted.txt"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), large);
+        assert!(
+            !text.contains("línea\nlínea"),
+            "the body stays out of the message"
+        );
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        std::fs::remove_dir_all(&saved).unwrap();
+    }
 }

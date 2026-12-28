@@ -365,6 +365,9 @@ impl HarnessView {
                 }
                 Intake::Png(bytes) => vec![attachments::image(bytes, "Pasted image".into())?],
                 Intake::Remote { path, bytes } => vec![attachments::linked(&path, bytes)],
+                Intake::Text(text) => {
+                    vec![attachments::pasted_saving(text, &attachments::saved_dir())?]
+                }
                 Intake::Files(paths) => {
                     if paths.len() > 8 {
                         return Err("At most eight attachments per draft".into());

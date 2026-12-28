@@ -1619,6 +1619,59 @@ worker = Fake(spawn=False); refused = swarm.spawn("tasks/a", server=worker)
     rig.close().await;
 }
 
+// A repeated spawn after a lost reply starts nothing, and a wait returns when the
+// task settles or its time is up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn swarm_spawn_is_safe_to_repeat_and_wait_returns_when_the_task_settles() {
+    let rig = Rig::start().await;
+    let value = rig
+        .run(
+            r#"
+class Fake:
+    def __init__(self, states):
+        self.states, self.calls = list(states), []
+    def task_status(self, task_path):
+        self.calls.append("status")
+        state = self.states.pop(0) if len(self.states) > 1 else self.states[0]
+        return {"metadata": {"status": state, "assignee": None if state == "open" else "seat:E"}}
+    def workspace_prepare(self, **asked):
+        self.calls.append("prepare")
+        return {"workspace": {"workspace_id": "W", "revision": 1, "state": "ready"}}
+    def python_execution_context(self):
+        return {"swarm_id": "S"}
+    def seat_spawn(self, **asked):
+        self.calls.append("spawn"); return {"seat_id": "E"}
+    def task_delegate(self, task_path, seat_id):
+        self.calls.append("delegate"); return {"task_status": "claimed"}
+fresh = Fake(["open"]); first = swarm.spawn("tasks/a", server=fresh)
+owned = Fake(["claimed"]); again = swarm.spawn("tasks/a", server=owned)
+slow = Fake(["claimed", "claimed", "reported"]); settled = swarm.wait("tasks/a", every=0.01, server=slow)
+stuck = Fake(["claimed"]); late = swarm.wait("tasks/a", timeout=0.05, every=0.01, server=stuck)
+{"first": [first.spawned, first.already, fresh.calls],
+ "again": [again.spawned, again.already, again.seat_id, again.steps[0].detail, owned.calls],
+ "settled": [settled.status, settled.settled, slow.calls],
+ "late": [late.status, late.settled, late.waited >= 0.05]}
+"#,
+        )
+        .await;
+    assert_eq!(value["status"], "completed", "{value}");
+    let out = &value["emitted"][0];
+    assert_eq!(
+        out["first"],
+        json!([true, false, ["status", "prepare", "spawn", "delegate"]])
+    );
+    assert_eq!(
+        out["again"],
+        json!([false, true, "E", "already claimed, owned by E", ["status"]])
+    );
+    assert_eq!(
+        out["settled"],
+        json!(["reported", true, ["status", "status", "status"]])
+    );
+    assert_eq!(out["late"], json!(["claimed", false, true]));
+    rig.close().await;
+}
+
 // The goal stays in view: a run's result carries `focus` at most every two
 // minutes, never on the runs in between, and again once the time has passed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
