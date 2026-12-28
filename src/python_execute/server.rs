@@ -35,7 +35,7 @@ impl Drop for ArtifactDispatch<'_> {
 pub fn catalogue() -> Vec<Value> {
     let id = json!({"type":"string","pattern":"^[0-7][0-9A-HJKMNP-TV-Z]{25}$"});
     [
-        ("python_execute","Run Python in the workspace. Return the final expression or emit(value). Find current MCP names and argument signatures with `tools.search('task status')`, then call tools.<server>.<tool>(...) with those keywords. No await required. Combine calls in one program and return only the relevant data. Use python_execute_orient for available servers, examples and limits. Helpers include sh, fs, store, sql, attention, focus, den and loop. A long run returns an execution_id. If completion_wake is pending, end the turn and wait for the wake. Otherwise inspect python_execution_get with that ID before retrying any effect.",json!({"source":{"type":"string","minLength":1,"maxLength":SOURCE,"description":"Python source. Top-level await is allowed and optional."},"inputs":{"description":"Optional JSON, available as `inputs`"},"timeout_ms":{"type":"integer","minimum":10,"maximum":TIMEOUT,"description":"Wall limit for the run; default 36000000 (10 hours), at most 86400000 (24 hours)."},"wait_ms":{"type":"integer","minimum":0,"description":"How long this call waits for the result; default and maximum 25000. 0 returns a handle at once."},"op_id":id,"host":{"type":"string","maxLength":255,"description":"Run on this machine over ssh instead (a name, user@name or ssh config alias): the same run, results and nested tool calls; sh and fs act on that machine."}}),vec!["source"]),
+        ("python_execute","Run Python in the workspace. Return the final expression or emit(value). Find current MCP names and argument signatures with `tools.search('task status')`, then call tools.<server>.<tool>(...) with those keywords. No await required. Combine calls in one program and return only the relevant data. Use python_execute_orient for available servers, examples and limits. Helpers include sh, fs, host, store, sql, attention, focus, den and loop. A long run returns an execution_id. If completion_wake is pending, end the turn and wait for the wake. Otherwise inspect python_execution_get with that ID before retrying any effect.",json!({"source":{"type":"string","minLength":1,"maxLength":SOURCE,"description":"Python source. Top-level await is allowed and optional."},"inputs":{"description":"Optional JSON, available as `inputs`"},"timeout_ms":{"type":"integer","minimum":10,"maximum":TIMEOUT,"description":"Wall limit for the run; default 36000000 (10 hours), at most 86400000 (24 hours)."},"wait_ms":{"type":"integer","minimum":0,"description":"How long this call waits for the result; default and maximum 25000. 0 returns a handle at once."},"op_id":id,"host":{"type":"string","maxLength":255,"description":"Move the whole run to another machine over ssh: a machine name from Settings (the run starts in its directory) or an ssh destination (name, user@name, ssh config alias). sh, fs and store act there; tool calls still answer from here. \"local\" is this machine. To reach machines from a run here, use host('name').sh(...) in the source instead."}}),vec!["source"]),
         ("python_execution_get","Read a Python run that outlived its call, in the same shape python_execute returns, waiting for completion up to wait_ms (default and maximum 25000). When completion_wake is pending, end this turn and wait for the wake. Use this tool to inspect retained results. Pass next_cursor as cursor to read output that was cut. detail=true returns the full record instead: context, nested call receipts with digests, pid, exit code, signal and output chunks per stream (base64 for bytes that are not UTF-8). child:N:OFFSET reads exact JSON result bytes for nested receipt N.",json!({"execution_id":id,"cursor":{"type":"string","maxLength":256},"wait_ms":{"type":"integer","minimum":0},"detail":{"type":"boolean","description":"Return the full execution record; default false."}}),vec!["execution_id"]),
         ("python_execution_cancel","Cancel new work and retire the exact owned Python/command children. Earlier writes may have completed; inspect receipts. No script replay or rollback.",json!({"execution_id":id,"op_id":id}),vec!["execution_id"]),
         ("cron","Schedule a prompt to be fed into this seat as a new turn, the way a Python completion wake arrives. {schedule, prompt} adds a job: schedule is five-field cron in local time (`*/15 * * * *`, `30 9 * * 1-5`) or @hourly/@daily/@weekly/@monthly. {delete: id} removes one. {} lists jobs with their next fire time. A prompt is delivered at the next idle boundary and never stacks; jobs persist for this session.",json!({"schedule":{"type":"string","maxLength":256},"prompt":{"type":"string","maxLength":16384},"delete":id}),vec![]),
@@ -385,6 +385,7 @@ impl Service {
                     .map_err(|_| fault("execution_storage", "cannot persist edits"))?;
                 Ok(Value::Null)
             }
+            Some("hosts") => Ok(json!(remote::machines())),
             Some("available") => {
                 let name = args["name"]
                     .as_str()
@@ -445,6 +446,11 @@ impl Service {
                         args["server"].as_str().unwrap_or_default(),
                         args["tool"].as_str().unwrap_or_default()
                     ),
+                    // A helper names what it does (`read notes.txt`) rather
+                    // than the shell line that does it.
+                    _ if args["label"].is_string() => {
+                        args["label"].as_str().unwrap_or_default().to_owned()
+                    }
                     Some([shell, flag, line]) if shell == "/bin/sh" && flag == "-c" => {
                         line.as_str().unwrap_or_default().to_owned()
                     }
@@ -454,6 +460,11 @@ impl Service {
                         .collect::<Vec<_>>()
                         .join(" "),
                     None => kind.to_owned(),
+                };
+                // A command that ran on another machine says where, first.
+                let label = match args["host"].as_str() {
+                    Some(host) if kind == "command" => format!("{host}: {label}"),
+                    _ => label,
                 };
                 let label = self.0.redactor.value(json!(label));
                 let label: String = label
@@ -704,16 +715,47 @@ impl Service {
                 ));
             }
         };
-        let executable = process::resolve_in(program, cwd.clone())
-            .await
-            .ok_or_else(|| {
-                fault(
-                    "command_unavailable",
-                    &format!("executable is not available: {program}"),
-                )
-            })?;
-        let mut command = tokio::process::Command::new(executable);
-        command.args(&argv[1..]);
+        // `host("name")` and `local`: the same command on the machine named.
+        // The ssh process runs here, in the run's directory; `cwd` is a path there.
+        let host = match &args["host"] {
+            Value::Null => None,
+            Value::String(host) if host == "local" => None,
+            Value::String(host) => Some(host.as_str()),
+            _ => return Err(fault("invalid_arguments", remote::HOST)),
+        };
+        let (command, cwd, shown) = match host {
+            Some(host) => {
+                let target = remote::resolve(host).map_err(|e| fault("invalid_arguments", &e))?;
+                let there = args["cwd"].as_str();
+                let command = remote::command(&target, there, &argv)
+                    .map_err(|e| fault("invalid_arguments", &e))?;
+                remote::connect(&target).await.map_err(|e| {
+                    let mut error = fault(
+                        "host_unavailable",
+                        &self.0.redactor.scrub(&remote::unreachable(host, &e)),
+                    );
+                    error["host"] = json!(host);
+                    error
+                })?;
+                let shown = json!(there.or(target.directory.as_deref()).unwrap_or("~"));
+                (command, run.record.lock().await.cwd.clone(), shown)
+            }
+            None => {
+                let executable =
+                    process::resolve_in(program, cwd.clone())
+                        .await
+                        .ok_or_else(|| {
+                            fault(
+                                "command_unavailable",
+                                &format!("executable is not available: {program}"),
+                            )
+                        })?;
+                let mut command = tokio::process::Command::new(executable);
+                command.args(&argv[1..]);
+                let shown = json!(cwd);
+                (command, cwd, shown)
+            }
+        };
         let input = args["input_base64"]
             .as_str()
             .map(|s| STANDARD.decode(s))
@@ -765,7 +807,7 @@ impl Service {
         let stdout_resource = save("stdout", output.stdout.clone()).await?;
         let stderr_resource = save("stderr", output.stderr.clone()).await?;
         Ok(
-            json!({"process_id":output.pid,"child_request_id":operation,"cwd":cwd,"exit_code":output.code,"signal":output.signal,
+            json!({"process_id":output.pid,"child_request_id":operation,"cwd":shown,"host":args["host"],"exit_code":output.code,"signal":output.signal,
             "stdout":String::from_utf8_lossy(&output.stdout),"stderr":String::from_utf8_lossy(&output.stderr),
             "stdout_base64":STANDARD.encode(&output.stdout),"stderr_base64":STANDARD.encode(&output.stderr),
             "stdout_total_bytes":output.stdout_bytes,"stderr_total_bytes":output.stderr_bytes,"retained_limit_bytes":OUTPUT,

@@ -696,8 +696,18 @@ emit({"names": dir(found), "same": found["my-logs"] is logs, "methods": dir(logs
     );
     assert_eq!(out["first"], "select 1 where kind = ?");
     assert_eq!(out["echoed"], json!({"method":"echo","args":{"text":"hi"}}));
-    assert!(out["absent"].as_str().unwrap().contains("it has: echo, sql"));
-    assert!(out["nowhere"].as_str().unwrap().contains("enabled: my-logs"));
+    assert!(
+        out["absent"]
+            .as_str()
+            .unwrap()
+            .contains("it has: echo, sql")
+    );
+    assert!(
+        out["nowhere"]
+            .as_str()
+            .unwrap()
+            .contains("enabled: my-logs")
+    );
     assert!(out["doc"].as_str().unwrap().starts_with("sql(query: str"));
     rig.close().await;
 }
@@ -2413,8 +2423,18 @@ shutil.rmtree(os.path.dirname(root))
     assert_eq!(out["made"], true);
     assert_eq!(out["again"], "refused");
     assert_eq!(out["kept"], true);
-    assert_eq!(out["calls"], json!(["new", "new"]), "a failed build never reaches the store");
-    assert!(out["built"].as_str().unwrap().contains("Cargo.toml has no package name"), "{out}");
+    assert_eq!(
+        out["calls"],
+        json!(["new", "new"]),
+        "a failed build never reaches the store"
+    );
+    assert!(
+        out["built"]
+            .as_str()
+            .unwrap()
+            .contains("Cargo.toml has no package name"),
+        "{out}"
+    );
     assert_eq!(out["guide"], "Servitors guide");
     rig.close().await;
 }
@@ -2978,10 +2998,12 @@ async fn every_completion_wake_carries_the_seats_reminder() {
         let (brief, wake) = text.split_once("</seat-attention>\n\n").unwrap();
         let record: Value = serde_json::from_str(wake.rsplit_once('\n').unwrap().1).unwrap();
         assert_eq!(record["status"], status, "{text}");
-        assert!(record.get("reminder").is_none(), "words first, not data: {text}");
+        assert!(
+            record.get("reminder").is_none(),
+            "words first, not data: {text}"
+        );
         assert_eq!(
-            brief,
-            "<seat-attention>Focus: \"ship the release\". 1 live task, nothing due.",
+            brief, "<seat-attention>Focus: \"ship the release\". 1 live task, nothing due.",
             "{text}"
         );
         done.settled.send(true).unwrap();
@@ -3017,7 +3039,9 @@ async fn a_queued_wake_carries_the_reminder_at_admission() {
         panic!("one completion message")
     };
     assert!(
-        text.starts_with("<seat-attention>Focus: \"B\". 1 live task, nothing due.</seat-attention>\n\n"),
+        text.starts_with(
+            "<seat-attention>Focus: \"B\". 1 live task, nothing due.</seat-attention>\n\n"
+        ),
         "{text}"
     );
     assert_eq!(
@@ -3082,16 +3106,33 @@ async fn a_runs_own_result_does_not_silence_its_completion_wake() {
         "{first}"
     );
     let said: Value =
-        serde_json::from_str(&std::fs::read_to_string(root.join("attention-ledger")).unwrap()).unwrap();
-    assert!(said["result"].is_string() && said["wake"].is_string(), "both channels asked: {said}");
+        serde_json::from_str(&std::fs::read_to_string(root.join("attention-ledger")).unwrap())
+            .unwrap();
+    assert!(
+        said["result"].is_string() && said["wake"].is_string(),
+        "both channels asked: {said}"
+    );
     let second = wake_text(as_result).await;
-    assert!(second.starts_with("Python execution completion."), "unchanged: {second}");
-    let third = wake_text(&format!("tools.native.attention_set(focus='B'); {as_result}")).await;
-    assert!(third.starts_with("<seat-attention>Focus: \"B\"."), "a change is said: {third}");
+    assert!(
+        second.starts_with("Python execution completion."),
+        "unchanged: {second}"
+    );
+    let third = wake_text(&format!(
+        "tools.native.attention_set(focus='B'); {as_result}"
+    ))
+    .await;
+    assert!(
+        third.starts_with("<seat-attention>Focus: \"B\"."),
+        "a change is said: {third}"
+    );
     // Broken control: a result that asks as a wake (0.3.14) silences its wake.
     let broken =
-        wake_text("tools.native.attention_set(focus='C'); tools.native.attention_get(wake=True)").await;
-    assert!(broken.starts_with("Python execution completion."), "the control must be silent: {broken}");
+        wake_text("tools.native.attention_set(focus='C'); tools.native.attention_get(wake=True)")
+            .await;
+    assert!(
+        broken.starts_with("Python execution completion."),
+        "the control must be silent: {broken}"
+    );
     rig.close().await;
 }
 
@@ -3539,7 +3580,10 @@ out
         json!(["exploded", "KeyError: 'no idea'", {"unit": "points"}, "lower it second line", true])
     );
     // The surface's history is the stack of wins; the ledger's is every attempt.
-    assert_eq!(out["wins"], json!(["loop keep 5: lower it second line", "start"]));
+    assert_eq!(
+        out["wins"],
+        json!(["loop keep 5: lower it second line", "start"])
+    );
     assert_eq!(out["commits"], 9);
     assert_eq!(out["tidy"], json!(["", true, "VALUE = 7\n", true]));
     assert_eq!(out["first"]["status"], "stopped");
@@ -3648,7 +3692,14 @@ out
             [1, "not_better", 12.0, "try 12", "op1", null],
             [2, "better", 6.0, "try 6", "op2", null],
             [3, "no_change", null, "try 6", "op3", null],
-            [4, "proposer_failed", null, "", null, "task is done: nobody will propose"],
+            [
+                4,
+                "proposer_failed",
+                null,
+                "",
+                null,
+                "task is done: nobody will propose"
+            ],
             [5, "proposer_failed", null, "", null, "timeout"]
         ])
     );
@@ -3656,8 +3707,14 @@ out
         out["calls"],
         json!([
             ["delegate", "tasks/x.den", "S"],
-            ["reject", "Loop iteration 1: discard (not_better), metric 12.0; the incumbent is 10.0 and min is better."],
-            ["reject", "Loop iteration 2: keep (better), metric 6.0; the incumbent is 6.0 and min is better."]
+            [
+                "reject",
+                "Loop iteration 1: discard (not_better), metric 12.0; the incumbent is 10.0 and min is better."
+            ],
+            [
+                "reject",
+                "Loop iteration 2: keep (better), metric 6.0; the incumbent is 6.0 and min is better."
+            ]
         ])
     );
     assert_eq!(out["tidy"], "");
@@ -3743,7 +3800,9 @@ async fn desktop_drives_a_remote_screen_through_ssh_and_vnc() {
     let bin = rig._dir.path().join("bin");
     tokio::fs::create_dir(&bin).await.unwrap();
     let ssh = bin.join("ssh");
-    tokio::fs::write(&ssh, r#"#!/usr/bin/env python3
+    tokio::fs::write(
+        &ssh,
+        r#"#!/usr/bin/env python3
 import os, re, socket, sys, threading
 here = os.path.dirname(os.path.abspath(__file__))
 args = sys.argv[1:]
@@ -3791,9 +3850,10 @@ elif "rm -rf" in script:
     log(f"down {host} {where.group(0)}"); print("stopped")
 else:
     log(f"run {host} {script.strip()}")
-"#)
-        .await
-        .unwrap();
+"#,
+    )
+    .await
+    .unwrap();
     tokio::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755))
         .await
         .unwrap();
@@ -3906,19 +3966,36 @@ log = [line.replace(str(fake.port), "PORT") for line in open(os.path.join(inputs
     // A real PNG: 4x3, each row one filter byte and four green pixels.
     assert_eq!(
         out["png"],
-        json!(["89504e470d0a1a0a", [4, 3], "0000ff0000ff0000ff0000ff00".repeat(3)])
+        json!([
+            "89504e470d0a1a0a",
+            [4, 3],
+            "0000ff0000ff0000ff0000ff00".repeat(3)
+        ])
     );
     // Every event the server received, in order: a click, "aB" and Enter,
     // Ctrl+S, one wheel notch down, a drag, the clipboard offer.
     assert_eq!(
         out["events"],
         json!([
-            ["pointer", 0, 2, 1], ["pointer", 1, 2, 1], ["pointer", 0, 2, 1],
-            ["key", 1, 97], ["key", 0, 97], ["key", 1, 66], ["key", 0, 66],
-            ["key", 1, 0xff0d], ["key", 0, 0xff0d],
-            ["key", 1, 0xffe3], ["key", 1, 115], ["key", 0, 115], ["key", 0, 0xffe3],
-            ["pointer", 16, 1, 1], ["pointer", 0, 1, 1],
-            ["pointer", 0, 0, 0], ["pointer", 1, 0, 0], ["pointer", 1, 3, 2], ["pointer", 0, 3, 2],
+            ["pointer", 0, 2, 1],
+            ["pointer", 1, 2, 1],
+            ["pointer", 0, 2, 1],
+            ["key", 1, 97],
+            ["key", 0, 97],
+            ["key", 1, 66],
+            ["key", 0, 66],
+            ["key", 1, 0xff0d],
+            ["key", 0, 0xff0d],
+            ["key", 1, 0xffe3],
+            ["key", 1, 115],
+            ["key", 0, 115],
+            ["key", 0, 0xffe3],
+            ["pointer", 16, 1, 1],
+            ["pointer", 0, 1, 1],
+            ["pointer", 0, 0, 0],
+            ["pointer", 1, 0, 0],
+            ["pointer", 1, 3, 2],
+            ["pointer", 0, 3, 2],
             ["cut", "hi"]
         ])
     );
@@ -3980,7 +4057,6 @@ log = [line.replace(str(fake.port), "PORT") for line in open(os.path.join(inputs
     );
     rig.close().await;
 }
-
 
 // `desktop.local()` is the SDK's RFB client on the harness's own screen server.
 // Here that server runs on a fake screen behind a loopback socket, and the SDK
@@ -4300,6 +4376,400 @@ async fn a_host_runs_the_same_program_on_that_machine_over_ssh() {
     rig.close().await;
 }
 
+impl Sshd {
+    /// A private Settings file whose machines lead to this sshd: `box` starts
+    /// in `~/work`, `second` in the home, `nodir` in a directory that is not
+    /// there, `app` is a Fly app and `half` has half an address.
+    fn machines(&self) {
+        std::fs::create_dir_all(self.home().join("work")).unwrap();
+        let path = self.dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"[machines."ssh:box"]
+via = "ssh"
+connect = "bboxy450-remote"
+directory = "~/work"
+[machines."ssh:second"]
+connect = "bboxy450-remote"
+[machines."ssh:nodir"]
+connect = "bboxy450-remote"
+directory = "~/absent"
+[machines."fly:app"]
+via = "fly"
+connect = "app"
+[machines."ssh:half"]
+connect = "me@"
+"#,
+        )
+        .unwrap();
+        // SAFETY: nextest runs each test in its own process; nothing else reads it.
+        unsafe { std::env::set_var("BBOXY450_MACHINES", path) };
+    }
+}
+
+// `host("name")` inside a local run: the same sh, fs and commands on that
+// machine, in its directory, with a file copied both ways past the one-call
+// limit, a block of Python run there, and every step saying where it ran.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_value_runs_the_same_commands_on_that_machine() {
+    let sshd = Sshd::start();
+    sshd.machines();
+    let rig = Rig::start().await;
+    let home = sshd.home();
+    let done = rig
+        .call(
+            "python_execute",
+            json!({"source": r#"
+import os
+box = host("box")
+where = box.sh("pwd; echo $SSH_CONNECTION")
+box.fs.write("note.txt", "héllo wörld\n")
+box.fs.replace("note.txt", "héllo", "bye")
+big = bytes(range(256)) * 6000
+box.fs.write_bytes("~/big.bin", big)
+back = box.fs.read_bytes("~/big.bin")
+fs.write_bytes("pulled.bin", back)
+
+def probe(a, b=1):
+    import os
+    print("said there")
+    return {"sum": a + b, "cwd": os.getcwd()}
+
+missing = None
+try:
+    box.fs.read("nope.txt")
+except HostError as error:
+    missing = [error.host, str(error)]
+checked = None
+try:
+    box.sh("echo no >&2; exit 7", check=True)
+except HostError as error:
+    checked = str(error)
+argv = await box.commands.run(["printf", "%s", "a'b $HOME"], cwd="/tmp")
+{"pwd": where.out.split()[0], "ssh": where.out.split()[1:], "where": where.host,
+ "text": box.fs.read("note.txt"), "lines": box.fs.lines("note.txt", 1, 1), "same": back == big,
+ "pulled": os.path.getsize("pulled.bin"), "probe": box.python(probe, 2, b=3),
+ "script": box.python("import sys; print(sys.version_info[0])").out.strip(),
+ "missing": missing, "checked": checked, "code": box.sh("exit 7").code,
+ "argv": [argv.out, argv.host, argv.cwd], "tool": (await box.commands.available("sh")).path,
+ "here": sh("echo $SSH_CONNECTION").out.strip(), "home": local.sh("echo $SSH_CONNECTION").out.strip(),
+ "listed": [[m.name, m.python] for m in host.list()], "repr": repr(box)}
+"#}),
+        )
+        .await;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert!(
+        done.get("host").is_none(),
+        "the run itself stayed here: {done}"
+    );
+    let r = &done["result"];
+    let work = home.join("work");
+    assert_eq!(
+        std::fs::canonicalize(r["pwd"].as_str().unwrap()).unwrap(),
+        std::fs::canonicalize(&work).unwrap(),
+        "a machine starts in its directory: {done}"
+    );
+    assert_eq!(r["ssh"][0], "127.0.0.1", "it ran over ssh: {done}");
+    assert_eq!(r["where"], "box");
+    assert_eq!(r["text"], "bye wörld\n");
+    assert_eq!(r["lines"], "1\tbye wörld\n");
+    assert_eq!(
+        std::fs::read_to_string(work.join("note.txt")).unwrap(),
+        "bye wörld\n"
+    );
+    assert_eq!(r["same"], true, "1.5 MB survives the round trip: {done}");
+    assert_eq!(
+        std::fs::metadata(home.join("big.bin")).unwrap().len(),
+        1_536_000
+    );
+    assert_eq!(r["pulled"], 1_536_000);
+    assert_eq!(r["probe"]["sum"], 5, "{done}");
+    assert!(
+        r["probe"]["cwd"].as_str().unwrap().ends_with("/work"),
+        "{done}"
+    );
+    assert_eq!(r["script"], "3");
+    assert!(
+        done["output"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("said there"),
+        "what the block printed is printed here: {done}"
+    );
+    assert_eq!(r["missing"][0], "box");
+    let missing = r["missing"][1].as_str().unwrap();
+    assert!(
+        missing.starts_with("box: cannot read nope.txt") && missing.contains("no such file"),
+        "{missing}"
+    );
+    let checked = r["checked"].as_str().unwrap();
+    assert!(
+        checked.starts_with("box: ") && checked.contains("exited 7") && checked.contains("no"),
+        "{checked}"
+    );
+    assert_eq!(r["code"], 7);
+    assert_eq!(r["argv"], json!(["a'b $HOME", "box", "/tmp"]));
+    assert!(r["tool"].as_str().unwrap().ends_with("/sh"));
+    assert_eq!(r["here"], "", "plain sh stays here");
+    assert_eq!(r["home"], "", "local is here");
+    assert_eq!(
+        r["listed"],
+        json!([
+            ["app", false],
+            ["box", true],
+            ["half", false],
+            ["nodir", true],
+            ["second", true]
+        ])
+    );
+    assert_eq!(r["repr"], "host('box')");
+    // Tracing: every step on the machine starts with its name; local steps do not.
+    let steps: Vec<&str> = done["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s[0].as_str())
+        .collect();
+    assert_eq!(steps[0], "box: pwd; echo $SSH_CONNECTION", "{done}");
+    assert_eq!(steps[1], "box: write note.txt", "{done}");
+    assert!(steps.contains(&"box: python probe()"), "{done}");
+    assert!(steps.contains(&"echo $SSH_CONNECTION"), "{done}");
+    assert!(
+        done["edits"][0]["path"] == "box:note.txt",
+        "an edit there says where: {done}"
+    );
+    rig.close().await;
+}
+
+// One run drives several machines at once; a machine that cannot be reached,
+// one whose directory is missing and one that is not ssh each fail by name,
+// and none of them stops the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_run_drives_many_machines_and_each_failure_names_its_machine() {
+    let sshd = Sshd::start();
+    sshd.machines();
+    let rig = Rig::start().await;
+    let done = rig
+        .call(
+            "python_execute",
+            json!({"source": r#"
+rows = host.map(["box", "second", "bboxy450-remote", "nodir", "app", "half", "unreachable.invalid"],
+                lambda machine: machine.sh("pwd", check=True).out.strip())
+errors = {}
+for name, call in [("app", lambda: host("app").sh("true")),
+                   ("gone", lambda: host("unreachable.invalid").fs.read("x")),
+                   ("option", lambda: host("-oProxyCommand=x").sh("true")),
+                   ("cwd", lambda: host("box").sh("true", cwd="-x"))]:
+    try:
+        call()
+    except ToolError as error:
+        errors[name] = [error.code, str(error)]
+def boom():
+    raise ValueError("bad input 42")
+try:
+    host("box").python(boom)
+except HostError as error:
+    errors["boom"] = str(error)
+try:
+    host("box").python(lambda: 1)
+except TypeError as error:
+    errors["lambda"] = str(error)
+nodir = host("nodir").sh("pwd")
+{"rows": rows, "errors": errors, "nodir": [nodir.code, nodir.err.strip(), nodir.out]}
+"#}),
+        )
+        .await;
+    let r = &done["result"];
+    let rows = r["rows"].as_array().unwrap_or_else(|| panic!("{done}"));
+    let row = |name: &str| rows.iter().find(|row| row["host"] == name).unwrap();
+    assert_eq!(rows.len(), 7, "{done}");
+    for name in ["box", "second", "bboxy450-remote"] {
+        assert_eq!(row(name)["ok"], true, "{done}");
+    }
+    assert!(
+        row("box")["result"].as_str().unwrap().ends_with("/work"),
+        "{done}"
+    );
+    assert!(
+        !row("second")["result"].as_str().unwrap().ends_with("/work"),
+        "{done}"
+    );
+    for (name, word) in [
+        ("nodir", "directory ~/absent does not exist"),
+        ("app", "over ssh only"),
+        ("half", "not an ssh destination"),
+        (
+            "unreachable.invalid",
+            "cannot reach unreachable.invalid over ssh",
+        ),
+    ] {
+        let failed = row(name);
+        assert_eq!(failed["ok"], false, "{done}");
+        let error = failed["error"].as_str().unwrap();
+        assert!(
+            error.contains(name) && error.contains(word),
+            "{name}: {error}"
+        );
+    }
+    let errors = &r["errors"];
+    assert_eq!(errors["app"][0], "invalid_arguments", "{done}");
+    assert_eq!(errors["gone"][0], "host_unavailable", "{done}");
+    let gone = errors["gone"][1].as_str().unwrap();
+    assert!(
+        gone.contains("Nothing ran there") && gone.contains("app, box, half, nodir, second"),
+        "an unreachable machine lists the ones that exist: {gone}"
+    );
+    assert_eq!(errors["option"][0], "invalid_arguments", "{done}");
+    assert_eq!(errors["cwd"][0], "invalid_arguments", "{done}");
+    let boom = errors["boom"].as_str().unwrap();
+    assert!(
+        boom.starts_with("box: boom() did not return") && boom.contains("ValueError: bad input 42"),
+        "the remote traceback comes back under the machine's name: {boom}"
+    );
+    assert!(
+        errors["lambda"].as_str().unwrap().contains("top-level def"),
+        "{done}"
+    );
+    assert_eq!(r["nodir"][0], 96, "{done}");
+    assert!(
+        r["nodir"][1]
+            .as_str()
+            .unwrap()
+            .contains("bboxy450-preflight: directory ~/absent"),
+        "{done}"
+    );
+    assert_eq!(
+        r["nodir"][2], "",
+        "nothing ran in the wrong directory: {done}"
+    );
+    rig.close().await;
+}
+
+// `python_execute` `host` takes a machine name and starts in its directory;
+// from inside that run `local` reaches back here; "local" is this machine; a
+// machine that fails its checks says so before anything runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_whole_run_moves_to_a_named_machine_and_reaches_back_with_local() {
+    let sshd = Sshd::start();
+    sshd.machines();
+    let rig = Rig::start().await;
+    let home = sshd.home();
+    let here = tempfile::tempdir().unwrap();
+    std::fs::write(here.path().join("from-here.txt"), "carried\n").unwrap();
+    let source = format!(
+        "import os\nfs.write('landed.txt', local.fs.read({:?}))\nlocal.fs.write({:?}, sh('pwd').out)\n{{'cwd': os.getcwd(), 'here': sh('echo $SSH_CONNECTION').out.split()[:1], 'home': local.sh('echo $SSH_CONNECTION').out.strip(), 'local': local.sh('pwd').host, 'second': host('second').sh('echo $SSH_CONNECTION').out.split()[:1]}}",
+        here.path().join("from-here.txt").display().to_string(),
+        here.path().join("sent-back.txt").display().to_string(),
+    );
+    let moved = rig
+        .call("python_execute", json!({"source": source, "host": "box"}))
+        .await;
+    assert_eq!(moved["status"], "completed", "{moved}");
+    assert_eq!(
+        moved["host"], "box",
+        "the result says where it ran: {moved}"
+    );
+    let r = &moved["result"];
+    let work = std::fs::canonicalize(home.join("work")).unwrap();
+    assert_eq!(
+        std::fs::canonicalize(r["cwd"].as_str().unwrap()).unwrap(),
+        work,
+        "{moved}"
+    );
+    assert_eq!(
+        r["here"],
+        json!(["127.0.0.1"]),
+        "sh is the machine's: {moved}"
+    );
+    assert_eq!(r["home"], "", "local.sh ran here: {moved}");
+    assert_eq!(r["local"], "local", "{moved}");
+    assert_eq!(
+        r["second"],
+        json!(["127.0.0.1"]),
+        "another machine, sent from here: {moved}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(work.join("landed.txt")).unwrap(),
+        "carried\n"
+    );
+    assert_eq!(
+        std::fs::canonicalize(
+            std::fs::read_to_string(here.path().join("sent-back.txt"))
+                .unwrap()
+                .trim()
+        )
+        .unwrap(),
+        work
+    );
+    let steps = moved["steps"].to_string();
+    assert!(
+        steps.contains("local: read ")
+            && steps.contains("local: pwd")
+            && steps.contains("second: echo"),
+        "{moved}"
+    );
+    // "local" is this machine, said out loud.
+    let stayed = rig
+        .call(
+            "python_execute",
+            json!({"source": "import os\nos.environ.get('SSH_CONNECTION') or 'here'", "host": "local"}),
+        )
+        .await;
+    assert_eq!(stayed["result"], "here", "{stayed}");
+    assert!(stayed.get("host").is_none(), "{stayed}");
+    // Checks that fail before the worker starts say what and where.
+    let nodir = rig
+        .call("python_execute", json!({"source": "1", "host": "nodir"}))
+        .await;
+    assert_eq!(nodir["status"], "failed", "{nodir}");
+    assert_eq!(nodir["error"]["code"], "host_preflight", "{nodir}");
+    assert_eq!(nodir["host"], "nodir", "{nodir}");
+    assert_eq!(nodir["calls"], 0, "nothing ran: {nodir}");
+    assert!(
+        nodir["error"]["message"].as_str().unwrap().starts_with(
+            "nodir: directory ~/absent does not exist on this machine. Nothing ran there"
+        ),
+        "{nodir}"
+    );
+    for (host, code, word) in [
+        ("app", "invalid_arguments", "over ssh only"),
+        ("half", "invalid_arguments", "not an ssh destination"),
+        (
+            "unreachable.invalid",
+            "host_unavailable",
+            "cannot reach unreachable.invalid over ssh",
+        ),
+    ] {
+        let refused = rig
+            .call("python_execute", json!({"source": "1", "host": host}))
+            .await;
+        assert_eq!(refused["error"]["code"], code, "{refused}");
+        assert!(
+            refused["error"]["message"].as_str().unwrap().contains(word),
+            "{refused}"
+        );
+    }
+    // A failure there names the machine.
+    let failed = rig
+        .call("python_execute", json!({"source": "1/0", "host": "box"}))
+        .await;
+    assert_eq!(failed["host"], "box", "{failed}");
+    let orient = rig.call("python_execute_orient", json!({})).await;
+    assert!(
+        orient["bindings"]["hosts"]
+            .as_array()
+            .is_some_and(|rows| rows.len() >= 6),
+        "{orient}"
+    );
+    assert!(
+        orient["machines"].as_array().is_some_and(|rows| rows
+            .iter()
+            .any(|m| m["name"] == "box" && m["python"] == true)),
+        "{orient}"
+    );
+    rig.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watched_store_tracks_revisions_and_fences_old_handles() {
     let rig = Rig::start().await;
@@ -4427,11 +4897,23 @@ def outer():
     assert_eq!(first["status"], "completed", "{first}");
     let out = &first["emitted"][0];
     assert_eq!(out["now"], 8);
-    assert!(out["no_doc"].as_str().unwrap().contains("docstring"), "{out}");
-    assert!(out["nested"].as_str().unwrap().contains("top-level"), "{out}");
-    assert!(out["reserved"].as_str().unwrap().contains("built-in"), "{out}");
+    assert!(
+        out["no_doc"].as_str().unwrap().contains("docstring"),
+        "{out}"
+    );
+    assert!(
+        out["nested"].as_str().unwrap().contains("top-level"),
+        "{out}"
+    );
+    assert!(
+        out["reserved"].as_str().unwrap().contains("built-in"),
+        "{out}"
+    );
     let shared = rig._dir.path().join("python-shared");
-    assert!(shared.join("double.json").is_file(), "kept beside the sessions");
+    assert!(
+        shared.join("double.json").is_file(),
+        "kept beside the sessions"
+    );
     // One definition that cannot compile must not stop any run.
     tokio::fs::write(
         shared.join("bad.json"),
@@ -4462,7 +4944,10 @@ rows = shared.list()
     let out = &second["emitted"][0];
     assert_eq!(out["local"], false, "an unmarked def stays in its run");
     assert_eq!(out["value"], 10);
-    assert_eq!(out["doc"], "Twice n, summed with a module the body imports.");
+    assert_eq!(
+        out["doc"],
+        "Twice n, summed with a module the body imports."
+    );
     assert_eq!(out["limits"], json!({"jobs":2}));
     let source = out["source"].as_str().unwrap();
     assert!(
@@ -4474,7 +4959,12 @@ rows = shared.list()
     assert_eq!(out["double"]["doc"], out["doc"]);
     assert_eq!(
         out["kinds"],
-        json!([["bad","function"],["ci","watched"],["double","function"],["limits","variable"]])
+        json!([
+            ["bad", "function"],
+            ["ci", "watched"],
+            ["double", "function"],
+            ["limits", "variable"]
+        ])
     );
     assert_eq!(out["broken"], json!(["bad"]));
     assert_eq!(out["bad"], true);
@@ -4515,6 +5005,10 @@ def double(n):
     let fifth = other
         .run("['double' in globals(), shared.broken, [row.name for row in shared.list()]]")
         .await;
-    assert_eq!(fifth["emitted"][0], json!([false, {}, ["limits"]]), "{fifth}");
+    assert_eq!(
+        fifth["emitted"][0],
+        json!([false, {}, ["limits"]]),
+        "{fifth}"
+    );
     other.close().await;
 }

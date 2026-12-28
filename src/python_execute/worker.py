@@ -150,7 +150,9 @@ def _here(method, arguments):
 
 
 def _rpc_sync(method, arguments):
-    if _remote and method in ("command", "available"):
+    # In a remote run, a command with no host runs where the run is. One that
+    # names a machine ("local" included) goes home and is sent from there.
+    if _remote and method in ("command", "available") and arguments.get("host") is None:
         return _here(method, arguments)
     request = {"jsonrpc": "2.0", "id": 1, "method": "python/callback", "params": {
         "execution_id": _execution, "token": _secret,
@@ -383,7 +385,18 @@ class CommandResult(Object):
         return json.loads(data)
 
 
+class HostError(RuntimeError):
+    """Something on another machine failed; the message starts with its name.
+    `.host` is the machine, `.result` the command result when there is one."""
+    def __init__(self, host, message, result=None):
+        super().__init__(f"{host}: {message}")
+        self.host, self.result = host, result
+
+
 class Commands:
+    def __init__(self, host=None):
+        self._host = host
+
     async def run(self, argv, *, cwd=None, input=None, json_input=_UNSET, timeout_ms=None, check=False):
         if not isinstance(argv, (list, tuple)) or not argv:
             raise TypeError("commands.run requires a nonempty argv list")
@@ -402,15 +415,19 @@ class Commands:
         result = CommandResult(await _rpc("command", {
             "argv": [os.fspath(x) for x in argv], "cwd": os.fspath(cwd) if cwd else None,
             "input_base64": encoded, "timeout_ms": timeout_ms,
+            **({"host": self._host} if self._host else {}),
         }))
         if check and result["exit_code"] != 0:
-            raise ToolError({"error": {"code": "command_failed"}, "command": result})
+            raise ToolError({"error": {"code": "command_failed", "host": self._host}, "command": result})
         return result
 
     async def shell(self, source, **kwargs):
         return await self.run(["/bin/sh", "-c", source], **kwargs)
 
     async def available(self, name):
+        if self._host:
+            found = await self.run(["/bin/sh", "-c", 'command -v -- "$1"', "sh", name])
+            return _objects({"name": name, "path": found.out.strip() or None, "host": self._host})
         return await _rpc("available", {"name": name})
 
     def __getattr__(self, name):
@@ -433,33 +450,110 @@ def sh(command, *, check=False, input=None, cwd=None, timeout_ms=None):
         status = sh("git status --porcelain").out
         sh("cargo fmt --check", check=True)      # raises with stderr on a non-zero exit
     """
-    if not isinstance(command, str):
-        raise TypeError("sh takes one command string; for an argv list use commands.run([...])")
+    return _sh(None, command, check, input, cwd, timeout_ms)
+
+
+def _command(host, argv, *, input=None, cwd=None, timeout_ms=None, label=None):
+    """One command, here or on `host`, done when this returns."""
     encoded = None if input is None else base64.b64encode(
         input if isinstance(input, bytes) else str(input).encode()).decode()
-    result = Shell(_rpc_sync("command", {
-        "argv": ["/bin/sh", "-c", command], "cwd": os.fspath(cwd) if cwd else None,
-        "input_base64": encoded, "timeout_ms": timeout_ms,
-    }))
+    arguments = {"argv": argv, "cwd": os.fspath(cwd) if cwd else None,
+                 "input_base64": encoded, "timeout_ms": timeout_ms}
+    if host:
+        arguments["host"] = host
+    if label:
+        arguments["label"] = label
+    return Shell(_rpc_sync("command", arguments))
+
+
+def _sh(host, command, check, input, cwd, timeout_ms):
+    if not isinstance(command, str):
+        raise TypeError("sh takes one command string; for an argv list use commands.run([...])")
+    result = _command(host, ["/bin/sh", "-c", command], input=input, cwd=cwd, timeout_ms=timeout_ms)
     if check and not result.ok:
-        raise RuntimeError(f"`{command}` exited {result.code}\n{result.err or result.out}".rstrip())
+        said = f"`{command}` exited {result.code}\n{result.err or result.out}".rstrip()
+        if host:
+            raise HostError(host, said, result)
+        raise RuntimeError(said)
     return result
 
 
 class Files:
-    """Small file helpers for the edits scripts do most."""
+    """Small file helpers for the edits scripts do most. `fs` is where the run
+    is; `host("name").fs` and `local.fs` are the same helpers on that machine,
+    where a relative path starts in the machine's directory and `~` is its home."""
+    # One callback holds 8 MiB and a command's kept output 1 MiB: move a file in pieces.
+    _PIECE = 512 * 1024
+    # `~` reaches the machine as text; this is the script that reads it.
+    _PATH = 'p=$1; case $p in "~") p=$HOME;; "~/"*) p=$HOME/${p#"~/"};; esac; '
+
+    def __init__(self, machine=None):
+        self._machine = machine
+
+    def _there(self, verb, script, path, *arguments, input=None):
+        host = self._machine.name
+        done = _command(host, ["/bin/sh", "-c", self._PATH + script, "sh", os.fspath(path), *arguments],
+                        input=input, label=f"{verb} {os.fspath(path)}")
+        if not done.ok or done.get("stdout_truncated"):
+            raise HostError(host, f"cannot {verb} {os.fspath(path)}: "
+                            + (done.err.strip() or f"exit {done.code}"), done)
+        return done
+
+    def read_bytes(self, path):
+        """A file's bytes, whole."""
+        if self._machine is None:
+            with open(path, "rb") as source:
+                return source.read()
+        size = int(self._there("read", 'test -f "$p" || { echo "no such file" >&2; exit 1; }; wc -c < "$p"',
+                               path).out.split()[0])
+        pieces = []
+        for offset in range(0, size, self._PIECE):
+            pieces.append(self._there("read", 'tail -c +"$2" -- "$p" | head -c "$3"', path,
+                                      str(offset + 1), str(self._PIECE)).stdout_bytes)
+        data = b"".join(pieces)
+        if len(data) != size:
+            raise HostError(self._machine.name, f"cannot read {os.fspath(path)}: it changed while being read "
+                            f"({len(data)} of {size} bytes)")
+        return data
+
+    def write_bytes(self, path, data):
+        """Write a file whole from bytes; returns the bytes written."""
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise TypeError("write_bytes takes bytes; use write for text")
+        data = bytes(data)
+        if self._machine is None:
+            with open(path, "wb") as output:
+                return output.write(data)
+        self._there("write", 'cat > "$p"', path, input=data[:self._PIECE])
+        for offset in range(self._PIECE, len(data), self._PIECE):
+            self._there("write", 'cat >> "$p"', path, input=data[offset:offset + self._PIECE])
+        return len(data)
+
+    def _text(self, path, errors):
+        if self._machine is None:
+            return open(path, encoding="utf-8", errors=errors).read()
+        return self.read_bytes(path).decode("utf-8", errors=errors)
+
+    def _save(self, path, text):
+        if self._machine is None:
+            with open(path, "w", encoding="utf-8") as output:
+                return output.write(text)
+        self.write_bytes(path, text.encode("utf-8"))
+        return len(text)
+
     def read(self, path):
         """A text file's contents."""
-        return Text(open(path, encoding="utf-8", errors="replace").read())
+        return Text(self._text(path, "replace"))
 
     def write(self, path, text):
         """Write a text file whole; returns the characters written."""
-        with open(path, "w", encoding="utf-8") as output:
-            return output.write(text)
+        if not isinstance(text, str):
+            raise TypeError("write takes text; use write_bytes for bytes")
+        return self._save(path, text)
 
     def lines(self, path, start=1, end=None):
         """Numbered lines `start..end` of a text file, as one string."""
-        rows = open(path, encoding="utf-8", errors="replace").read().splitlines()
+        rows = self._text(path, "replace").splitlines()
         end = len(rows) if end is None else min(end, len(rows))
         return Text("".join(f"{number}\t{rows[number - 1]}\n" for number in range(max(start, 1), end + 1)))
 
@@ -469,7 +563,7 @@ class Files:
         Raises without writing when `old` occurs a different number of times, and
         says how many it found and where the closest line is.
         """
-        text = open(path, encoding="utf-8").read()
+        text = self._text(path, "strict")
         found = text.count(old)
         if found == 0 or (count is not None and found != count):
             first = old.strip().splitlines()[0] if old.strip() else ""
@@ -478,13 +572,111 @@ class Files:
             raise ValueError(f"{path}: expected {count if count is not None else 'at least 1'} occurrence(s) "
                              f"of the old text, found {found}; nothing was written"
                              + ("; closest lines: " + " | ".join(near) if near and not found else ""))
-        with open(path, "w", encoding="utf-8") as output:
-            output.write(text.replace(old, new) if count is None else text.replace(old, new, count))
+        self._save(path, text.replace(old, new) if count is None else text.replace(old, new, count))
         done = found if count is None else count
         # The card shows the edit as a diff's line counts; the text stays here.
-        _rpc_sync("edited", {"path": os.fspath(path), "line": text[:text.index(old)].count("\n") + 1,
+        where = f"{self._machine.name}:{os.fspath(path)}" if self._machine else os.fspath(path)
+        _rpc_sync("edited", {"path": where, "line": text[:text.index(old)].count("\n") + 1,
                              "removed": done * len(old.splitlines()), "added": done * len(new.splitlines())})
         return done
+
+
+class Machine:
+    """Another machine as a value: the same `sh`, `commands` and `fs`, there.
+
+        box = host("build-box")
+        box.sh("make test", check=True)
+        box.fs.write_bytes("out.tar", fs.read_bytes("out.tar"))   # copy a file over
+
+    Every command result carries `.host`, every step line starts with the
+    machine's name, and a failure raises `HostError` or `ToolError` naming it.
+    """
+    _RESULT = "\x1ebboxy450-result\x1e"
+
+    def __init__(self, name):
+        self.name = name
+        # In a run that is already here, "local" needs no detour.
+        self._host = None if name == "local" and not _remote else name
+        self.commands = Commands(self._host)
+        self.fs = Files(self if self._host else None)
+
+    def __repr__(self):
+        return f"host({self.name!r})"
+
+    def sh(self, command, *, check=False, input=None, cwd=None, timeout_ms=None):
+        """Run a shell command on this machine and return its result at once."""
+        return _sh(self._host, command, check, input, cwd, timeout_ms)
+
+    def python(self, block, *args, timeout_ms=None, **kwargs):
+        """Run a block of Python on this machine.
+
+        A source string runs as a script and returns the command result. A
+        function runs there with these JSON arguments and its JSON return value
+        comes back; what it prints is printed here. The function travels as its
+        source, so it is a top-level `def` that imports what it needs inside.
+        """
+        if isinstance(block, str):
+            if args or kwargs:
+                raise TypeError("arguments go to a function; a source string takes none")
+            return _command(self._host, ["python3", "-I", "-"], input=block, timeout_ms=timeout_ms,
+                            label="python " + (block.strip().splitlines() or [""])[0][:80])
+        if not inspect.isfunction(block) or block.__name__ == "<lambda>":
+            raise TypeError("python takes a source string or a top-level def")
+        try:
+            source = __import__("textwrap").dedent(inspect.getsource(block))
+        except (OSError, TypeError):
+            raise TypeError(f"cannot read the source of {block.__name__}; pass a top-level def "
+                            "from this run or a source string") from None
+        try:
+            sent = json.dumps([args, kwargs])
+        except (TypeError, ValueError) as error:
+            raise TypeError(f"arguments to {block.__name__} must be JSON: {error}") from None
+        program = (f"{source}\nimport json as _json, sys as _sys\n_sent = _json.loads({sent!r})\n"
+                   f"_value = {block.__name__}(*_sent[0], **_sent[1])\n_sys.stdout.flush()\n"
+                   f"_sys.stdout.write({self._RESULT!r} + _json.dumps(_value))\n")
+        done = _command(self._host, ["python3", "-I", "-"], input=program, timeout_ms=timeout_ms,
+                        label=f"python {block.__name__}()")
+        said, mark, value = done.out.rpartition(self._RESULT)
+        if said or (not mark and done.out):
+            print(said if mark else done.out, end="")
+        if not done.ok or not mark or done.get("stdout_truncated"):
+            raise HostError(self.name, f"{block.__name__}() did not return (exit {done.code})\n"
+                            f"{done.err.strip()}".rstrip(), done)
+        return _objects(json.loads(value))
+
+
+class Hosts:
+    """Machines as values. `host("name")` is a machine from Settings → Machines
+    by name (it starts in that machine's directory) or any ssh destination;
+    `local` is this machine, also from inside a run that was moved elsewhere.
+
+        box = host("build-box")
+        rows = host.map(["a", "b"], lambda box: box.sh("uptime").out)
+    """
+    def __call__(self, name):
+        if not isinstance(name, str) or not name:
+            raise TypeError("host takes a machine name or an ssh destination")
+        return Machine(name)
+
+    def list(self):
+        """The machines in Settings: [{name, kind, directory, python, problem}]."""
+        return Rows(_objects(row) for row in _rpc_sync("hosts", {}))
+
+    def map(self, names, block, *, workers=8):
+        """Run `block(machine)` for each name, eight at a time. One row per
+        machine, in order: {host, ok, result, error}. A failure on one machine
+        is its row, never an exception here."""
+        names = [name.name if isinstance(name, Machine) else name for name in names]
+
+        def one(name):
+            try:
+                return {"host": name, "ok": True, "result": block(self(name)), "error": None}
+            except Exception as error:
+                said = str(error) if isinstance(error, HostError) else f"{name}: {type(error).__name__}: {error}"
+                return {"host": name, "ok": False, "result": None, "error": said}
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=max(1, min(int(workers), 8))) as pool:
+            return Rows(_objects(row) for row in pool.map(one, names))
 
 
 class Store:
@@ -3168,6 +3360,8 @@ plugins = Plugins()
 bboxy = Server("bboxy")
 commands = Commands()
 fs = Files()
+host = Hosts()
+local = host("local")
 store = Store(os.path.expanduser(_launch["state"]))
 den = Den()
 sql = Sql(os.path.dirname(os.path.dirname(os.path.dirname(_launch["state"]))), _launch["context"],

@@ -622,13 +622,13 @@ impl Service {
         }
         let host = match args.get("host") {
             None | Some(Value::Null) => None,
-            Some(Value::String(host)) if remote::valid(host) => Some(host.clone()),
-            Some(_) => {
-                return Err(fault(
-                    "invalid_arguments",
-                    "host is an ssh destination: name, user@name or an ssh config alias",
-                ));
+            // "local" is this machine, said out loud.
+            Some(Value::String(host)) if host == "local" => None,
+            Some(Value::String(host)) => {
+                remote::resolve(host).map_err(|e| fault("invalid_arguments", &e))?;
+                Some(host.clone())
             }
+            Some(_) => return Err(fault("invalid_arguments", remote::HOST)),
         };
         let execution = if args.get("op_id").is_some() {
             id(&args, "op_id")?
@@ -1197,7 +1197,7 @@ impl Service {
         };
         let local = context["target"]["kind"] == "local";
         json!({"ready":version.is_some()&&local,"interpreter":interpreter,"version":version,"runtime":"owned CPython process; standard library and top-level await; ordinary host execution authority",
-            "cwd":context["cwd"],"context":context,"chart_export_unavailable":chart_export_unavailable,"mcp_servers":self.0.mcp.servers(),"limits":{"source_bytes":SOURCE,"timeout_ms":TIMEOUT,"default_timeout_ms":DEFAULT_TIMEOUT,"wait_ms":MAX_WAIT_MS,"default_wait_ms":DEFAULT_WAIT_MS,"nested_call_timeout_ms":crate::mcp::NESTED_CALL_TIMEOUT_MS,"retained_output_bytes":OUTPUT,"callback_frame_bytes":FRAME,"nested_calls":CALLS,"active_executions":4,"active_callbacks_per_execution":CALLBACKS_PER_RUN,"connections":256},
+            "cwd":context["cwd"],"context":context,"machines":remote::machines(),"chart_export_unavailable":chart_export_unavailable,"mcp_servers":self.0.mcp.servers(),"limits":{"source_bytes":SOURCE,"timeout_ms":TIMEOUT,"default_timeout_ms":DEFAULT_TIMEOUT,"wait_ms":MAX_WAIT_MS,"default_wait_ms":DEFAULT_WAIT_MS,"nested_call_timeout_ms":crate::mcp::NESTED_CALL_TIMEOUT_MS,"retained_output_bytes":OUTPUT,"callback_frame_bytes":FRAME,"nested_calls":CALLS,"active_executions":4,"active_callbacks_per_execution":CALLBACKS_PER_RUN,"connections":256},
             "policy":"Original MCP server authorization and credentials apply; parent Codex/Claude hooks are not automatically invoked per nested call. Python and subprocess use normal harness host authority, with durable nested receipts.",
             "bindings":{
                 "tools as functions":["bboxy.<tool>(key=value, ...)  # the host's tools; returns the tool's data, raises ToolError","tools.<server>.<tool>(...)  # any MCP server","tools.search('words')  # find a tool: [{server, name, signature, description}]","bboxy.tools() / bboxy.describe('knowledge_write')  # signatures and the exact input schema","_timeout_ms= and _op_id= bound and name one call; every other keyword reaches the tool","await is optional on all of the above"],
@@ -1217,6 +1217,7 @@ impl Service {
                 "servitor":["anything interactive or remote (a game, a phone screen, a simulation, a CAD tool, a worker on another machine) is a servitor: one WASM file with one named job","path = servitor.new('clock', kit='game')  # kits: game, screen, sim, cad, worker; writes ./clock, never overwrites","built = servitor.build(path)  # compile and store: {id, revision, play, follow, wasm, bytes}; print(built.play) on its own line to run it inline","servitor.build(path, update=built)  # same artifact, next revision; a failed build raises and stores nothing","servitor.orient()  # the guide"],
                 "shapes":["from pydantic import BaseModel  # optional: give what a long-running script or servitor reads, stores or returns a shape; nothing requires it","class Job(BaseModel):\n    path: str\n    tries: int = 0\njob = Job.model_validate(store['job'])  # a bad or missing field fails here, by name, not ten steps later","store['job'] = job.model_dump()  # back to plain JSON"],
                 "formal loop":["den.check(path)  # {sound, records, diagnostics: [{path, code, line, message, repair}]} from bboxy450-den; an unsound spec is a value, a missing checker raises","den.lean(path, out=None)  # {sound, out, files, lines}","den.replay(spec, *traces)  # {conforms, lines}","den.render(path, out)  # {sound, files, lines}"],
+                "hosts":["box = host('name')  # another machine as a value, inside this run: a machine from Settings → Machines by name (it starts in that machine's directory), or any ssh destination (name, user@name, ssh config alias). Nothing to install there; one ssh connection per machine is kept open", "box.sh('make test'); box.commands.run([...]); box.fs.read(path); box.fs.write(path, text); box.fs.replace(path, old, new)  # the same sh, commands and fs, on that machine. Every result carries .host, and every step line starts with the machine's name", "box.fs.write_bytes(path, fs.read_bytes(local_path))  # copy a file either way, any size; fs.read_bytes and fs.write_bytes work on every machine", "def probe(n):\n    import os\n    return {'cpus': os.cpu_count(), 'n': n}\nbox.python(probe, 3)  # run a block there: a self-contained top-level def (its imports inside), JSON arguments in, its JSON return value back. box.python('print(1)') runs source and returns the command result. Needs python3 on that machine", "rows = host.map(['a', 'b', 'c'], lambda box: box.sh('uptime').out)  # the same block on many machines, eight at a time: [{host, ok, result, error}], one row per machine, a failure on one never stops the others", "host.list()  # the machines in Settings: [{name, kind, directory, python, problem}]", "errors say where: HostError and ToolError name the machine. host_unavailable: ssh could not reach it and nothing ran there. host_preflight: its directory or python3 is missing, or its Python is older than 3.9. A command that ran and failed is an ordinary result with .code and .err", "python_execute(host='name') moves the whole run there instead: sh, fs and store are that machine's; bboxy.*, tools.* and sql still answer from this one; watch, desktop.local and chart export are unavailable. Inside such a run, local.sh and local.fs reach back to this machine. host='local' runs here. Prefer host('name') in a local run; move the whole run only for a loop that must not cross the network on every step"],
                 "raw MCP":["await mcp.servers()","await mcp.tools(server, cursor=None)","await mcp.call(server, tool, arguments, op_id=None, timeout_ms=25000)  # the full envelope; .data is what the tool returned; use with asyncio.gather for overlapping calls"],
                 "python":["inputs","execution","workspace"]},
             "examples":["open_tasks = bboxy.task_list(status='open')\n[t.title for t in open_tasks['items']]","for seat in bboxy.seat_list()['items']:\n    if seat.record.lifecycle != 'open':\n        continue\n    emit({'seat': seat.record.name, 'tasks': len(seat.record.tasks)})","hits = sh(\"git grep -n 'fn main' -- '*.rs'\").out.splitlines()\nlen(hits)","found = tools.search('close seat')\n[(t.server, t.signature) for t in found]","store['tasks'] = bboxy.task_list()['items']  # one call fetches\nlen(store['tasks'])","[t.title for t in store['tasks'] if 'python' in t.title]  # a later call filters"],
@@ -1340,21 +1341,21 @@ impl Service {
         let (command, launch) = match &host {
             // The same worker on another machine; its callbacks come back over ssh.
             Some(host) => {
-                remote::connect(host).await.map_err(|e| {
-                    fault(
+                let target = remote::resolve(host).map_err(|e| fault("invalid_arguments", &e))?;
+                remote::connect(&target).await.map_err(|e| {
+                    let mut error = fault(
                         "host_unavailable",
-                        &self
-                            .0
-                            .redactor
-                            .scrub(&format!("cannot reach {host} over ssh: {e}")),
-                    )
+                        &self.0.redactor.scrub(&remote::unreachable(host, &e)),
+                    );
+                    error["host"] = json!(host);
+                    error
                 })?;
                 let local = self.0.endpoint.socket();
                 let launch = json!({"socket":remote::socket(execution),"execution_id":execution,"callback_token":run.token,"source":run.source.as_ref(),"inputs":inputs,"context":context,"chart_export_unavailable":"charts export only on the local machine","state":"~/.bboxy450/python/state","shared":"~/.bboxy450/python/shared","harness":null,"remote":host});
                 let launch = serde_json::to_vec(&launch)
                     .map_err(|_| fault("invalid_arguments", "Python inputs are not JSON"))?;
                 (
-                    remote::worker(host, execution, &local.to_string_lossy()),
+                    remote::worker(&target, execution, &local.to_string_lossy()),
                     remote::payload(include_str!("worker.py"), &launch),
                 )
             }
@@ -1411,12 +1412,34 @@ impl Service {
                 "Python exceeded its wall deadline; earlier effects may have completed",
             ));
         } else if !output.cancelled && output.code != Some(0) && record.error.is_none() {
-            let mut error = fault(
-                "python_failed",
-                "Python exited unsuccessfully; inspect retained stderr and original nested receipts before retrying any effect",
-            );
+            // A check that failed before the worker started says so itself.
+            let preflight = host
+                .as_ref()
+                .filter(|_| {
+                    output
+                        .code
+                        .is_some_and(|code| remote::PREFLIGHT.contains(&code))
+                })
+                .and_then(|host| {
+                    record.output.iter().find_map(|chunk| {
+                        chunk.text.lines().find_map(|line| {
+                            line.strip_prefix(remote::PREFLIGHT_MARK)
+                                .map(|said| format!("{host}: {said}. Nothing ran there"))
+                        })
+                    })
+                });
+            let mut error = match &preflight {
+                Some(said) => fault("host_preflight", said),
+                None => fault(
+                    "python_failed",
+                    "Python exited unsuccessfully; inspect retained stderr and original nested receipts before retrying any effect",
+                ),
+            };
             error["exit_code"] = json!(output.code);
             error["signal"] = json!(output.signal);
+            if let Some(host) = &host {
+                error["host"] = json!(host);
+            }
             record.error = Some(error);
         }
         Ok(())

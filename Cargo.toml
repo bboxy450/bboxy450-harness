@@ -52,6 +52,8 @@ async-stream = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 hashbrown = { version = "=0.17.1", default-features = false }
 serde_yaml = "0.9"
+# Settings → Machines, for `python_execute` hosts; already in the lock.
+toml = "0.9"
 zeroize = "1"
 sha2 = "0.10"
 # Reuse the locked NFC data and Ed25519 implementation; enable no new package graph.
