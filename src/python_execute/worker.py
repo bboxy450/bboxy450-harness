@@ -1052,15 +1052,69 @@ class Shared:
         return f"<shared {self._names()}>"
 
 
+class KnowledgeRecord:
+    """A KB locator. Reads are fresh and use the current seat's provider."""
+    def __init__(self, path, kind=None):
+        self.path, self.kind = path, kind
+
+    def _read(self, **args):
+        row = bboxy.knowledge_fetch(locator=self.path, **args)
+        if self.kind and row.frontmatter.type != self.kind:
+            raise ValueError(f"{self.path} is not a {self.kind}")
+        return row
+
+    def read(self):
+        """Return the record with a complete body, pinning pages to one etag."""
+        row = page = self._read()
+        parts = [row.body]
+        while page.get("body_truncated"):
+            page = self._read(body_offset=page.next, etag=row.etag)
+            parts.append(page.body)
+        row.update(body="".join(parts), body_truncated=False, next=None)
+        return row
+
+    @property
+    def body(self):
+        return self.read().body
+
+    def compile(self, *, choices=None):
+        """Resolve KB inputs. Map inference questions to authorized KB locators."""
+        row = self._read(compile=True, choices=choices or {})
+        graph = row.graph
+        graph["etag"] = row.etag
+        actions = [dict(choice, model=node.id) for node in graph.nodes if node.kind == "machine"
+                   for choice in node.next.choices if choice.outcome == "accepted"]
+        graph["next"] = _objects(dict(actions=actions, status=row.frontmatter.get("status"),
+                                      verify=row.frontmatter.get("verify"), title=row.frontmatter.get("title"),
+                                      brief=row.body, truncated=row.get("body_truncated", False)))
+        return _ready(graph)
+
+    @property
+    def next(self):
+        """Accepted model calls and recorded status, title and verification command."""
+        return self.compile().next
+
+
+def kb(path):
+    """kb("specs/Slots.den").next or kb("notes/design.md").body"""
+    return KnowledgeRecord(path)
+
+
+def tasks(path):
+    """tasks("slug/bla.den").next. A tasks/ prefix is optional."""
+    return KnowledgeRecord("tasks/" + path.removeprefix("tasks/"), "task")
+
+
 class Den:
-    """The formal loop as functions over the `bboxy450-den` checker. Each returns
-    data and prints nothing; a verdict (unsound, does not conform) is a value,
+    """Compile KB records with den.compile(locator). For files, graph and next
+    return JSON objects or raise ValueError on invalid inputs. The remaining checks return
+    data without printing. A verdict (unsound, does not conform) is a value,
     while a missing checker or a crash raises RuntimeError with its stderr.
 
         report = den.check("specs/outbox.den")
         report.sound or [(d.line, d.code, d.repair) for d in report.diagnostics]
     """
-    def _run(self, *arguments):
+    def _run(self, *arguments, json_result=False):
         """`(verdict, stdout lines)`: exit 0 is True, exit 1 is False."""
         program = shutil.which("bboxy450-den")
         if program:
@@ -1085,7 +1139,28 @@ class Den:
         }))
         if result.code not in (0, 1):
             raise RuntimeError(f"bboxy450-den {arguments[0]} exited {result.code}\n{result.err or result.out}".rstrip())
+        if json_result:
+            if not result.ok:
+                raise ValueError(result.err.strip() or result.out.strip())
+            return _ready(json.loads(result.out))
         return result.ok, [line for line in result.out.splitlines() if line]
+
+    def compile(self, locator, *, choices=None):
+        """Compile a KB record by locator or handle."""
+        record = locator if isinstance(locator, KnowledgeRecord) else kb(locator)
+        return record.compile(choices=choices)
+
+    def next(self, spec, trace=None):
+        """Checked file intent, state and all choices after an optional trace file."""
+        return self._run("next", spec, *(() if trace is None else (trace,)), json_result=True)
+
+    def graph(self, root, *, bind=None, choices=None):
+        """Compile local files. Bind exact locators to paths and questions to locators."""
+        args = []
+        for flag, entries in (("--bind", bind), ("--choose", choices)):
+            for key, value in (entries or {}).items():
+                args.extend((flag, key, value))
+        return self._run("graph", root, *args, json_result=True)
 
     def check(self, path):
         """`{sound, records, diagnostics}` for a `.den` file or a directory of them.

@@ -2674,6 +2674,11 @@ case "$1 $2" in
         echo '{"path":"specs/a.den","report":{"records":[{"kind":"machine","name":"outbox","intent":"deliver once","domains":[],"states":3,"transitions":4,"invariants":[],"assumptions":[],"properties":[],"theorems":["once"],"scenarios":1}],"diagnostics":[]}}'
         echo '{"path":"specs/b.den","report":{"records":[{"kind":"machine","name":"inbox","intent":"","domains":[],"states":1,"transitions":0,"invariants":[],"assumptions":[],"properties":[],"theorems":[],"scenarios":0}],"diagnostics":[]}}' ;;
     esac ;;
+"next specs/a.den") echo '{"choices":[{"outcome":"accepted"}]}' ;;
+"next bad.den") echo "trace mismatch" >&2; exit 1 ;;
+"graph root.den")
+    [ "$3 $4 $5 $6 $7 $8" = "--bind sql:rows my file --choose which run sql:rows" ] || exit 2
+    echo '{"root":"root.den"}' ;;
 "lean --out")
     : > "$3/Outbox.lean"; : > "$3/OutboxCheck.lean"; : > "$3/OutboxProof.lean"; : > "$3/Other.lean"
     echo "$4 -> $3/Outbox"
@@ -2713,6 +2718,33 @@ def raised(action):
 os.mkdir("lean")
 printed = io.StringIO()
 with contextlib.redirect_stdout(printed):
+    class Provider:
+        def knowledge_fetch(self, locator, **args):
+            assert locator == "tasks/slug/bla.den"
+            if args.get("compile"):
+                return _ready(dict(etag="v1", body="exercise", frontmatter=dict(type="task", verify="check"),
+                    graph=dict(nodes=[dict(id="spec",kind="machine",next=dict(choices=[
+                       dict(call="go",outcome="accepted"),dict(call="stop",outcome="ignored")]))])))
+            if args.get("body_offset"):
+                assert args["etag"] == "v1"
+                return _ready(dict(frontmatter=dict(type="task"),body="b",body_truncated=False))
+            return _ready(dict(frontmatter=dict(type="task"),body="a",body_truncated=True,next=1,etag="v1"))
+    saved = kb.__globals__["bboxy"]
+    try:
+        kb.__globals__["bboxy"] = Provider()
+        decision = tasks("slug/bla.den").next
+        assert decision.verify == "check" and [a.call for a in decision.actions] == ["go"]
+        assert den.compile("tasks/slug/bla.den").etag == "v1"
+        assert tasks("tasks/slug/bla.den").body == "ab"
+    finally:
+        kb.__globals__["bboxy"] = saved
+    assert den.next("specs/a.den").choices[0].outcome == "accepted"
+    assert den.graph("root.den", bind={"sql:rows":"my file"}, choices={"which run":"sql:rows"}).root == "root.den"
+    try:
+        den.next("bad.den")
+        assert False
+    except ValueError as error:
+        assert str(error) == "trace mismatch"
     sound = den.check("specs")
     unsound = den.check("specs/bad.den")
     lean = den.lean("specs/a.den", out="lean")
@@ -2763,7 +2795,7 @@ missing = raised(lambda: den.check("specs"))
         "the functions return data and print nothing"
     );
     assert_eq!(
-        value["calls"], 6,
+        value["calls"], 9,
         "each ran through the command path: {value}"
     );
     rig.close().await;
