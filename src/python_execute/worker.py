@@ -1067,10 +1067,10 @@ class KnowledgeRecord:
         """Return the record with a complete body, pinning pages to one etag."""
         row = page = self._read()
         parts = [row.body]
-        while page.get("body_truncated"):
+        while page.get("next") is not None:
             page = self._read(body_offset=page.next, etag=row.etag)
             parts.append(page.body)
-        row.update(body="".join(parts), body_truncated=False, next=None)
+        row.update(body="".join(parts), body_truncated=False, truncated=False, next=None)
         return row
 
     @property

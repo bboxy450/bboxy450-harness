@@ -2727,7 +2727,7 @@ with contextlib.redirect_stdout(printed):
                        dict(call="go",outcome="accepted"),dict(call="stop",outcome="ignored")]))])))
             if args.get("body_offset"):
                 assert args["etag"] == "v1"
-                return _ready(dict(frontmatter=dict(type="task"),body="b",body_truncated=False))
+                return _ready(dict(frontmatter=dict(type="task"),body="b",body_truncated=True,next=None,truncated=False))
             return _ready(dict(frontmatter=dict(type="task"),body="a",body_truncated=True,next=1,etag="v1"))
     saved = kb.__globals__["bboxy"]
     try:
