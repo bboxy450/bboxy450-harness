@@ -1223,8 +1223,21 @@ _SQL_MUX = {
         json_extract(v, '$.metadata.created') as created, json_extract(v, '$.metadata.updated') as updated,
         json_extract(v, '$.metadata') as metadata, json_extract(v, '$.body') as body
       from (select cast(value as text) as v from kb_state.kv where key like 'doc/%')"""),
+    "tasks": (("kb_state",), """
+      select path, id, title, status, assignee, updated,
+             json_extract(metadata, '$.swarm') as swarm, json_extract(metadata, '$.verify') as verify, body
+      from docs where type = 'task'"""),
+    "deliveries": (("swarm_state",), """
+      select m.id as message, d.recipient, d.agent, d.evidence, d.held, d.attempt
+      from swarm_state.msg_deliveries d join swarm_state.msg_messages m on m.seq = d.message"""),
+    "mcp_calls": ((), """
+      select execution, seq, session, seat, swarm, server, tool, c.status, c.started_ms, c.duration_ms
+      from calls c join runs using(execution, session) where server is not null"""),
 }
 _SQL_ABOUT = {
+    "tasks": "KB tasks with owner and verify command. Filter by swarm and assignee, select body for the brief",
+    "deliveries": "per-recipient evidence. Join messages on message = messages.id. Queued does not imply read",
+    "mcp_calls": "recorded Python MCP calls across sessions. Check tools.search for current availability",
     "events": "every event of every harness session log on this machine (yours is `where session = ?`, sql.session); `event` is its JSON, read from the log on demand",
     "events_fts": "full text of messages, reasoning and tool calls: select e.session, e.seq, snippet(events_fts, 0, '[', ']', '…', 12) "
                   "from events_fts join events e on e.id = events_fts.rowid where events_fts match '\"make land\"'",
@@ -1252,7 +1265,7 @@ class Sql:
     the JSON functions; nothing is copied: session events are read from their logs.
 
         sql.acp_options()                              # profile request and confirmed ACP settings
-        sql.tables()                                   # every table and view, with columns
+        sql.tables("task")                             # matching names, columns and availability
         sql("select name, count(*) n from items where kind = 'tool_call' group by 1 order by n desc limit 10")
         sql("select path, title from docs where type = ? and status = ?", "task", "open")
         sql.attach("mine", "some.sqlite")              # any other SQLite file, read-only
@@ -1367,7 +1380,7 @@ class Sql:
                     f"json_extract(cast(payload as text), '$.payload') as payload from {name}.events" for name in have)
             elif len(have) != len(needs):
                 have = []
-            if not have:
+            if needs and not have:
                 self.unavailable[view] = "its source database is not present for this seat"
                 continue
             try:
@@ -1526,8 +1539,8 @@ class Sql:
                     "snippet(events_fts, 0, '[', ']', '…', 16) as hit from events_fts join log l on l.id = events_fts.rowid "
                     f"where events_fts match ?{where} order by events_fts.rowid desc limit ?", [*params, int(limit)])
 
-    def tables(self):
-        """`[{name, kind, columns, about}]` for everything a query can name, then
+    def tables(self, match=""):
+        """Filter by case-insensitive name substring. Return name, kind, columns, about, then
         `{name, unavailable}` for each view this seat has no source for."""
         db, out = self._connect(), []
         for schema in [row[1] for row in db.execute("pragma database_list")]:
@@ -1541,6 +1554,9 @@ class Sql:
                 out.append({"name": name if schema in ("main", "temp") else f"{schema}.{name}", "kind": kind,
                             "columns": columns, "about": _SQL_ABOUT.get(name, "") if schema in ("main", "temp") else ""})
         out.extend({"name": name, "unavailable": reason} for name, reason in self.unavailable.items())
+        if match:
+            match = match.casefold()
+            out = [row for row in out if match in row["name"].casefold()]
         return Rows(_objects(out))
 
     def __call__(self, query, *params):

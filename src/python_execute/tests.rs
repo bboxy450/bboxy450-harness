@@ -2056,6 +2056,7 @@ sh('true', input='x' * 9000)
 later = Sql(sessions, {})("select seq, label, json_extract(arguments, '$.bytes') > 9000 cut, "
                           "length(arguments) < 5000 bounded from calls where execution = ? and seq = 3", me)
 names = {table.name: table.about != "" for table in sql.tables() if table.name in ("runs", "calls", "run_dirs")}
+assert sql("select tool from mcp_calls where execution=?", me)[0].tool == "echo"
 record = os.path.join(os.path.dirname(_launch["state"]), me + ".json")
 kept = record + ".kept"
 os.rename(record, kept)
@@ -2171,6 +2172,8 @@ messages.execute("create table msg_messages(seq integer, id text, sender text, r
 messages.execute("insert into msg_messages values(1, 'M1', 'S', ?, ?)",
                  (json.dumps({"destination": "channels/test", "text": "hello"}),
                   json.dumps({"role": {"name": "solo"}})))
+messages.execute("create table msg_deliveries(message, recipient, agent, evidence, held, attempt)")
+messages.execute("insert into msg_deliveries values(1,'R','A','native-queued',null,null)")
 messages.commit(); messages.close()
 state = sqlite3.connect(os.path.join(run, "index-K", "object.sqlite"))
 state.execute("create table kv(key text, value blob)")
@@ -2184,6 +2187,11 @@ mux = Sql(sessions, {"seat_id": "S", "swarm_id": "W", "knowledge_binding": {"roo
 bus_rows = mux("select stream, subject, json_extract(payload, '$.state') state from bus")
 docs = mux("select path, type, status, title, assignee, body from docs")
 message_rows = mux("select id, sender, destination, role, text from messages")
+assert mux("select assignee, verify, body from tasks")[0] == {"assignee":"seat:S", "verify":None, "body":"do it"}
+assert mux("select evidence from deliveries join messages on message=id")[0].evidence == "native-queued"
+assert [v.name for v in mux.tables("TASKS")] == ["tasks"]
+assert not mux.tables("no_such_relation")
+assert sql.tables("deliveries")[0].unavailable
 names = {table.name for table in mux.tables() if "columns" in table}
 
 def refused(query):
@@ -2328,7 +2336,7 @@ sql.attach("select", fixture)
             "turns"
         ])
     );
-    assert_eq!(out["absent"], json!(["bus", "docs", "messages"]));
+    assert_eq!(out["absent"], json!(["bus", "deliveries", "docs", "messages", "tasks"]));
     assert_eq!(out["mux_absent"], json!([]));
     assert_eq!(
         out["catalogue"][0],
