@@ -14,6 +14,7 @@ use std::ops::{Deref, DerefMut};
 pub struct Input {
     inner: Controller,
     editor: Editor,
+    pub resume_picker: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 impl Deref for Input {
     type Target = Controller;
@@ -32,6 +33,7 @@ impl Input {
         Self {
             inner: Controller::new(view),
             editor,
+            resume_picker: None,
         }
     }
     pub fn composing(&self) -> bool {
@@ -58,6 +60,7 @@ impl Input {
         let choices = if request.trigger == '/' {
             ["/interrupt".to_owned(), "/stop".into(), "/profiles".into()]
                 .into_iter()
+                .chain(self.resume_picker.as_ref().map(|_| "/resume".into()))
                 .chain(profiles.iter().map(|p| format!("/profile {p}")))
                 .filter(|s| s[1..].starts_with(&request.query))
                 .collect::<Vec<_>>()

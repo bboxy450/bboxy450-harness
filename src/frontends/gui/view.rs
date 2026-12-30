@@ -2847,6 +2847,12 @@ impl HarnessView {
                             return;
                         }
                     }
+                    if text == "/resume" && let Some(request) = &self.composer.resume_picker {
+                        request.store(true, std::sync::atomic::Ordering::Release);
+                        self.composer.stored(&sent);
+                        self.invalidate();
+                        return;
+                    }
                     // `/profiles` opens the switcher; `/profile NAME` continues this session on NAME
                     if text == "/profiles" || text == "/profile" {
                         self.composer.stored(&sent);
@@ -5283,4 +5289,20 @@ mod progressive_prepare_tests {
         assert!(again.complete);
         assert_eq!(again.layout_builds, builds, "no rebuild across epochs");
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn resume_completion_requests_host_without_a_model_turn() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Wake;
+    impl bbt_rt::Waker for Wake { fn wake(&self) {} }
+    let bridge = Bridge::new(Arc::new(Wake));
+    let mut view = HarnessView::default();
+    let request = Arc::new(AtomicBool::new(false));
+    view.composer.resume_picker = Some(request.clone());
+    view.edit(ui::text_edit::Command::Insert("/res".into()));
+    assert!(view.run_completion(&bridge));
+    assert!(request.load(Ordering::Acquire));
+    assert!(view.composer.view.text.is_empty());
 }

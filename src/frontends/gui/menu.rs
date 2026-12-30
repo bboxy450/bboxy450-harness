@@ -759,7 +759,8 @@ fn profile_row(
     ))
 }
 
-const COMMANDS: [(&str, &str, &str); 3] = [
+const COMMANDS: [(&str, &str, &str); 4] = [
+    ("/resume", "Find a session by task", "plug"),
     ("/interrupt", "Stop the running turn", "stop"),
     ("/stop", "Close this session", "x"),
     ("/profiles", "Open the profile switcher", "plug"),
