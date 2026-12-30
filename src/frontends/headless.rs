@@ -84,6 +84,8 @@ async fn run_cli(
     let mut seat = false;
     let mut acp = false;
     let mut explicit_profile = None;
+    let mut model_override = None;
+    let mut effort = None;
     let mut cwd = std::env::current_dir().map_err(|_| "working directory unavailable")?;
     let mut sessions = None;
     let mut scripts = vec![];
@@ -158,6 +160,8 @@ async fn run_cli(
             "acp" => acp = true,
             "-p" | "--prompt" => prompt = Some(args.next().ok_or("missing prompt")?),
             "--json" => json = true,
+            "--model" => model_override = Some(args.next().ok_or("missing model")?),
+            "--effort" => effort = Some(args.next().ok_or("missing effort")?),
             "--profile" => explicit_profile = Some(args.next().ok_or("missing profile")?),
             "--cwd" => {
                 cwd = PathBuf::from(args.next().ok_or("missing cwd")?);
@@ -272,7 +276,7 @@ async fn run_cli(
             }
             "--help" | "-h" => {
                 println!(
-                    "bboxy450-harness -p PROMPT --json [--profile NAME] [--cwd DIR]\nbboxy450-harness --json --resume CLOSED_SESSION\nbboxy450-harness seat [--profile NAME] [--socket PATH] [--resume SESSION | --fork SESSION] [--cwd DIR]   (in a seat: /profiles, /profile NAME) [--append-system-prompt TEXT] [--mcp-config PATH]\nbboxy450-harness seat --replay LOG.jsonl   (render a stored log through the seat face)\n--scripted SSE (repeat for rounds) --sessions DIR --yolo\nbboxy450-harness usage [--json] PATH…"
+                    "bboxy450-harness -p PROMPT --json [--profile NAME [--model ID] [--effort LEVEL]] [--cwd DIR]\nbboxy450-harness --json --resume CLOSED_SESSION\nbboxy450-harness seat [--profile NAME] [--socket PATH] [--resume SESSION | --fork SESSION] [--cwd DIR]   (in a seat: /profiles, /profile NAME) [--append-system-prompt TEXT] [--mcp-config PATH]\nbboxy450-harness seat --replay LOG.jsonl   (render a stored log through the seat face)\n--scripted SSE (repeat for rounds) --sessions DIR --yolo\nbboxy450-harness usage [--json] PATH…"
                 );
                 return Ok(0);
             }
@@ -377,6 +381,23 @@ async fn run_cli(
         stdout.flush().await.map_err(|_| "output unavailable")?;
         return Ok(0);
     }
+    let overrides = model_override.is_some() || effort.is_some();
+    if overrides
+        && (resume.is_some() || seat || acp || !scripts.is_empty() || explicit_profile.is_none())
+    {
+        return Err("model and effort require a fresh direct --profile turn".into());
+    }
+    if model_override.as_ref().is_some_and(|m| {
+        m.is_empty() || m.len() > 180 || m.chars().any(|c| c.is_control() || c.is_whitespace())
+    }) {
+        return Err("invalid model ID".into());
+    }
+    if effort
+        .as_deref()
+        .is_some_and(|v| !matches!(v, "low" | "medium" | "high" | "xhigh" | "max"))
+    {
+        return Err("invalid effort".into());
+    }
     let profile = if fixture_requested {
         fixture_profile
             .as_ref()
@@ -414,8 +435,17 @@ async fn run_cli(
         (scripted, model, Policy::new(Unattended::Deny))
     } else {
         let p = Profile::path(&profile).map_err(|e| e.message)?;
-        let loaded =
+        let mut loaded =
             tokio::select! {biased;_=stop.cancelled()=>return Ok(0),p=Profile::load(&p)=>p};
+        if overrides && let Ok(p) = &mut loaded {
+            if p.is_acp_agent() || (effort.is_some() && p.provider.as_deref() != Some("anthropic"))
+            {
+                return Err("model requires a direct profile and effort requires Anthropic".into());
+            }
+            if let Some(id) = model_override {
+                p.model = id;
+            }
+        }
         // Fail before creating a session when local setup cannot launch it.
         // Resolve only the executable, never any credential command.
         #[cfg(feature = "acp-agent")]
@@ -466,7 +496,7 @@ async fn run_cli(
                         ..Default::default()
                     };
                     let client = p
-                        .build_provider(key, redactor.clone(), options)
+                        .build_with_effort(key, redactor.clone(), options, effort)
                         .map_err(|e| e.message)?;
                     (client, p.model.clone(), p.policy())
                 }

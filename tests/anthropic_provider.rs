@@ -410,6 +410,7 @@ async fn request_shape_preserves_pairing_and_prefix_bytes_and_uses_only_api_key(
     let original = req.messages.clone();
     let mut provider = client(&server);
     provider.max_tokens = Some(256);
+    provider.effort = Some("low".into());
     provider
         .stream(req.clone(), CancellationToken::new())
         .collect::<Vec<_>>()
@@ -428,6 +429,7 @@ async fn request_shape_preserves_pairing_and_prefix_bytes_and_uses_only_api_key(
         assert!(!headers.contains(absent));
     }
     assert_eq!(body["max_tokens"], 512);
+    assert_eq!(body["output_config"], json!({"effort":"low"}));
     assert_eq!(body["stream"], true);
     assert_eq!(body["tool_choice"], json!({"type":"tool","name":"read"}));
     assert_eq!(

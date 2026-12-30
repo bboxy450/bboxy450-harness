@@ -16,6 +16,7 @@ pub struct Anthropic {
     pub redactor: Set,
     pub options: Options,
     pub max_tokens: Option<u32>,
+    pub effort: Option<String>,
 }
 impl Anthropic {
     pub fn new(
@@ -41,6 +42,7 @@ impl Anthropic {
             redactor,
             options,
             max_tokens: None,
+            effort: None,
         })
     }
     pub fn request_count(&self) -> u32 {
@@ -117,6 +119,9 @@ impl Anthropic {
         }
         let mut body =
             json!({"model":req.model,"messages":messages,"stream":true,"max_tokens":max});
+        if let Some(effort) = &self.effort {
+            body["output_config"] = json!({"effort": effort});
+        }
         if !system.is_empty() {
             body["system"] = json!(system);
         }

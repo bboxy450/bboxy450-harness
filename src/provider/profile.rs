@@ -233,9 +233,20 @@ impl Profile {
         redactor: Set,
         options: Options,
     ) -> Result<Arc<dyn Provider>, ProviderError> {
+        self.build_with_effort(key, redactor, options, None)
+    }
+
+    pub(crate) fn build_with_effort(
+        &self,
+        key: Secret,
+        redactor: Set,
+        options: Options,
+        effort: Option<String>,
+    ) -> Result<Arc<dyn Provider>, ProviderError> {
         if self.provider.as_deref() == Some("anthropic") {
             let mut client = Anthropic::new(&self.endpoint, key, redactor, options)?;
             client.max_tokens = self.max_tokens;
+            client.effort = effort;
             Ok(Arc::new(client))
         } else {
             let mut client = OpenAiCompat::new(&self.endpoint, key, redactor, options)?;
